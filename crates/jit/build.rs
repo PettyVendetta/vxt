@@ -1,8 +1,11 @@
-//! Hashes the sources of this crate and of the `sh4` core into `SH4_JIT_SOURCE_HASH`, which the code
-//! cache key includes: a change to code generation or to the steps it compiles changes the hash.
+//! Hashes the sources of this crate and of the `sh4` core, and the version of the compiler, into
+//! `SH4_JIT_SOURCE_HASH`, which the code cache key includes: a change to code generation or to the
+//! steps it compiles changes the hash, and so does a compiler upgrade, which may move the fields of
+//! `repr(Rust)` structs that compiled code addresses by offset.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -17,6 +20,7 @@ fn main() {
     }
     files.sort();
     let mut hash = FNV_OFFSET;
+    hash = update(hash, &rustc_version());
     for (rel, path) in &files {
         hash = update(hash, rel.as_bytes());
         hash = update(hash, &fs::read(path).expect("source file is readable"));
@@ -24,6 +28,16 @@ fn main() {
     println!("cargo:rustc-env=SH4_JIT_SOURCE_HASH={hash:016x}");
     for dir in &dirs {
         println!("cargo:rerun-if-changed={}", dir.display());
+    }
+}
+
+/// The output of `$RUSTC -vV` (the compiler the build uses, `rustc` when unset). A marker when the
+/// command fails: the build goes on, and the hash then differs from a build that knows the version.
+fn rustc_version() -> Vec<u8> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    match Command::new(rustc).arg("-vV").output() {
+        Ok(out) if out.status.success() => out.stdout,
+        _ => b"rustc -vV unavailable".to_vec(),
     }
 }
 

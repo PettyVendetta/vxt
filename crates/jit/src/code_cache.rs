@@ -59,17 +59,93 @@ pub struct CodeKey(pub u64);
 pub fn code_key(block_timing: bool) -> Result<CodeKey, String> {
     let (module, _) = codegen::new_module()?;
     let isa = module.isa();
+    let mut isa_bytes = Vec::new();
+    isa_bytes.extend_from_slice(CRANELIFT_VERSION.as_bytes());
+    isa_bytes.extend_from_slice(isa.triple().to_string().as_bytes());
+    for flag in isa.isa_flags() {
+        isa_bytes.extend_from_slice(format!("{}={flag}", flag.name).as_bytes());
+    }
+    isa_bytes.extend_from_slice(b"opt_level=speed");
+    Ok(key_from_parts(&isa_bytes, &layout_fingerprint(), block_timing))
+}
+
+/// The key from the code generator's description `isa`, the layout fingerprint `layout` (see
+/// [`layout_fingerprint`]) and the timing mode. Each part is length-prefixed, so no two splits hash alike.
+fn key_from_parts(isa: &[u8], layout: &[u8], block_timing: bool) -> CodeKey {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&CODE_FORMAT.to_le_bytes());
     bytes.extend_from_slice(env!("SH4_JIT_SOURCE_HASH").as_bytes());
-    bytes.extend_from_slice(CRANELIFT_VERSION.as_bytes());
-    bytes.extend_from_slice(isa.triple().to_string().as_bytes());
-    for flag in isa.isa_flags() {
-        bytes.extend_from_slice(format!("{}={flag}", flag.name).as_bytes());
-    }
-    bytes.extend_from_slice(b"opt_level=speed");
+    bytes.extend_from_slice(&(isa.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(isa);
+    bytes.extend_from_slice(&(layout.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(layout);
     bytes.push(u8::from(block_timing));
-    Ok(CodeKey(fnv(&bytes)))
+    CodeKey(fnv(&bytes))
+}
+
+/// The layout of the structs compiled code addresses by offset: the size and alignment of `sh4::Cpu`,
+/// and each offset in [`layout_offsets`], as bytes. It is part of the key, so a compiler that moves a
+/// field (`Cpu` is `repr(Rust)`) gives a new key and no stale code.
+#[must_use]
+pub fn layout_fingerprint() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(std::mem::size_of::<sh4::Cpu>() as u64).to_le_bytes());
+    out.extend_from_slice(&(std::mem::align_of::<sh4::Cpu>() as u64).to_le_bytes());
+    for (name, offset) in layout_offsets() {
+        out.extend_from_slice(name.as_bytes());
+        out.push(b'=');
+        out.extend_from_slice(&(offset as u64).to_le_bytes());
+    }
+    out
+}
+
+/// Every offset the code generator reads or writes directly, by name: `Cpu.*` for `sh4::Cpu` fields,
+/// `jit_layout::*` for the constants of `sh4::cpu::jit_layout`, and `BlockCtx.*` and `Link.*` for the
+/// runtime's structs. Codegen (`codegen.rs`, `inline.rs`, `regcache.rs`) takes its offsets from these
+/// same `offset_of!` expressions. A new offset there must be added here: the test
+/// `layout_offsets_cover_codegen` fails until it is.
+fn layout_offsets() -> Vec<(&'static str, usize)> {
+    use std::mem::offset_of;
+
+    use sh4::cpu::jit_layout as cpu_off;
+
+    use crate::runtime::{BlockCtx, Link};
+    vec![
+        ("Cpu.fpul", offset_of!(sh4::Cpu, fpul)),
+        ("Cpu.fpscr", offset_of!(sh4::Cpu, fpscr)),
+        ("Cpu.fr", offset_of!(sh4::Cpu, fr)),
+        ("Cpu.gbr", offset_of!(sh4::Cpu, gbr)),
+        ("Cpu.vbr", offset_of!(sh4::Cpu, vbr)),
+        ("Cpu.ssr", offset_of!(sh4::Cpu, ssr)),
+        ("Cpu.spc", offset_of!(sh4::Cpu, spc)),
+        ("Cpu.dbr", offset_of!(sh4::Cpu, dbr)),
+        ("Cpu.sgr", offset_of!(sh4::Cpu, sgr)),
+        ("Cpu.mach", offset_of!(sh4::Cpu, mach)),
+        ("Cpu.macl", offset_of!(sh4::Cpu, macl)),
+        ("Cpu.pc", offset_of!(sh4::Cpu, pc)),
+        ("jit_layout::R", cpu_off::R),
+        ("jit_layout::SR", cpu_off::SR),
+        ("jit_layout::PR", cpu_off::PR),
+        ("jit_layout::PC", cpu_off::PC),
+        ("jit_layout::CUR_PC", cpu_off::CUR_PC),
+        ("jit_layout::IN_SLOT", cpu_off::IN_SLOT),
+        ("jit_layout::RETIRED", cpu_off::RETIRED),
+        ("BlockCtx.cpu", offset_of!(BlockCtx, cpu)),
+        ("BlockCtx.ram_map", offset_of!(BlockCtx, ram_map)),
+        ("BlockCtx.code_bits", offset_of!(BlockCtx, code_bits)),
+        ("BlockCtx.cycle_limit", offset_of!(BlockCtx, cycle_limit)),
+        ("BlockCtx.step_limit", offset_of!(BlockCtx, step_limit)),
+        ("BlockCtx.cycles", offset_of!(BlockCtx, cycles)),
+        ("BlockCtx.steps", offset_of!(BlockCtx, steps)),
+        ("BlockCtx.last_pc", offset_of!(BlockCtx, last_pc)),
+        ("BlockCtx.stops", offset_of!(BlockCtx, stops)),
+        ("BlockCtx.links", offset_of!(BlockCtx, links)),
+        ("Link.pc", offset_of!(Link, pc)),
+        ("Link.key", offset_of!(Link, key)),
+        ("Link.func", offset_of!(Link, func)),
+        ("Link.steps", offset_of!(Link, steps)),
+        ("Link.hits", offset_of!(Link, hits)),
+    ]
 }
 
 /// One compiled block to save: its start, its key, its steps and its code.
@@ -1067,6 +1143,46 @@ mod tests {
         let exact = code_key(false).expect("key");
         let block = code_key(true).expect("key");
         assert_ne!(exact, block);
+    }
+
+    #[test]
+    fn the_code_key_changes_with_the_layout() {
+        let isa = b"isa";
+        let layout = layout_fingerprint();
+        assert_eq!(key_from_parts(isa, &layout, false), key_from_parts(isa, &layout.clone(), false));
+        // A changed size of `Cpu`, the first bytes of the fingerprint.
+        let mut resized = layout.clone();
+        resized[0] ^= 1;
+        assert_ne!(key_from_parts(isa, &layout, false), key_from_parts(isa, &resized, false));
+        // A moved field: the last offset of the list changes, the rest does not.
+        let mut moved = layout.clone();
+        let last = moved.len() - 1;
+        moved[last] ^= 1;
+        assert_ne!(key_from_parts(isa, &layout, false), key_from_parts(isa, &moved, false));
+    }
+
+    #[test]
+    fn layout_offsets_cover_codegen() {
+        let sources = [include_str!("codegen.rs"), include_str!("inline.rs"), include_str!("regcache.rs")];
+        let listed: HashSet<&str> = layout_offsets().iter().map(|(name, _)| *name).collect();
+        let markers = [
+            ("offset_of!(sh4::Cpu, ", "Cpu."),
+            ("offset_of!(BlockCtx, ", "BlockCtx."),
+            ("offset_of!(Link, ", "Link."),
+            ("cpu_off::", "jit_layout::"),
+        ];
+        for src in sources {
+            for (marker, prefix) in markers {
+                for (at, _) in src.match_indices(marker) {
+                    let field: String = src[at + marker.len()..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    let name = format!("{prefix}{field}");
+                    assert!(listed.contains(name.as_str()), "{name} is used by codegen but not in layout_offsets");
+                }
+            }
+        }
     }
 
     #[test]
