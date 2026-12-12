@@ -232,7 +232,8 @@ pub(crate) fn warm_up(m: &mut Machine, opts: &Options, cache_dir: &Path, hash: &
     let added = keys.len() - scripted;
     let found = started.elapsed();
     let queued = precompile(m, &keys, hot, stop);
-    if std::env::var_os("VXT_WARM_LOG").is_some() {
+    // Debug and profiling builds only: a release build never reads the variable.
+    if cfg!(any(debug_assertions, feature = "profiling")) && std::env::var_os("VXT_WARM_LOG").is_some() {
         eprintln!(
             "warm-up: {} entry points ({} learned, {} queued or compiled) found in {:.2} s, handed over in {:.3} s",
             keys.len(),

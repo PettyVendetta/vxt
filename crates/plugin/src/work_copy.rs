@@ -302,7 +302,7 @@ impl SentFiles {
     fn named(&self, name: &str) -> Option<&AudioFile> {
         let mut matching = self.0.iter().filter(|f| f.name == name);
         let first = matching.next();
-        if matching.next().is_some() {
+        if cfg!(any(debug_assertions, feature = "profiling")) && matching.next().is_some() {
             log::warn!("VXT Emulator: two imported files are named {name}; the first is kept in the work copy");
         }
         first
@@ -325,8 +325,10 @@ pub fn keep_project(store: &mut SampleStore, loaded: &[u16], sent: &SentFiles) {
     for &number in loaded {
         let mut matching = sent.0.iter().filter(|f| wave_number(&f.name) == Some(number));
         if let Some(file) = matching.next() {
-            if matching.next().is_some() {
-                log::warn!("VXT Emulator: two project files are numbered {number:03}; the first is kept in the work copy");
+            if cfg!(any(debug_assertions, feature = "profiling")) && matching.next().is_some() {
+                log::warn!(
+                    "VXT Emulator: two project files are numbered {number:03}; the first is kept in the work copy"
+                );
             }
             store.insert(number, "", &file.name, file.bytes.clone());
         }
@@ -900,11 +902,13 @@ impl Hub {
             Ok(FlowReply::WorkRestored(done)) => {
                 let mut note =
                     format!("Rebuilt your work from its saved copy: {} patches, {} samples ({reason}).", done.patches, done.samples);
-                for (file, why) in &done.failed {
-                    log::warn!("VXT Emulator: the work copy's sample {file} could not be rebuilt: {why}");
-                }
-                if let Some(e) = &done.save_error {
-                    log::warn!("VXT Emulator: the rebuilt work could not be saved on the internal disk: {e}");
+                if cfg!(any(debug_assertions, feature = "profiling")) {
+                    for (file, why) in &done.failed {
+                        log::warn!("VXT Emulator: the work copy's sample {file} could not be rebuilt: {why}");
+                    }
+                    if let Some(e) = &done.save_error {
+                        log::warn!("VXT Emulator: the rebuilt work could not be saved on the internal disk: {e}");
+                    }
                 }
                 // The files follow the samples to the numbers and names the OS gave them, before the
                 // copy is written again from the store: under the copy's the next refresh would
@@ -931,7 +935,9 @@ impl Hub {
                     Err(e) => e.to_string(),
                     Ok(reply) => format!("unexpected answer {reply:?}"),
                 };
-                log::warn!("VXT Emulator: the work copy could not be rebuilt: {why}");
+                if cfg!(any(debug_assertions, feature = "profiling")) {
+                    log::warn!("VXT Emulator: the work copy could not be rebuilt: {why}");
+                }
                 format!("Saved state not used: {reason}. Your work could not be rebuilt from its saved copy ({why}); the saved copy is kept.")
             }
         };
@@ -1087,11 +1093,21 @@ impl Hub {
             let file = match result {
                 Ok(DiskReply::ProjectWave(file)) => file,
                 Ok(other) => {
-                    log::warn!("VXT Emulator: unexpected answer to the read-back of sample {}: {other:?}", sample.number);
+                    if cfg!(any(debug_assertions, feature = "profiling")) {
+                        log::warn!(
+                            "VXT Emulator: unexpected answer to the read-back of sample {}: {other:?}",
+                            sample.number
+                        );
+                    }
                     None
                 }
                 Err(e) => {
-                    log::info!("VXT Emulator: sample {} could not be read from the internal disk ({e})", sample.number);
+                    if cfg!(any(debug_assertions, feature = "profiling")) {
+                        log::info!(
+                            "VXT Emulator: sample {} could not be read from the internal disk ({e})",
+                            sample.number
+                        );
+                    }
                     None
                 }
             };
@@ -1189,7 +1205,9 @@ impl PersistentField<'_, String> for WorkCopyField {
                 self.hub.work.keep_text(text);
             }
             Err((error, later)) => {
-                log::warn!("VXT Emulator: {error}; it is kept as it is");
+                if cfg!(any(debug_assertions, feature = "profiling")) {
+                    log::warn!("VXT Emulator: {error}; it is kept as it is");
+                }
                 self.hub.work.keep_unreadable(text, &error, later);
             }
         }

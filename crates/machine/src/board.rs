@@ -777,7 +777,8 @@ impl Board {
             }
             None => stat.reads += 1,
         }
-        if new && self.log_new_io {
+        // Debug and profiling builds print each new I/O address; a release build prints nothing.
+        if cfg!(any(debug_assertions, feature = "profiling")) && new && self.log_new_io {
             match write {
                 Some(v) => eprintln!("io: pc={pc:08x} W{} {addr:08x} = {v:#x}", size * 8),
                 None => eprintln!("io: pc={pc:08x} R{} {addr:08x}", size * 8),

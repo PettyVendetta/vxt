@@ -46,11 +46,15 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+#[cfg(feature = "profiling")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::nih_error;
-use vxt_engine::{CardMode, StateError, StateTiming, usage};
+#[cfg(feature = "profiling")]
+use vxt_engine::usage;
+use vxt_engine::{CardMode, StateError, StateTiming};
 
 use crate::hub::Hub;
 
@@ -98,6 +102,7 @@ pub const YIELD_RETRY: Duration = Duration::from_secs(1);
 pub const BEHIND_RETRY: [Duration; 5] =
     [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(30)];
 /// A capture that gave way is logged at most this often.
+#[cfg(any(test, feature = "profiling"))]
 const YIELD_LOG_EVERY: Duration = Duration::from_mins(1);
 
 /// The clock the saved state's times are kept on: nanoseconds from this instant, so they fit the
@@ -113,7 +118,8 @@ fn ns_since_epoch(at: Instant) -> u64 {
     u64::try_from(at.saturating_duration_since(epoch()).as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Wall-clock seconds, for the log.
+/// Wall-clock seconds, for perf.log. Profiling builds only.
+#[cfg(feature = "profiling")]
 fn wall_secs() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
@@ -269,13 +275,15 @@ pub enum Change {
 }
 
 impl Change {
+    #[cfg(feature = "profiling")]
     const ALL: [Self; 6] = [Self::Patch, Self::Edit, Self::Controller, Self::SysEx, Self::Disk, Self::Other];
 
     pub(crate) const fn bit(self) -> u8 {
         1 << self as u8
     }
 
-    /// The kinds in `bits`, for the log line of a refresh.
+    /// The kinds in `bits`, for the log line of a refresh. Profiling builds only.
+    #[cfg(feature = "profiling")]
     fn names(bits: u8) -> String {
         let names: Vec<String> = Self::ALL.iter().filter(|c| bits & c.bit() != 0).map(|c| format!("{c:?}").to_lowercase()).collect();
         if names.is_empty() { "none".into() } else { names.join("+") }
@@ -395,7 +403,8 @@ pub struct SavedState {
     behind_runs: AtomicU64,
     /// The run whose waits a change has started over already (see [`SavedState::note_change`]).
     change_reset_run: AtomicU64,
-    /// When a capture that gave way was last logged (see `YIELD_LOG_EVERY`).
+    /// When a capture that gave way was last logged (see `YIELD_LOG_EVERY`). Read by perf.log only.
+    #[cfg(any(test, feature = "profiling"))]
     yield_logged: Mutex<Option<Instant>>,
     /// The change log: one bit per [`Change`] kind made since the newest delta was taken.
     changes: AtomicU8,
@@ -710,6 +719,7 @@ impl SavedState {
     /// What a logged change waits for at `now`, for the log: the first rule that holds the capture
     /// back, or `None` when nothing is logged or nothing holds it back.
     #[must_use]
+    #[cfg(any(test, feature = "profiling"))]
     pub fn capture_waits_for(&self, now: Instant) -> Option<&'static str> {
         if !self.is_dirty() {
             return None;
@@ -766,6 +776,7 @@ impl SavedState {
     }
 
     /// Whether a capture that gave way at `now` gets a log line: at most one per `YIELD_LOG_EVERY`.
+    #[cfg(any(test, feature = "profiling"))]
     fn log_yield(&self, now: Instant) -> bool {
         let mut logged = Self::lock(&self.yield_logged);
         let due = logged.is_none_or(|at| now.saturating_duration_since(at) >= YIELD_LOG_EVERY);
@@ -948,7 +959,11 @@ impl Hub {
                 self.work.note_copy_missing(true);
                 self.offer_restore(&delta);
             }
-            Err(e) => nih_error!("VXT Emulator: the saved state is not valid base64: {e}"),
+            Err(e) => {
+                if cfg!(any(debug_assertions, feature = "profiling")) {
+                    nih_error!("VXT Emulator: the saved state is not valid base64: {e}");
+                }
+            }
         }
         self.host_load_set();
     }
@@ -1004,7 +1019,9 @@ impl Hub {
             // Neither: the machine is too busy for the pause; asked again much later.
             Err(StateError::Behind) => Refresh::Behind,
             Err(e) => {
-                log::warn!("VXT Emulator: no fresh state ({e}); the last one is kept");
+                if cfg!(any(debug_assertions, feature = "profiling")) {
+                    log::warn!("VXT Emulator: no fresh state ({e}); the last one is kept");
+                }
                 Refresh::Failed
             }
         }
@@ -1053,39 +1070,46 @@ impl Hub {
     pub(crate) fn run_refresh(&self, now: Instant) {
         let _turn = SavedState::lock(&self.saved.turn);
         let taken = self.saved.begin_refresh();
+        #[cfg(feature = "profiling")]
         let before = usage::process_usage().unwrap_or_default();
+        #[cfg(feature = "profiling")]
         let started = Instant::now();
         let outcome = self.take_delta(REFRESH_TIMEOUT);
+        #[cfg(feature = "profiling")]
         let wall = started.elapsed();
+        #[cfg(feature = "profiling")]
         let after = usage::process_usage().unwrap_or_default();
-        let faults = after.minor_faults.saturating_sub(before.minor_faults);
-        let major = after.major_faults.saturating_sub(before.major_faults);
-        let rss_grow = after.peak_rss_bytes.saturating_sub(before.peak_rss_bytes);
-        let line = |what: &str, t: Option<StateTiming>| {
-            let ms = |d: Duration| d.as_secs_f64() * 1e3;
-            let (encode, wait, delta, payload, delta_bytes) = t.map_or((0.0, 0.0, 0.0, 0, 0), |t| {
-                (ms(t.encode), ms(t.wait), ms(t.delta), t.payload_bytes, t.delta_bytes)
-            });
-            crate::perf::note_line(format!(
-                "t={:.3} refresh {what} wall={:.1}ms encode={encode:.1}ms wait={wait:.1}ms delta={delta:.1}ms \
-                 payload={:.1}MB delta={:.1}KB minflt=+{faults} majflt=+{major} peak_rss=+{:.1}MB changes={}",
-                wall_secs(),
-                ms(wall),
-                payload as f64 / 1e6,
-                delta_bytes as f64 / 1e3,
-                rss_grow as f64 / 1e6,
-                Change::names(taken),
-            ));
-        };
         self.saved.refresh_ended(outcome, taken, now);
-        match outcome {
-            Refresh::Taken(t) => line("ok", Some(t)),
-            Refresh::Failed => line("failed", None),
-            // Every 2 s while the synth gets input at the wrong moments: one line a minute is enough.
-            Refresh::Yielded if self.saved.log_yield(now) => line("gave way", None),
-            Refresh::Behind => line("behind", None),
-            // Asked again every `BUSY_RETRY` while a flow runs: not worth a line each time.
-            Refresh::Yielded | Refresh::Busy | Refresh::NotReady => {}
+        #[cfg(feature = "profiling")]
+        {
+            let faults = after.minor_faults.saturating_sub(before.minor_faults);
+            let major = after.major_faults.saturating_sub(before.major_faults);
+            let rss_grow = after.peak_rss_bytes.saturating_sub(before.peak_rss_bytes);
+            let line = |what: &str, t: Option<StateTiming>| {
+                let ms = |d: Duration| d.as_secs_f64() * 1e3;
+                let (encode, wait, delta, payload, delta_bytes) = t.map_or((0.0, 0.0, 0.0, 0, 0), |t| {
+                    (ms(t.encode), ms(t.wait), ms(t.delta), t.payload_bytes, t.delta_bytes)
+                });
+                crate::perf::note_line(format!(
+                    "t={:.3} refresh {what} wall={:.1}ms encode={encode:.1}ms wait={wait:.1}ms delta={delta:.1}ms \
+                     payload={:.1}MB delta={:.1}KB minflt=+{faults} majflt=+{major} peak_rss=+{:.1}MB changes={}",
+                    wall_secs(),
+                    ms(wall),
+                    payload as f64 / 1e6,
+                    delta_bytes as f64 / 1e3,
+                    rss_grow as f64 / 1e6,
+                    Change::names(taken),
+                ));
+            };
+            match outcome {
+                Refresh::Taken(t) => line("ok", Some(t)),
+                Refresh::Failed => line("failed", None),
+                // Every 2 s while the synth gets input at the wrong moments: one line a minute is enough.
+                Refresh::Yielded if self.saved.log_yield(now) => line("gave way", None),
+                Refresh::Behind => line("behind", None),
+                // Asked again every `BUSY_RETRY` while a flow runs: not worth a line each time.
+                Refresh::Yielded | Refresh::Busy | Refresh::NotReady => {}
+            }
         }
     }
 
@@ -1149,10 +1173,8 @@ impl Hub {
         let signal = self.helpers.signal();
         let _ = self.helpers.spawn("vxt-state", move || {
             let _utility = vxt_engine::qos::set_utility();
-            let mut ticks = 0u32;
-            let mut last: Option<(vxt_engine::Stats, Instant)> = None;
-            let mut last_gate = String::new();
-            let mut last_waits: Option<&'static str> = None;
+            #[cfg(feature = "profiling")]
+            let mut log = RefresherLog::default();
             while signal.sleep(REFRESHER_TICK) {
                 let Some(hub) = weak.upgrade() else { break };
                 if hub.saved.is_stopping() {
@@ -1174,43 +1196,61 @@ impl Hub {
                 if !parked && hub.saved.refresh_due(now) {
                     hub.run_refresh(now);
                 }
-                // What a logged change waits for, when that changes: why a state is not captured.
-                let waits = if parked { None } else { hub.saved.capture_waits_for(now) };
-                if waits != last_waits {
-                    // How long ago the host processed: a guard that holds while no block comes.
-                    let age = hub
-                        .saved
-                        .last_block_age(now)
-                        .map_or_else(|| "never".to_owned(), |d| format!("{:.1} s ago", d.as_secs_f64()));
-                    crate::perf::note_line(format!(
-                        "t={:.3} capture waits for: {} (changes={}, last block {age})",
-                        wall_secs(),
-                        waits.unwrap_or("nothing"),
-                        Change::names(hub.saved.changes())
-                    ));
-                    last_waits = waits;
-                }
-                // Once per two seconds, the engine's counters for the log (JIT compiles especially).
-                ticks = ticks.wrapping_add(1);
-                if parked {
-                    last = None;
-                } else if ticks.is_multiple_of(4)
-                    && let Some(stats) = hub.engine_stats()
-                {
-                    let at = Instant::now();
-                    if let Some((prev, prev_at)) = last {
-                        crate::perf::note_line(engine_line(&prev, &stats, at.duration_since(prev_at)));
-                    }
-                    last = Some((stats, at));
-                    if let Some(gate) = hub.dsp_gate()
-                        && gate != last_gate
-                    {
-                        crate::perf::note_line(format!("t={:.3} dsp gate: {gate}", wall_secs()));
-                        last_gate = gate;
-                    }
-                }
+                #[cfg(feature = "profiling")]
+                log.note(&hub, parked, now);
             }
         });
+    }
+}
+
+/// What the refresher writes to perf.log (profiling builds only): why a capture waits, when that
+/// changes, and the engine's counters every fourth tick (JIT compiles especially).
+#[cfg(feature = "profiling")]
+#[derive(Default)]
+struct RefresherLog {
+    ticks: u32,
+    last: Option<(vxt_engine::Stats, Instant)>,
+    last_gate: String,
+    last_waits: Option<&'static str>,
+}
+
+#[cfg(feature = "profiling")]
+impl RefresherLog {
+    fn note(&mut self, hub: &Hub, parked: bool, now: Instant) {
+        // What a logged change waits for, when that changes: why a state is not captured.
+        let waits = if parked { None } else { hub.saved.capture_waits_for(now) };
+        if waits != self.last_waits {
+            // How long ago the host processed: a guard that holds while no block comes.
+            let age = hub
+                .saved
+                .last_block_age(now)
+                .map_or_else(|| "never".to_owned(), |d| format!("{:.1} s ago", d.as_secs_f64()));
+            crate::perf::note_line(format!(
+                "t={:.3} capture waits for: {} (changes={}, last block {age})",
+                wall_secs(),
+                waits.unwrap_or("nothing"),
+                Change::names(hub.saved.changes())
+            ));
+            self.last_waits = waits;
+        }
+        self.ticks = self.ticks.wrapping_add(1);
+        if parked {
+            self.last = None;
+        } else if self.ticks.is_multiple_of(4)
+            && let Some(stats) = hub.engine_stats()
+        {
+            let at = Instant::now();
+            if let Some((prev, prev_at)) = self.last.take() {
+                crate::perf::note_line(engine_line(&prev, &stats, at.duration_since(prev_at)));
+            }
+            self.last = Some((stats, at));
+            if let Some(gate) = hub.dsp_gate()
+                && gate != self.last_gate
+            {
+                crate::perf::note_line(format!("t={:.3} dsp gate: {gate}", wall_secs()));
+                self.last_gate = gate;
+            }
+        }
     }
 }
 
@@ -1276,6 +1316,7 @@ pub fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
 /// actually executed (not idle-skipped) per second of worker time, which falls when the worker
 /// runs on a slower core or is interrupted, rather than because the patch needs more work.
 #[allow(clippy::cast_precision_loss, reason = "rates for a log line")]
+#[cfg(feature = "profiling")]
 fn engine_line(prev: &vxt_engine::Stats, now: &vxt_engine::Stats, wall: Duration) -> String {
     let wall = wall.as_secs_f64().max(1e-6);
     let cycles = now.cycles.saturating_sub(prev.cycles) as f64;

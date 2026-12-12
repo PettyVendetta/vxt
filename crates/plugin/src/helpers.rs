@@ -103,7 +103,11 @@ impl Helpers {
         };
         match std::thread::Builder::new().name(name.into()).spawn(f) {
             Ok(handle) => threads.handles.push(handle),
-            Err(e) => log::warn!("VXT Emulator: the {name} thread did not start: {e}"),
+            Err(e) => {
+                if cfg!(any(debug_assertions, feature = "profiling")) {
+                    log::warn!("VXT Emulator: the {name} thread did not start: {e}");
+                }
+            }
         }
         Ok(())
     }

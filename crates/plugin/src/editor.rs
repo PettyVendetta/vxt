@@ -1462,8 +1462,16 @@ fn apply_package(state: &mut State, path: &Path) {
     if let Some(dir) = config::app_support_dir() {
         match config::save_package(&dir, path) {
             Ok(true) => {}
-            Ok(false) => nih_plug::nih_log!("package path can't be stored in config.txt, kept in this instance only"),
-            Err(e) => nih_plug::nih_log!("could not save the package path to config.txt: {e}"),
+            Ok(false) => {
+                if cfg!(any(debug_assertions, feature = "profiling")) {
+                    nih_plug::nih_log!("package path can't be stored in config.txt, kept in this instance only");
+                }
+            }
+            Err(e) => {
+                if cfg!(any(debug_assertions, feature = "profiling")) {
+                    nih_plug::nih_log!("could not save the package path to config.txt: {e}");
+                }
+            }
         }
     }
     state.hub.set_package(path);

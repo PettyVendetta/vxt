@@ -1,4 +1,6 @@
-//! Audio-callback timing, for diagnosing host CPU meters.
+//! Audio-callback timing, for diagnosing host CPU meters. Profiling builds only
+//! (`--features profiling`): a release build has no logger thread, no timing calls and no line
+//! formatting, and writes no `perf.log`.
 //!
 //! The audio thread only updates atomics. A logger thread appends lines every two seconds to
 //! `perf.log` in the application support folder (kept under [`MAX_LOG_BYTES`]):

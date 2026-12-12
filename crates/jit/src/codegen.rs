@@ -208,17 +208,23 @@ pub fn compile_region(
         return Err(format!("register accesses differ between emissions: {first:?} and {second:?}"));
     }
     // Diagnostic: with SH4_JIT_DISASM=<hex pc>, print the IR and host code of the function whose
-    // entry unit starts at that PC.
-    let disasm = std::env::var("SH4_JIT_DISASM")
-        .ok()
-        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
-        .is_some_and(|pc| region.units.iter().any(|u| u.steps.iter().any(|s| s.pc == pc)));
+    // entry unit starts at that PC. Debug and profiling builds only: release builds never read the
+    // variable.
+    let disasm = cfg!(any(debug_assertions, feature = "profiling"))
+        && std::env::var("SH4_JIT_DISASM")
+            .ok()
+            .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+            .is_some_and(|pc| region.units.iter().any(|u| u.steps.iter().any(|s| s.pc == pc)));
     if disasm {
         ctx.set_disasm(true);
+        #[cfg(any(debug_assertions, feature = "profiling"))]
         eprintln!("jit disasm: IR\n{}", ctx.func.display());
     }
     module.define_function(func_id, &mut ctx).map_err(|e| e.to_string())?;
-    if disasm && let Some(code) = ctx.compiled_code() {
+    if disasm
+        && let Some(code) = ctx.compiled_code()
+        && cfg!(any(debug_assertions, feature = "profiling"))
+    {
         eprintln!("jit disasm: host code\n{}", code.vcode.as_deref().unwrap_or("(none)"));
     }
     module.clear_context(&mut ctx);

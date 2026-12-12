@@ -211,8 +211,16 @@ struct Entry {
     /// Region formation was tried from this block and failed, so it is not tried again.
     no_region: bool,
     /// Profile counters of a region (see `codegen::SITE_*`); empty unless profiling.
+    #[cfg_attr(
+        not(any(debug_assertions, feature = "profiling")),
+        allow(dead_code, reason = "read by the profile dump only")
+    )]
     counters: Box<[Cell<u64>]>,
     /// The kind of each counter.
+    #[cfg_attr(
+        not(any(debug_assertions, feature = "profiling")),
+        allow(dead_code, reason = "read by the profile dump only")
+    )]
     kinds: Vec<u8>,
     /// Runs of this block, and runs that left early.
     runs: u64,
@@ -335,7 +343,8 @@ impl Jit {
             live: 0,
             seq: 0,
             region_hot,
-            profile: std::env::var_os("SH4_JIT_PROFILE").is_some(),
+            profile: cfg!(any(debug_assertions, feature = "profiling"))
+                && std::env::var_os("SH4_JIT_PROFILE").is_some(),
             stops: vec![0; runtime::STOP_BYTES].into_boxed_slice(),
             base_stops: vec![0; runtime::STOP_BYTES].into_boxed_slice(),
             loop_stops: false,
@@ -666,7 +675,9 @@ impl Jit {
         }
         match done.result {
             Err(e) => {
-                eprintln!("jit: block {:08x} not compiled: {e}", key.0);
+                if cfg!(any(debug_assertions, feature = "profiling")) {
+                    eprintln!("jit: block {:08x} not compiled: {e}", key.0);
+                }
                 self.stats.compile_failures += 1;
                 self.failed.insert(key);
             }
@@ -791,7 +802,9 @@ impl Jit {
         let built = match worker::build(&mut self.module, self.helper, &name, region, hot, self.profile, self.block_timing) {
             Ok(built) => built,
             Err(e) => {
-                eprintln!("jit: block {pc:08x} not compiled: {e}");
+                if cfg!(any(debug_assertions, feature = "profiling")) {
+                    eprintln!("jit: block {pc:08x} not compiled: {e}");
+                }
                 self.stats.compile_failures += 1;
                 return None;
             }
@@ -939,7 +952,11 @@ impl Jit {
                 self.module = module;
                 self.helper = helper;
             }
-            Err(e) => eprintln!("jit: cannot restart code generation: {e}"),
+            Err(e) => {
+                if cfg!(any(debug_assertions, feature = "profiling")) {
+                    eprintln!("jit: cannot restart code generation: {e}");
+                }
+            }
         }
     }
 }
@@ -969,6 +986,8 @@ fn steps_match<B: Bus>(bus: &mut B, region: &Region) -> bool {
     })
 }
 
+/// Debug and profiling builds only: a release build has no block profile to print.
+#[cfg(any(debug_assertions, feature = "profiling"))]
 impl Drop for Jit {
     /// With `SH4_JIT_PROFILE` set in the environment, print the hottest blocks and the opcode mix
     /// of the block runs when the cache is dropped (diagnostics only).

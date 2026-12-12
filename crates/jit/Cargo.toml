@@ -15,6 +15,10 @@ cranelift-module = "0.138.0"
 cranelift-native = "0.138.0"
 sh4.workspace = true
 
+[features]
+# Diagnostic output and the block profile (SH4_JIT_PROFILE, SH4_JIT_DISASM). Off in release builds, which print nothing.
+profiling = ["sh4/profiling"]
+
 # This is the only crate in the workspace that may use `unsafe` (see docs/jit.md). Every unsafe
 # block carries a SAFETY comment; the workspace clippy set applies unchanged.
 [lints.rust]

@@ -218,7 +218,9 @@ fn write_record(record: &Record) {
         .map_or(Ok(()), fs::create_dir_all)
         .and_then(|()| fs::write(&temp, format_record(record)))
         .and_then(|()| fs::rename(&temp, &path));
-    if let Err(e) = result {
+    if cfg!(any(debug_assertions, feature = "profiling"))
+        && let Err(e) = result
+    {
         log::warn!("VXT Emulator: could not save the update check: {e}");
     }
 }
@@ -331,7 +333,9 @@ fn begin_check_at(url: String) {
         Err(e) => {
             #[cfg(test)]
             LIVE.fetch_sub(1, Ordering::SeqCst);
-            log::warn!("VXT Emulator: could not start the update check: {e}");
+            if cfg!(any(debug_assertions, feature = "profiling")) {
+                log::warn!("VXT Emulator: could not start the update check: {e}");
+            }
             set_status(Status::Failed);
             IN_FLIGHT.store(false, Ordering::SeqCst);
         }
@@ -370,13 +374,15 @@ fn fetch(agent: &ureq::Agent, url: &str) -> Option<Release> {
     match fetch_json(agent, url) {
         Ok(json) => {
             let release = parse_release(&json);
-            if release.is_none() {
+            if cfg!(any(debug_assertions, feature = "profiling")) && release.is_none() {
                 log::warn!("VXT Emulator: the update check got no usable release");
             }
             release
         }
         Err(e) => {
-            log::warn!("VXT Emulator: the update check failed: {e}");
+            if cfg!(any(debug_assertions, feature = "profiling")) {
+                log::warn!("VXT Emulator: the update check failed: {e}");
+            }
             None
         }
     }

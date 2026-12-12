@@ -456,6 +456,7 @@ impl Cpu {
             3 => c.tea = v,
             4 => {
                 if v & 1 != 0 && !self.mmu_warned {
+                    #[cfg(any(debug_assertions, feature = "profiling"))]
                     eprintln!("sh4: MMUCR.AT set ({v:#010x}); MMU not emulated, identity mapping kept");
                     self.mmu_warned = true;
                 }

@@ -146,7 +146,11 @@ impl<T> Routed<T> {
         match self.owners.pop_front() {
             Some(Owner::Editor) => self.editor.push_back(answer),
             Some(Owner::Hub) => self.hub.push_back(answer),
-            None => log::warn!("VXT Emulator: dropped an engine answer with no request known for it"),
+            None => {
+                if cfg!(any(debug_assertions, feature = "profiling")) {
+                    log::warn!("VXT Emulator: dropped an engine answer with no request known for it");
+                }
+            }
         }
     }
 
@@ -1199,11 +1203,14 @@ impl Hub {
     }
 
     /// The running engine's counters, if one runs. Takes the slot lock: not for the audio thread.
+    /// Profiling builds only (perf.log).
+    #[cfg(feature = "profiling")]
     pub(crate) fn engine_stats(&self) -> Option<Stats> {
         self.lock_slot().engine.as_ref().map(EngineHandle::stats)
     }
 
-    /// The native DSP kernel gate's last decision, for perf.log.
+    /// The native DSP kernel gate's last decision, for perf.log. Profiling builds only.
+    #[cfg(feature = "profiling")]
     pub(crate) fn dsp_gate(&self) -> Option<String> {
         self.lock_slot().engine.as_ref().map(EngineHandle::dsp_gate)
     }

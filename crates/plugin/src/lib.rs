@@ -22,16 +22,16 @@ mod midi;
 mod mute;
 pub mod panels;
 pub mod native_ui;
+/// The audio-callback timing log (`perf.log`): profiling builds only.
+#[cfg(feature = "profiling")]
 mod perf;
 mod settings;
 mod skin;
 mod state;
-/// CPU use of the process and its threads. Public only for the `cpu_soak` example, which needs the
-/// `profiling` feature.
+/// CPU use of the process and its threads, for the perf log. Public only for the `cpu_soak` example.
+/// Profiling builds only.
 #[cfg(feature = "profiling")]
 pub mod threads;
-#[cfg(not(feature = "profiling"))]
-mod threads;
 mod update;
 mod work_copy;
 pub mod window_scale;
@@ -146,7 +146,8 @@ pub struct VxtEmulator {
     /// Mutes the output with click-free ramps while the editor writes a random patch or anything
     /// loads (see `mute` and `Hub::mute_wanted`).
     mute: OutputMute,
-    /// Audio-callback timing, logged to `perf.log` (see `perf`).
+    /// Audio-callback timing, logged to `perf.log` (see `perf`). Profiling builds only.
+    #[cfg(feature = "profiling")]
     perf: Arc<perf::Perf>,
 }
 
@@ -217,8 +218,13 @@ pub struct VxtParams {
 /// Cap logging at warnings for the whole process. The JIT's code generator (Cranelift) logs
 /// every compiled function at info level, millions of lines per minute, which a host captures
 /// and which stalls the engine thread.
+///
+/// A release build logs nothing at all, and no environment variable turns it on: the level is off,
+/// which also silences nih-plug's logger and the vendored UI's `log` calls.
 fn quiet_logging() {
-    if std::env::var_os("VXT_LOG_INFO").is_none() {
+    if !cfg!(any(debug_assertions, feature = "profiling")) {
+        log::set_max_level(log::LevelFilter::Off);
+    } else if std::env::var_os("VXT_LOG_INFO").is_none() {
         log::set_max_level(log::LevelFilter::Warn);
     }
 }
@@ -275,6 +281,7 @@ impl VxtEmulator {
             clock: clock::ClockGen::new(FREE_RUN_CLOCK),
             clock_block: clock::Block::default(),
             daw_sync: start.daw_sync,
+            #[cfg(feature = "profiling")]
             perf: Arc::new(perf::Perf::default()),
             resampler: None,
             in_resampler: None,
@@ -351,7 +358,11 @@ impl VxtEmulator {
         let persisted = self.params.package_path.lock().map(|p| p.clone()).unwrap_or_default();
         match config::resolve_package(&persisted) {
             Some(package) => self.hub.ensure_package_and_card(&package, card),
-            None => nih_log!("VXT Emulator: no package configured (set {} or config.txt)", config::PACKAGE_ENV),
+            None => {
+                if cfg!(any(debug_assertions, feature = "profiling")) {
+                    nih_log!("VXT Emulator: no package configured (set {} or config.txt)", config::PACKAGE_ENV);
+                }
+            }
         }
     }
 }
@@ -369,6 +380,27 @@ impl Drop for VxtEmulator {
         if INSTANCES.fetch_sub(1, Ordering::AcqRel) == 1 {
             update::shutdown();
         }
+    }
+}
+
+impl VxtEmulator {
+    /// One `process()` call for perf.log: its phases are `[exchange, midi]` (from `t0`), the rest of
+    /// it is the render. Profiling builds only.
+    #[cfg(feature = "profiling")]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "block budget in ns")]
+    fn record_call(&self, t0: std::time::Instant, samples: usize, [t_exchange, t_midi]: [std::time::Duration; 2], events: u64) {
+        let total = t0.elapsed();
+        let budget_ns = (f64::from(u32::try_from(samples).unwrap_or(u32::MAX)) / self.sample_rate * 1e9) as u64;
+        self.perf.record(&perf::Sample {
+            start_ns: perf::ns_of(t0),
+            block: samples as u64,
+            budget_ns,
+            total_ns: total.as_nanos() as u64,
+            exchange_ns: t_exchange.as_nanos() as u64,
+            midi_ns: t_midi.saturating_sub(t_exchange).as_nanos() as u64,
+            render_ns: total.saturating_sub(t_midi).as_nanos() as u64,
+            events,
+        });
     }
 }
 
@@ -454,7 +486,9 @@ impl Plugin for VxtEmulator {
             match HostResampler::new(self.sample_rate, max_block) {
                 Ok(r) => Some(r),
                 Err(e) => {
-                    nih_error!("VXT Emulator: cannot build the sample-rate converter: {e}");
+                    if cfg!(any(debug_assertions, feature = "profiling")) {
+                        nih_error!("VXT Emulator: cannot build the sample-rate converter: {e}");
+                    }
                     return false;
                 }
             }
@@ -465,7 +499,9 @@ impl Plugin for VxtEmulator {
             match InputResampler::new(self.sample_rate, max_block) {
                 Ok(r) => Some(r),
                 Err(e) => {
-                    nih_error!("VXT Emulator: cannot build the input sample-rate converter: {e}");
+                    if cfg!(any(debug_assertions, feature = "profiling")) {
+                        nih_error!("VXT Emulator: cannot build the input sample-rate converter: {e}");
+                    }
                     return false;
                 }
             }
@@ -482,6 +518,7 @@ impl Plugin for VxtEmulator {
         }
         self.start_engine();
         self.hub.start_refresher();
+        #[cfg(feature = "profiling")]
         self.perf.start_logger(&self.hub.helpers);
         // Latency: the frames the engine keeps queued ahead of the audio side, plus the converter.
         self.report_latency(self.hub.fill_frames(), |samples| context.set_latency_samples(samples));
@@ -503,6 +540,7 @@ impl Plugin for VxtEmulator {
         self.take_new_port();
 
         self.apply_buffer(buffer.samples(), context);
+        #[cfg(feature = "profiling")]
         let t_exchange = t0.elapsed();
         // PANIC from the editor releases every note before this block's events are queued.
         if self.hub.take_all_notes_off() {
@@ -515,9 +553,13 @@ impl Plugin for VxtEmulator {
         let to_engine = ENGINE_RATE / self.sample_rate;
         self.prepare_clock(context.transport(), buffer.samples(), t0);
         let mut clock_sent = 0;
+        #[cfg(feature = "profiling")]
         let mut events = 0u64;
         while let Some(event) = context.next_event() {
-            events += 1;
+            #[cfg(feature = "profiling")]
+            {
+                events += 1;
+            }
             // Clock bytes due at or before this event go first, so the two stay in time order. They
             // are not state changes: nothing is logged for them.
             clock_sent = self.relay_clock(clock_sent, event.timing(), to_engine);
@@ -548,6 +590,7 @@ impl Plugin for VxtEmulator {
             self.relay.flush(a, lead);
         }
 
+        #[cfg(feature = "profiling")]
         let t_midi = t0.elapsed();
         // External stereo audio input: capture host input BEFORE overwriting `buffer` with output,
         // so V-Synth `ExtIn` and `VC-2 Vocal Designer` receive real-time DAW audio.
@@ -613,20 +656,10 @@ impl Plugin for VxtEmulator {
                 right[i] = 0.0;
             }
         }
-        let total = t0.elapsed();
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "block budget in ns")]
-        let budget_ns = (f64::from(u32::try_from(samples).unwrap_or(u32::MAX)) / self.sample_rate * 1e9) as u64;
-        #[allow(clippy::cast_possible_truncation, reason = "durations of one audio block fit u64 ns")]
-        self.perf.record(&perf::Sample {
-            start_ns: perf::ns_of(t0),
-            block: samples as u64,
-            budget_ns,
-            total_ns: total.as_nanos() as u64,
-            exchange_ns: t_exchange.as_nanos() as u64,
-            midi_ns: t_midi.saturating_sub(t_exchange).as_nanos() as u64,
-            render_ns: total.saturating_sub(t_midi).as_nanos() as u64,
-            events,
-        });
+        #[cfg(feature = "profiling")]
+        {
+            self.record_call(t0, samples, [t_exchange, t_midi], events);
+        }
         ProcessStatus::KeepAlive
     }
 }
@@ -741,21 +774,25 @@ mod tests {
     }
 
     /// The host deactivates the plugin and destroys it at once, with every kind of helper thread
-    /// pending: the refresher, the perf logger, a park, a flush and a background engine stop. When
-    /// the drop returns none of them is running, and the drop did not wait out a tick or the grace.
+    /// pending: the refresher, a park, a flush, a background engine stop and (profiling builds) the
+    /// perf logger. When the drop returns none of them is running, and the drop did not wait out a
+    /// tick or the grace.
     #[test]
     fn dropping_the_plugin_joins_every_helper_thread() {
         let missing = std::path::Path::new(crate::hub::tests::MISSING);
         let mut plugin = VxtEmulator::default();
         plugin.hub.set_package(missing);
         plugin.hub.start_refresher();
+        #[cfg(feature = "profiling")]
         let log = std::env::temp_dir().join(format!("vxt-perf-drop-test-{}.log", std::process::id()));
+        #[cfg(feature = "profiling")]
         plugin.perf.start_logger_to(log.clone(), &plugin.hub.helpers);
         plugin.hub.set_package(missing);
         plugin.hub.saved.note_change(crate::state::Change::Other);
         plugin.deactivate();
         let live = plugin.hub.helpers.live();
-        assert!(live.load(Ordering::SeqCst) >= 3, "the refresher, the logger and the park are pending");
+        let pending = if cfg!(feature = "profiling") { 3 } else { 2 };
+        assert!(live.load(Ordering::SeqCst) >= pending, "the helper threads are pending");
 
         let started = std::time::Instant::now();
         drop(plugin);
@@ -763,6 +800,7 @@ mod tests {
         eprintln!("plugin drop: took {took:?}");
         assert_eq!(live.load(Ordering::SeqCst), 0, "a helper thread outlived the plugin");
         assert!(took < crate::hub::tests::STOP_BOUND, "the drop took {took:?}");
+        #[cfg(feature = "profiling")]
         let _ = std::fs::remove_file(log);
     }
 
