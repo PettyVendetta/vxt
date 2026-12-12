@@ -36,6 +36,9 @@ use crate::worker::background_qos;
 pub const CODE_FORMAT: u32 = 1;
 /// The largest size the writer lets the file reach.
 pub const MAX_FILE_BYTES: u64 = 256 << 20;
+/// How close to the cap a file counts as full for [`CodeCache::needs_compaction`]: a saved block is a few
+/// KiB, so the writer has room for many more records after this margin is passed.
+const CAP_MARGIN: u64 = 1 << 20;
 /// The Cranelift version the saved code was generated with.
 pub const CRANELIFT_VERSION: &str = "0.138.0";
 
@@ -201,6 +204,9 @@ impl SavedEntry {
             let offset = r.u32()?;
             let kind = RelocKind::from_u8(r.u8()?)?;
             let addend = r.i64()?;
+            if u64::from(offset) + kind.width() > bytes.len() as u64 {
+                return None;
+            }
             relocs.push(SavedReloc { offset, kind, addend });
         }
         r.finished().then_some(SavedCode { alignment, bytes, relocs })
@@ -216,6 +222,10 @@ pub struct CodeCache {
     count: usize,
     distinct: usize,
     size: u64,
+    /// The size the writer lets the file reach.
+    cap: u64,
+    /// Set by the writer when it drops a record because the file has no room for it.
+    at_cap: Arc<AtomicBool>,
     /// Set by `Drop`: a compaction in progress stops, and a queued one is skipped.
     stop_compaction: Arc<AtomicBool>,
     writer: Option<Writer>,
@@ -284,11 +294,13 @@ impl CodeCache {
             .map(|(offset, _)| SavedEntry { map: Arc::clone(map), offset: *offset })
     }
 
-    /// Whether the file is worth compacting: this cache is writable, and it holds more than 1.5 times as
-    /// many entries as distinct `(pc, key, steps)`, or its file has reached [`MAX_FILE_BYTES`].
+    /// Whether the file is worth compacting: this cache is writable, and either it is full (the writer
+    /// has dropped a record for want of room, or the file is within [`CAP_MARGIN`] of its cap), or it
+    /// holds more than 1.5 times as many entries as distinct `(pc, key, steps)`.
     #[must_use]
     pub fn needs_compaction(&self) -> bool {
-        self.is_writable() && (self.size >= MAX_FILE_BYTES || self.count * 2 > self.distinct * 3)
+        let full = self.at_cap.load(Ordering::Relaxed) || self.size.saturating_add(CAP_MARGIN) >= self.cap;
+        self.is_writable() && (full || self.count * 2 > self.distinct * 3)
     }
 
     /// Ask the writer to compact the file in the background. It writes `<path>.new` with one copy of each
@@ -349,6 +361,8 @@ fn open_with(path: &Path, key: CodeKey, block_timing: bool, cap: u64) -> CodeCac
         count: 0,
         distinct: 0,
         size: 0,
+        cap,
+        at_cap: Arc::new(AtomicBool::new(false)),
         stop_compaction: Arc::clone(&stop_compaction),
         writer: None,
     };
@@ -362,7 +376,9 @@ fn open_with(path: &Path, key: CodeKey, block_timing: bool, cap: u64) -> CodeCac
     let mut writable = rw.is_some();
     let Some(mut file) = rw.or_else(|| File::open(path).ok()) else { return cache };
     let Some(mut scan) = Scan::read(&mut file, key) else { return cache };
-    if writable && (!scan.header_ok || scan.good_end < scan.file_len) {
+    if scan.io_error {
+        writable = false;
+    } else if writable && (!scan.header_ok || scan.good_end < scan.file_len) {
         // Drop the map before the file changes under it.
         let good_end = scan.header_ok.then_some(scan.good_end);
         drop(scan);
@@ -376,17 +392,19 @@ fn open_with(path: &Path, key: CodeKey, block_timing: bool, cap: u64) -> CodeCac
     cache.count = scan.count;
     cache.distinct = scan.distinct;
     cache.size = size;
+    cache.cap = cap;
     if !writable || file.seek(SeekFrom::Start(size)).is_err() {
         return cache;
     }
     let (tx, rx) = sync_channel::<WriterMsg>(QUEUE);
     let new_path = with_suffix(path, ".new");
     let tmp_path = with_suffix(path, ".new.tmp");
+    let at_cap = Arc::clone(&cache.at_cap);
     let spawned = thread::Builder::new().name("sh4-jit-cache-writer".to_owned()).spawn(move || {
         let mut file = file;
         background_qos();
         let target = Compaction { new_path: &new_path, tmp_path: &tmp_path, key, stop: &stop_compaction };
-        write_loop(&mut file, &rx, size, cap, &target);
+        write_loop(&mut file, &rx, size, cap, &at_cap, &target);
     });
     if let Ok(handle) = spawned {
         cache.writer = Some(Writer { tx: Some(tx), handle: Some(handle), _lock: lock });
@@ -445,6 +463,9 @@ struct Scan {
     good_end: u64,
     file_len: u64,
     header_ok: bool,
+    /// A read failed (not the end of the file). The good part is still valid, but the rest of the file
+    /// is unknown, so it must not be cut back.
+    io_error: bool,
 }
 
 impl Scan {
@@ -452,8 +473,16 @@ impl Scan {
     /// the file. `None` if the file cannot be read or mapped, or the map is shorter than the good part.
     fn read(file: &mut File, key: CodeKey) -> Option<Self> {
         let file_len = file.metadata().map_or(0, |m| m.len());
-        let mut scan =
-            Self { map: None, index: Index::new(), count: 0, distinct: 0, good_end: 0, file_len, header_ok: false };
+        let mut scan = Self {
+            map: None,
+            index: Index::new(),
+            count: 0,
+            distinct: 0,
+            good_end: 0,
+            file_len,
+            header_ok: false,
+            io_error: false,
+        };
         if file_len < HEADER_LEN as u64 {
             return Some(scan);
         }
@@ -467,17 +496,26 @@ impl Scan {
         let mut framed = Vec::new();
         let mut len_bytes = [0u8; 4];
         loop {
-            if file.read_exact(&mut len_bytes).is_err() {
-                break;
+            match file.read_exact(&mut len_bytes) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(_) => {
+                    scan.io_error = true;
+                    break;
+                }
             }
             let len = u32::from_le_bytes(len_bytes) as usize;
             if len < 8 {
                 break;
             }
             framed.clear();
-            let Ok(n) = Read::by_ref(file).take(len as u64).read_to_end(&mut framed) else { break };
-            if n != len {
-                break;
+            match Read::by_ref(file).take(len as u64).read_to_end(&mut framed) {
+                Ok(n) if n == len => {}
+                Ok(_) => break,
+                Err(_) => {
+                    scan.io_error = true;
+                    break;
+                }
             }
             let Some(body) = checked_body(&framed) else { break };
             let Some((pc, k, steps)) = read_head(&mut Reader::new(body)) else { break };
@@ -516,9 +554,17 @@ struct Compaction<'a> {
 }
 
 /// The writer thread: appends the records it is sent, in batches of one `write_all` each, and compacts
-/// the file when it is sent a compaction request, until the file would pass `cap` or a write fails. Then
-/// it returns, which drops the channel's receiver. Messages are handled in the order sent.
-fn write_loop(file: &mut File, rx: &Receiver<WriterMsg>, mut size: u64, cap: u64, target: &Compaction) {
+/// the file when it is sent a compaction request, until a write fails. A record that would take the file
+/// past `cap` is dropped and `at_cap` is set; the thread goes on handling messages, so a compaction still
+/// runs and the queue still drains. Messages are handled in the order sent.
+fn write_loop(
+    file: &mut File,
+    rx: &Receiver<WriterMsg>,
+    mut size: u64,
+    cap: u64,
+    at_cap: &AtomicBool,
+    target: &Compaction,
+) {
     let mut batch = Vec::new();
     let mut pending = None;
     loop {
@@ -540,18 +586,17 @@ fn write_loop(file: &mut File, rx: &Receiver<WriterMsg>, mut size: u64, cap: u64
             }
             WriterMsg::Record(first) => {
                 batch.clear();
-                let mut full = false;
                 let mut next = Some(first);
                 let mut taken = 0;
                 while let Some(rec) = next.take() {
                     if let Some(entry) = encode(&rec) {
                         let total = size + entry.len() as u64;
                         if total > cap {
-                            full = true;
-                            break;
+                            at_cap.store(true, Ordering::Relaxed);
+                        } else {
+                            size = total;
+                            batch.extend_from_slice(&entry);
                         }
-                        size = total;
-                        batch.extend_from_slice(&entry);
                     }
                     taken += 1;
                     if taken == BATCH {
@@ -566,7 +611,7 @@ fn write_loop(file: &mut File, rx: &Receiver<WriterMsg>, mut size: u64, cap: u64
                         Err(_) => break,
                     }
                 }
-                if file.write_all(&batch).is_err() || full {
+                if file.write_all(&batch).is_err() {
                     return;
                 }
             }
@@ -615,18 +660,14 @@ fn latest_entries(
             return None;
         }
         let mut len_bytes = [0u8; 4];
-        if reader.read_exact(&mut len_bytes).is_err() {
-            break;
-        }
+        reader.read_exact(&mut len_bytes).ok()?;
         let len = u32::from_le_bytes(len_bytes);
         let total = 4 + u64::from(len);
         if len < 8 || pos + total > size {
             break;
         }
         framed.resize(len as usize, 0);
-        if reader.read_exact(&mut framed).is_err() {
-            break;
-        }
+        reader.read_exact(&mut framed).ok()?;
         let Some(body) = checked_body(&framed) else { break };
         let Some((pc, key, steps)) = read_head(&mut Reader::new(body)) else { break };
         latest.insert((pc, key, steps), (pos, total));
@@ -990,6 +1031,62 @@ mod tests {
         drop(tx);
         drop(cache);
         assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 2);
+    }
+
+    #[test]
+    fn a_full_file_compacts_and_takes_appends_again() {
+        let dir = TempDir::new("full-compacts");
+        let key = CodeKey(7);
+        // Room for four copies of record 0. Records past the cap are dropped, and the writer goes on.
+        let one = entry_len(0) as u64;
+        let cap = HEADER_LEN as u64 + 4 * one;
+        let cache = CodeCache::open_with_cap(&dir.file(), key, true, cap);
+        let tx = cache.sink().expect("writable");
+        for _ in 0..10 {
+            tx.send(WriterMsg::Record(record(0))).expect("writer alive");
+        }
+        drop(tx);
+        let started = Instant::now();
+        while !cache.at_cap.load(Ordering::Relaxed) {
+            assert!(started.elapsed() < Duration::from_secs(10), "the writer never reported the cap");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(cache.needs_compaction());
+        cache.compact_in_background(HashSet::new());
+        cache.close_after_queue();
+        let cache = CodeCache::open_with_cap(&dir.file(), key, true, cap);
+        assert_eq!(cache.len(), 1, "the compacted copy holds one copy of record 0");
+        assert!(!with_suffix(&dir.file(), ".new").exists(), "the copy was adopted");
+        let tx = cache.sink().expect("writable");
+        tx.send(WriterMsg::Record(record(1))).expect("writer alive");
+        drop(tx);
+        drop(cache);
+        let cache = CodeCache::open_with_cap(&dir.file(), key, true, cap);
+        assert_eq!(cache.len(), 2);
+        let rec = record(1);
+        assert!(cache.find(rec.pc, rec.key, &rec.steps).is_some(), "the append after compaction is read back");
+    }
+
+    #[test]
+    fn a_relocation_past_the_code_is_rejected() {
+        let dir = TempDir::new("reloc-range");
+        let key = CodeKey(7);
+        // Record 0 has 16 bytes of code. An 8-byte field at offset 9 would end one byte past them.
+        let mut bad = record(0);
+        bad.code.relocs[0].offset = 9;
+        write(&dir.file(), key, [bad]);
+        let cache = CodeCache::open(&dir.file(), key, true);
+        let rec = record(0);
+        let entry = cache.find(rec.pc, rec.key, &rec.steps).expect("saved");
+        assert_eq!(entry.code(), None);
+        // At offset 8 the field ends with the code, and is accepted.
+        let dir = TempDir::new("reloc-edge");
+        let mut edge = record(0);
+        edge.code.relocs[0].offset = 8;
+        write(&dir.file(), key, [edge]);
+        let cache = CodeCache::open(&dir.file(), key, true);
+        let entry = cache.find(rec.pc, rec.key, &rec.steps).expect("saved");
+        assert!(entry.code().is_some());
     }
 
     #[test]

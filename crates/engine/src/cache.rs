@@ -170,7 +170,8 @@ mod tests {
         let other_hash = code_cache_path(&dir, "abd", CardMode::VSynth, CodeKey(1));
         let snapshot = snapshot_path_for(&dir, "abc", CardMode::VSynth);
         // Files of an older snapshot version, an older code format, and of a hash that is a prefix of "abc".
-        let older_snapshot = dir.join(format!("abc-v{}-jit-c{CODE_FORMAT}-0000000000000003.code", SNAPSHOT_VERSION - 1));
+        let older_snapshot =
+            dir.join(format!("abc-v{}-jit-c{CODE_FORMAT}-0000000000000003.code", SNAPSHOT_VERSION - 1));
         let older_format = dir.join(format!("abc-v{SNAPSHOT_VERSION}-jit-c0-0000000000000004.code"));
         let longer_hash = dir.join(format!("abcd-v{SNAPSHOT_VERSION}-jit-c{CODE_FORMAT}-0000000000000001.code"));
         let other_card_name = dir.join(format!("abc-vc2-v{SNAPSHOT_VERSION}-jit-c{CODE_FORMAT}-0000000000000001.code"));

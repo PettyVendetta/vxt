@@ -20,6 +20,14 @@ pub enum RelocKind {
 }
 
 impl RelocKind {
+    /// The number of bytes of the field the relocation writes.
+    #[must_use]
+    pub fn width(self) -> u64 {
+        match self {
+            Self::Abs8 => 8,
+        }
+    }
+
     /// The kind of a Cranelift relocation, when saved code may hold it.
     #[must_use]
     pub fn from_cranelift(r: Reloc) -> Option<Self> {
