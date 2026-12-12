@@ -92,7 +92,6 @@ pub fn to_saved(code: &BlockCode, helper: FuncId) -> Option<SavedCode> {
 ///
 /// # Errors
 /// Fails if the name cannot be declared or the module rejects the definition.
-#[allow(dead_code, reason = "the code cache defines saved code in a later change")]
 pub(crate) fn define_saved(
     module: &mut cranelift_jit::JITModule,
     helper: FuncId,
@@ -113,6 +112,7 @@ pub(crate) fn define_saved(
 
 #[cfg(test)]
 mod tests {
+    use cranelift_codegen::ir::LibCall;
     use cranelift_jit::JITModule;
     use cranelift_module::Module;
 
@@ -196,6 +196,22 @@ mod tests {
         assert_ne!(other, helper);
         code.relocs[0].name = ModuleRelocTarget::user(0, other.as_u32());
         assert!(to_saved(&code, helper).is_none());
+    }
+
+    #[test]
+    fn relocations_of_other_kinds_or_targets_are_not_saved() {
+        let region = block(&[(0x1_0000, helper_program())]);
+        let fresh = || {
+            let (mut module, helper) = new_module().expect("module");
+            let code = compile_region_code(&mut module, helper, "f", &region, None, false, true).expect("compile");
+            (code, helper)
+        };
+        let (mut lib, helper) = fresh();
+        lib.relocs[0].name = ModuleRelocTarget::LibCall(LibCall::Probestack);
+        assert!(to_saved(&lib, helper).is_none());
+        let (mut kind, helper) = fresh();
+        kind.relocs[0].kind = Reloc::Abs4;
+        assert!(to_saved(&kind, helper).is_none());
     }
 
     #[test]

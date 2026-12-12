@@ -21,13 +21,16 @@ mod tests;
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use cranelift_jit::JITModule;
 
 type BlockFn = runtime::BlockFn;
+use code_cache::CodeCache;
 use cranelift_module::FuncId;
 use sh4::{Bus, Cpu, RamRegion};
-use worker::{Built, Job, Worker};
+use worker::{Built, Job, Source, Worker};
 
 pub use discover::{MAX_BLOCK_STEPS, StepInfo, discover};
 pub use region::{MAX_REGION_STEPS, MAX_REGION_UNITS, Region};
@@ -176,6 +179,15 @@ pub struct Stats {
     pub async_stale: u64,
     /// Lookups answered "interpret" because the block's compile was still pending.
     pub pending_lookups: u64,
+    /// Results installed from the code cache (a subset of `async_installs`).
+    pub cache_installs: u64,
+    /// Cache entries not used: one existed for the block's `(pc, key)`, but its steps differed or it
+    /// was malformed.
+    pub cache_rejects: u64,
+    /// Compiled blocks handed to the code cache's writer.
+    pub cache_saved: u64,
+    /// Compiled blocks not handed to the code cache's writer because its queue was full.
+    pub cache_dropped: u64,
 }
 
 /// Entries in the direct-mapped front cache.
@@ -280,6 +292,10 @@ pub struct Jit {
     cold: HashMap<(u32, Key), u32>,
     /// The compile worker, when compilation runs off the calling thread (see [`Jit::set_async`]).
     worker: Option<Worker>,
+    /// The code cache (see [`Jit::attach_code_cache`]). Declared after `worker`, and must stay there:
+    /// the worker's queued jobs hold clones of the cache's sink, and dropping the cache waits for its
+    /// writer, which waits for those clones. Dropping the worker first stops it and drops its jobs.
+    code_cache: Option<CodeCache>,
     /// Requests in flight, by entry (async mode).
     pending: HashMap<(u32, Key), Pending>,
     /// Entries whose compile failed. They are interpreted until the cache is flushed.
@@ -288,6 +304,8 @@ pub struct Jit {
     next_req: u64,
     /// Jobs sent to the worker whose results have not been received yet (cancelled ones included).
     in_flight: usize,
+    /// Of `in_flight`, the jobs that define saved code from the cache.
+    cache_in_flight: usize,
     /// Step PCs of the pending requests, with the number of requests that cover each. An entry
     /// reached inside a pending block is interpreted, not requested: the interpreter runs the
     /// block's steps, and only the block's successors are looked up (as a chain would).
@@ -356,10 +374,12 @@ impl Jit {
             hot_after: 1,
             cold: HashMap::new(),
             worker: None,
+            code_cache: None,
             pending: HashMap::new(),
             failed: std::collections::HashSet::new(),
             next_req: 0,
             in_flight: 0,
+            cache_in_flight: 0,
             covered: HashMap::new(),
             interior: HashMap::new(),
             ran: false,
@@ -464,8 +484,51 @@ impl Jit {
         }
         self.clear();
         self.in_flight = 0;
+        self.cache_in_flight = 0;
         self.worker = if on { Some(Worker::spawn(self.workers)?) } else { None };
         Ok(())
+    }
+
+    /// Use `cache` for compiled code. A block the cache holds under its current steps is installed
+    /// from it without compiling, and a block compiled on the worker is saved to it. The cache is used
+    /// only while the worker runs, the JIT is not profiling, and the cache was opened with the JIT's
+    /// timing mode (see [`Jit::set_block_timing`]); otherwise it is left alone. Replacing a cache
+    /// waits until the writer of the old one has written its queue.
+    pub fn attach_code_cache(&mut self, cache: CodeCache) {
+        self.code_cache = Some(cache);
+    }
+
+    /// The attached cache, when it may be used now (see [`Jit::attach_code_cache`]).
+    fn usable_cache(&self) -> Option<&CodeCache> {
+        let cache = self.code_cache.as_ref()?;
+        (!self.profile && self.worker.is_some() && cache.block_timing() == self.block_timing).then_some(cache)
+    }
+
+    /// Requests whose code comes from the cache and whose results have not been received yet.
+    #[must_use]
+    pub fn warm_installs_in_flight(&self) -> usize {
+        self.cache_in_flight
+    }
+
+    /// Handle finished requests as [`Jit::wait_pending`] does, until no request that defines saved code
+    /// is in flight (`true`), or `timeout` passes or `stop` is set (`false`).
+    pub fn wait_installs<B: Bus>(&mut self, bus: &mut B, timeout: Duration, stop: &AtomicBool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while self.cache_in_flight > 0 {
+            let now = Instant::now();
+            if stop.load(Ordering::Acquire) || now >= deadline {
+                return false;
+            }
+            let poll = (deadline - now).min(Duration::from_millis(10));
+            let received = match self.worker.as_ref() {
+                Some(worker) => worker.recv_timeout(poll),
+                None => return false,
+            };
+            if let Some(done) = received {
+                self.accept(bus, done);
+            }
+        }
+        true
     }
 
     /// Generate code for block timing (`on`) or exact timing (off, the default).
@@ -616,7 +679,12 @@ impl Jit {
             self.stats.pending_lookups += 1;
             return;
         }
-        if self.failed.contains(&(pc, key)) || !self.tier_up(pc, key, from_run) {
+        if self.failed.contains(&(pc, key)) {
+            return;
+        }
+        // A block the cache holds is wanted as it is, so it is not tiered (spec ruling 4).
+        let cached = self.usable_cache().is_some_and(|c| c.contains(pc, key));
+        if !cached && !self.tier_up(pc, key, from_run) {
             return;
         }
         let steps = discover::discover_with_stops(bus, pc, key, &self.extra_stops);
@@ -627,6 +695,7 @@ impl Jit {
             self.flush();
         }
         let region = Region::single(pc, key, steps);
+        let (source, rejected) = self.source_for(&region);
         let pages = region_pages(&region);
         for &page in &pages {
             bus.mark_code_page(page << 12);
@@ -639,10 +708,32 @@ impl Jit {
         }
         self.pending.insert((pc, key), Pending { id, pages, pcs });
         self.stats.async_requests += 1;
-        if let Some(worker) = self.worker.as_mut() {
-            worker.submit(Job { id, region, profile: self.profile, block_timing: self.block_timing });
-            self.in_flight += 1;
+        if rejected {
+            self.stats.cache_rejects += 1;
         }
+        let from_cache = matches!(source, Source::Saved(_));
+        if let Some(worker) = self.worker.as_mut() {
+            worker.submit(Job { id, region, source });
+            self.in_flight += 1;
+            if from_cache {
+                self.cache_in_flight += 1;
+            }
+        }
+    }
+
+    /// Where the code of the block of `region` comes from: the cache's saved code when it holds the
+    /// block under these steps, else a compile (saved to the cache when the cache is usable). The flag
+    /// is set when the cache holds the block under other steps, which is a rejected entry.
+    fn source_for(&self, region: &Region) -> (Source, bool) {
+        let unit = &region.units[0];
+        let Some(cache) = self.usable_cache() else {
+            return (Source::Compile { profile: self.profile, block_timing: self.block_timing, save: None }, false);
+        };
+        if let Some(entry) = cache.find(unit.pc, unit.key, &unit.steps) {
+            return (Source::Saved(entry), false);
+        }
+        let rejected = cache.contains(unit.pc, unit.key);
+        (Source::Compile { profile: self.profile, block_timing: self.block_timing, save: cache.sink() }, rejected)
     }
 
     /// Install every finished request that is still wanted. A result is installed only when its
@@ -667,6 +758,15 @@ impl Jit {
     /// Handle one finished request: install it, or drop it when it was cancelled or superseded.
     fn accept<B: Bus>(&mut self, bus: &mut B, done: worker::Done) {
         self.in_flight = self.in_flight.saturating_sub(1);
+        if done.from_cache {
+            self.cache_in_flight = self.cache_in_flight.saturating_sub(1);
+        }
+        if done.saved {
+            self.stats.cache_saved += 1;
+        }
+        if done.dropped {
+            self.stats.cache_dropped += 1;
+        }
         let head = &done.region.units[0];
         let key = (head.pc, head.key);
         if self.pending.get(&key).is_none_or(|p| p.id != done.id) {
@@ -682,6 +782,9 @@ impl Jit {
                     eprintln!("jit: block {:08x} not compiled: {e}", key.0);
                 }
                 self.stats.compile_failures += 1;
+                if done.from_cache {
+                    self.stats.cache_rejects += 1;
+                }
                 self.failed.insert(key);
             }
             Ok(built) => {
@@ -690,6 +793,9 @@ impl Jit {
                     return;
                 }
                 self.stats.async_installs += 1;
+                if done.from_cache {
+                    self.stats.cache_installs += 1;
+                }
                 self.stats.compile_nanos += built.nanos;
                 self.install(bus, &done.region, false, built);
             }

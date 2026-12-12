@@ -189,8 +189,7 @@ impl CodeCache {
 
     /// The channel records are sent on, or `None` when the cache is read-only. Drop every clone
     /// before the cache: dropping the cache waits for the writer, which waits for the clones.
-    #[allow(dead_code, reason = "the JIT takes the sink in a later change")]
-    pub(crate) fn sink(&self) -> Option<SyncSender<Record>> {
+        pub(crate) fn sink(&self) -> Option<SyncSender<Record>> {
         self.writer.as_ref()?.tx.clone()
     }
 }
