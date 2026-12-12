@@ -87,6 +87,12 @@ jobs:
       - name: Test engine
         run: cargo test -p vxt-engine --lib
 
+      # The JIT code cache's tests: its file format, its writer and the saved code. The filters select
+      # these modules only, not the whole sh4-jit suite.
+      - name: Test JIT code cache
+        run: |
+          cargo test --release -p sh4-jit -- saved:: code_cache:: cache
+
       - name: Bundle (macOS universal)
         if: runner.os == 'macOS'
         working-directory: crates/plugin
