@@ -260,7 +260,8 @@ pub struct Stats {
     pub jit_fallback_steps: u64,
     /// Blocks compiled by the JIT so far.
     pub jit_compiled: u64,
-    /// Blocks the JIT installed from the code cache so far, and the entry points of the warm-up list.
+    /// Blocks the JIT installed from the code cache so far, and the length of the warm-up list: the scripted
+    /// plus learned entry points, including those `precompile` skips as covered by a block already queued.
     pub jit_cached: u64,
     pub jit_warm_entries: u64,
     /// JIT jobs sent to the compile worker and not yet installed.

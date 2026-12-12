@@ -74,7 +74,8 @@ pub(crate) struct Shared {
     pub jit_block_steps: AtomicU64,
     pub jit_fallback_steps: AtomicU64,
     pub jit_compiled: AtomicU64,
-    /// Blocks the JIT installed from the code cache, and the entry points of the warm-up list (set once).
+    /// Blocks the JIT installed from the code cache, and the length of the warm-up list (set once): the
+    /// scripted plus learned entry points, including those `precompile` skips as covered by a block already queued.
     pub jit_cached: AtomicU64,
     pub jit_warm_entries: AtomicU64,
     /// JIT jobs sent to the compile worker and not yet installed (the warm-up burst draining).
