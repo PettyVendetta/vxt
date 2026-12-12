@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use cranelift_module::Module;
 use memmap2::Mmap;
@@ -84,10 +85,18 @@ pub struct Record {
 }
 
 /// What the writer thread is sent: a record to append, or a request to compact the file, with the
-/// `(pc, key)` pairs whose entries the compacted file should hold first.
+/// `(pc, key)` pairs whose entries the compacted file should hold first, and a test gate (see `CopyGate`).
 pub(crate) enum WriterMsg {
     Record(Record),
-    Compact(HashSet<(u32, Key)>),
+    Compact(HashSet<(u32, Key)>, Option<Arc<CopyGate>>),
+}
+
+/// Test hook: a compacted copy waits at its start, once its temporary file exists, until `open` is set or
+/// the cache's stop flag is set. `entered` is set when the writer reaches the wait.
+#[derive(Default)]
+pub(crate) struct CopyGate {
+    entered: AtomicBool,
+    open: AtomicBool,
 }
 
 /// Entry offsets for one `(pc, key)`, the later entries first, with the steps each one was saved with.
@@ -129,6 +138,7 @@ pub struct CodeCache {
     map: Option<Arc<Mmap>>,
     index: Index,
     count: usize,
+    distinct: usize,
     size: u64,
     /// Set by `Drop`: a compaction in progress stops, and a queued one is skipped.
     stop_compaction: Arc<AtomicBool>,
@@ -202,18 +212,7 @@ impl CodeCache {
     /// many entries as distinct `(pc, key, steps)`, or its file has reached [`MAX_FILE_BYTES`].
     #[must_use]
     pub fn needs_compaction(&self) -> bool {
-        self.is_writable() && (self.size >= MAX_FILE_BYTES || self.count * 2 > self.distinct() * 3)
-    }
-
-    /// The number of distinct `(pc, key, steps)` among the entries read at open.
-    fn distinct(&self) -> usize {
-        let mut seen = HashSet::new();
-        for (&(pc, key), entries) in &self.index {
-            for (_, steps) in entries {
-                seen.insert((pc, key, steps.as_ref()));
-            }
-        }
-        seen.len()
+        self.is_writable() && (self.size >= MAX_FILE_BYTES || self.count * 2 > self.distinct * 3)
     }
 
     /// Ask the writer to compact the file in the background. It writes `<path>.new` with one copy of each
@@ -223,7 +222,14 @@ impl CodeCache {
     /// read-only cache.
     pub fn compact_in_background(&self, keep_first: HashSet<(u32, Key)>) {
         let Some(tx) = self.writer.as_ref().and_then(|writer| writer.tx.as_ref()) else { return };
-        let _ = tx.try_send(WriterMsg::Compact(keep_first));
+        let _ = tx.try_send(WriterMsg::Compact(keep_first, None));
+    }
+
+    /// Like [`CodeCache::compact_in_background`], with the copy held at `gate` (tests only).
+    #[cfg(test)]
+    fn compact_gated(&self, keep_first: HashSet<(u32, Key)>, gate: Arc<CopyGate>) {
+        let Some(tx) = self.writer.as_ref().and_then(|writer| writer.tx.as_ref()) else { return };
+        let _ = tx.try_send(WriterMsg::Compact(keep_first, Some(gate)));
     }
 
     /// The channel records are sent on, or `None` when the cache is read-only. Drop every clone
@@ -265,6 +271,7 @@ fn open_with(path: &Path, key: CodeKey, block_timing: bool, cap: u64) -> CodeCac
         map: None,
         index: Index::new(),
         count: 0,
+        distinct: 0,
         size: 0,
         stop_compaction: Arc::clone(&stop_compaction),
         writer: None,
@@ -291,16 +298,18 @@ fn open_with(path: &Path, key: CodeKey, block_timing: bool, cap: u64) -> CodeCac
     cache.map = scan.map;
     cache.index = scan.index;
     cache.count = scan.count;
+    cache.distinct = scan.distinct;
     cache.size = size;
     if !writable || file.seek(SeekFrom::Start(size)).is_err() {
         return cache;
     }
     let (tx, rx) = sync_channel::<WriterMsg>(QUEUE);
     let new_path = with_suffix(path, ".new");
+    let tmp_path = with_suffix(path, ".new.tmp");
     let spawned = thread::Builder::new().name("sh4-jit-cache-writer".to_owned()).spawn(move || {
         let mut file = file;
         background_qos();
-        let target = Compaction { new_path: &new_path, key, stop: &stop_compaction };
+        let target = Compaction { new_path: &new_path, tmp_path: &tmp_path, key, stop: &stop_compaction };
         write_loop(&mut file, &rx, size, cap, &target);
     });
     if let Ok(handle) = spawned {
@@ -327,6 +336,8 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// header of `key`. A copy with another header is removed. A failed rename (on Windows, while another
 /// process maps the file) leaves both files, to be tried at the next writable open.
 fn adopt_compacted(path: &Path, key: CodeKey) {
+    // A temporary copy is never complete: the writer renames it to `.new` only after its last entry.
+    let _ = fs::remove_file(with_suffix(path, ".new.tmp"));
     let new_path = with_suffix(path, ".new");
     let Ok(mut new) = File::open(&new_path) else { return };
     let mut head = [0u8; HEADER_LEN];
@@ -354,6 +365,7 @@ struct Scan {
     map: Option<Arc<Mmap>>,
     index: Index,
     count: usize,
+    distinct: usize,
     good_end: u64,
     file_len: u64,
     header_ok: bool,
@@ -364,7 +376,8 @@ impl Scan {
     /// the file. `None` if the file cannot be read or mapped, or the map is shorter than the good part.
     fn read(file: &mut File, key: CodeKey) -> Option<Self> {
         let file_len = file.metadata().map_or(0, |m| m.len());
-        let mut scan = Self { map: None, index: Index::new(), count: 0, good_end: 0, file_len, header_ok: false };
+        let mut scan =
+            Self { map: None, index: Index::new(), count: 0, distinct: 0, good_end: 0, file_len, header_ok: false };
         if file_len < HEADER_LEN as u64 {
             return Some(scan);
         }
@@ -392,7 +405,11 @@ impl Scan {
             }
             let Some(body) = checked_body(&framed) else { break };
             let Some((pc, k, steps)) = read_head(&mut Reader::new(body)) else { break };
-            scan.index.entry((pc, k)).or_default().insert(0, (pos, steps));
+            let entries = scan.index.entry((pc, k)).or_default();
+            if entries.iter().all(|(_, saved)| saved.as_ref() != steps.as_ref()) {
+                scan.distinct += 1;
+            }
+            entries.insert(0, (pos, steps));
             scan.count += 1;
             pos += 4 + len;
         }
@@ -412,10 +429,12 @@ impl Scan {
     }
 }
 
-/// Where and how the writer compacts: the path of the compacted copy, the key its header is written under,
-/// and the flag that `Drop` sets to make a compaction stop.
+/// Where and how the writer compacts: the path of the finished copy, the path of the copy while it is
+/// written (renamed to the finished one only when complete), the key its header is written under, and the
+/// flag that `Drop` sets to make a compaction stop.
 struct Compaction<'a> {
     new_path: &'a Path,
+    tmp_path: &'a Path,
     key: CodeKey,
     stop: &'a AtomicBool,
 }
@@ -435,9 +454,9 @@ fn write_loop(file: &mut File, rx: &Receiver<WriterMsg>, mut size: u64, cap: u64
             },
         };
         match msg {
-            WriterMsg::Compact(keep_first) => {
+            WriterMsg::Compact(keep_first, gate) => {
                 if !target.stop.load(Ordering::Relaxed) {
-                    compact(file, target, size, cap, &keep_first);
+                    compact(file, target, size, cap, &keep_first, gate.as_deref());
                 }
                 if file.seek(SeekFrom::Start(size)).is_err() {
                     return;
@@ -481,13 +500,20 @@ fn write_loop(file: &mut File, rx: &Receiver<WriterMsg>, mut size: u64, cap: u64
 
 /// Write `new_path` as a compacted copy of the first `size` bytes of `file`: the header under `key`, then
 /// one copy of each distinct `(pc, key, steps)`, the latest, with the `keep_first` entries first. Entries
-/// are copied byte for byte and the copy stops before `cap`. A failure removes `new_path` and leaves the
-/// file as it was.
-fn compact(file: &mut File, target: &Compaction, size: u64, cap: u64, keep_first: &HashSet<(u32, Key)>) {
+/// are copied byte for byte and the copy stops before `cap`. A failure or an abort removes the temporary
+/// copy and leaves the file as it was.
+fn compact(
+    file: &mut File,
+    target: &Compaction,
+    size: u64,
+    cap: u64,
+    keep_first: &HashSet<(u32, Key)>,
+    gate: Option<&CopyGate>,
+) {
     let written = latest_entries(file, size, target.stop, keep_first)
-        .and_then(|entries| write_compacted(file, target, &entries, cap));
+        .and_then(|entries| write_compacted(file, target, &entries, cap, gate));
     if written.is_none() {
-        let _ = fs::remove_file(target.new_path);
+        let _ = fs::remove_file(target.tmp_path);
     }
 }
 
@@ -546,10 +572,23 @@ fn latest_entries(
 }
 
 /// Write the header under `key` and then the entries at `entries` (offset and total length in `file`) to
-/// `new_path`, through a buffered writer, stopping before the copy would pass `cap`.
-fn write_compacted(file: &mut File, target: &Compaction, entries: &[(u64, u64)], cap: u64) -> Option<()> {
-    let mut out = BufWriter::new(File::create(target.new_path).ok()?);
+/// `tmp_path` through a buffered writer, stopping before the copy would pass `cap`. Only a complete copy is
+/// flushed, synced and renamed to `new_path`.
+fn write_compacted(
+    file: &mut File,
+    target: &Compaction,
+    entries: &[(u64, u64)],
+    cap: u64,
+    gate: Option<&CopyGate>,
+) -> Option<()> {
+    let mut out = BufWriter::new(File::create(target.tmp_path).ok()?);
     out.write_all(&header(target.key)).ok()?;
+    if let Some(gate) = gate {
+        gate.entered.store(true, Ordering::Release);
+        while !gate.open.load(Ordering::Acquire) && !target.stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
     let mut total = HEADER_LEN as u64;
     let mut buf = Vec::new();
     for &(at, len) in entries {
@@ -565,7 +604,13 @@ fn write_compacted(file: &mut File, target: &Compaction, entries: &[(u64, u64)],
         out.write_all(&buf).ok()?;
         total += len;
     }
-    out.flush().ok()
+    if target.stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    let copy = out.into_inner().ok()?;
+    copy.sync_data().ok()?;
+    drop(copy);
+    fs::rename(target.tmp_path, target.new_path).ok()
 }
 
 /// The bytes of one entry: its length, its body and its checksum.
@@ -975,23 +1020,46 @@ mod tests {
     fn dropping_during_compaction_returns_promptly() {
         let dir = TempDir::new("compact-drop");
         let key = CodeKey(7);
-        // A full compaction of this many takes about half a second in debug, so the drop lands mid-copy.
+        // A full compaction of this many takes about half a second in debug.
         write(&dir.file(), key, (0..20_000).map(record));
         let cache = CodeCache::open(&dir.file(), key, true);
-        cache.compact_in_background(HashSet::new());
-        let new_file = with_suffix(&dir.file(), ".new");
-        // Wait until the writer has started the copy, so the drop lands while it is in progress.
+        let gate = Arc::new(CopyGate::default());
+        cache.compact_gated(HashSet::new(), Arc::clone(&gate));
+        // The writer waits inside the copy, so the drop below always lands mid-copy.
         let started = Instant::now();
-        while !new_file.exists() && started.elapsed() < Duration::from_secs(10) {
-            thread::sleep(Duration::from_micros(200));
+        while !gate.entered.load(Ordering::Acquire) {
+            assert!(started.elapsed() < Duration::from_secs(10), "the writer never started the copy");
+            thread::sleep(Duration::from_millis(1));
         }
         let at = Instant::now();
         drop(cache);
         let took = at.elapsed();
-        assert!(!new_file.exists(), "an aborted compaction leaves no copy");
+        assert!(!with_suffix(&dir.file(), ".new").exists(), "an aborted compaction leaves no copy");
+        assert!(!with_suffix(&dir.file(), ".new.tmp").exists(), "an aborted compaction leaves no temporary copy");
         if !cfg!(debug_assertions) {
             assert!(took < Duration::from_millis(100), "drop took {took:?}");
         }
+    }
+
+    #[test]
+    fn a_leftover_tmp_file_is_never_adopted() {
+        let dir = TempDir::new("leftover-tmp");
+        let key = CodeKey(7);
+        write(&dir.file(), key, (0..3).map(record));
+        // A header-valid copy cut short: what a crash in the middle of a copy leaves behind.
+        let tmp = with_suffix(&dir.file(), ".new.tmp");
+        let mut partial = header(key).to_vec();
+        partial.extend_from_slice(&[0xAB; 7]);
+        fs::write(&tmp, partial).expect("write");
+        let cache = CodeCache::open(&dir.file(), key, true);
+        assert_eq!(cache.len(), 3);
+        for i in 0..3 {
+            let rec = record(i);
+            assert!(cache.find(rec.pc, rec.key, &rec.steps).is_some(), "record {i}");
+        }
+        drop(cache);
+        assert!(!tmp.exists());
+        assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 3);
     }
 
     #[test]
