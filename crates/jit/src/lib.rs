@@ -6,6 +6,7 @@
 //! runs the same [`sh4::Cpu::step_at`] steps as the interpreter; the host supplies device
 //! advancement through [`JitHost`].
 
+pub mod code_cache;
 mod codegen;
 mod discover;
 mod footprint;

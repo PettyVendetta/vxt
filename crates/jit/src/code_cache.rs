@@ -1,0 +1,676 @@
+//! The JIT code cache file: compiled block code kept on disk, so a later run can define it without
+//! compiling it again.
+//!
+//! The file is append-only and memory-mapped for reading. One process writes it at a time: the
+//! writer takes an exclusive lock on `<path>.lock` and keeps it for the cache's life. Any other open
+//! reads the file and writes nothing. Failures never reach the caller: a file that cannot be read,
+//! locked or written gives an empty or read-only cache.
+//!
+//! Layout, little-endian. A header of [`HEADER_LEN`] bytes: `b"VXTJITC1"`, [`CODE_FORMAT`] as `u32`,
+//! a zero `u32`, the [`CodeKey`] as `u64`, a zero `u64`. Then entries, each a `len: u32` (the bytes
+//! after this field) and a body: `pc: u32`, `key: u8`, a zero `u8`, `n_steps: u16`, the steps (`pc:
+//! u32`, `raw: u16`, `slot: u16`, `delayed: u8` each), `alignment: u32`, `code_len: u32`, the code,
+//! `n_relocs: u32`, the relocations (`offset: u32`, `kind: u8`, `addend: i64` each), and last a
+//! `checksum: u64`, the FNV-1a hash of the body.
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::thread::{self, JoinHandle};
+
+use cranelift_module::Module;
+use memmap2::Mmap;
+
+use crate::Key;
+use crate::codegen;
+use crate::discover::StepInfo;
+use crate::saved::{RelocKind, SavedCode, SavedReloc};
+use crate::worker::background_qos;
+
+/// Version of the entry layout. A file of another version is replaced.
+pub const CODE_FORMAT: u32 = 1;
+/// The largest size the writer lets the file reach.
+pub const MAX_FILE_BYTES: u64 = 256 << 20;
+/// The Cranelift version the saved code was generated with.
+pub const CRANELIFT_VERSION: &str = "0.138.0";
+
+const MAGIC: &[u8; 8] = b"VXTJITC1";
+const HEADER_LEN: usize = 32;
+/// Records the writer may hold before a sender waits.
+const QUEUE: usize = 1024;
+/// Records the writer encodes into one `write_all`.
+const BATCH: usize = 256;
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+/// The key a cache file is valid under: a hash of everything that decides the saved code's bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CodeKey(pub u64);
+
+/// The [`CodeKey`] of this build on this host, with block timing on or off.
+///
+/// # Errors
+/// Fails if the host's code generator cannot be set up.
+pub fn code_key(block_timing: bool) -> Result<CodeKey, String> {
+    let (module, _) = codegen::new_module()?;
+    let isa = module.isa();
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&CODE_FORMAT.to_le_bytes());
+    bytes.extend_from_slice(env!("SH4_JIT_SOURCE_HASH").as_bytes());
+    bytes.extend_from_slice(CRANELIFT_VERSION.as_bytes());
+    bytes.extend_from_slice(isa.triple().to_string().as_bytes());
+    for flag in isa.isa_flags() {
+        bytes.extend_from_slice(format!("{}={flag}", flag.name).as_bytes());
+    }
+    bytes.extend_from_slice(b"opt_level=speed");
+    bytes.push(u8::from(block_timing));
+    Ok(CodeKey(fnv(&bytes)))
+}
+
+/// One compiled block to save: its start, its key, its steps and its code.
+pub struct Record {
+    /// PC of the block's first step.
+    pub pc: u32,
+    /// The key the block was compiled under.
+    pub key: Key,
+    /// The block's steps.
+    pub steps: Vec<StepInfo>,
+    /// The block's code and relocations.
+    pub code: SavedCode,
+}
+
+/// Entry offsets for one `(pc, key)`, the later entries first, with the steps each one was saved with.
+type Index = HashMap<(u32, Key), Vec<(usize, Box<[StepInfo]>)>>;
+
+/// A saved block found in a cache, defined by its code on demand.
+#[derive(Clone)]
+pub struct SavedEntry {
+    map: Arc<Mmap>,
+    offset: usize,
+}
+
+impl SavedEntry {
+    /// The entry's code and relocations, or `None` if the entry is malformed.
+    #[must_use]
+    pub fn code(&self) -> Option<SavedCode> {
+        let (body, _, _) = frame(&self.map, self.offset)?;
+        let mut r = Reader::new(body);
+        read_head(&mut r)?;
+        let alignment = u64::from(r.u32()?);
+        let code_len = r.u32()? as usize;
+        let bytes = r.take(code_len)?.to_vec();
+        let n_relocs = r.u32()?;
+        let mut relocs = Vec::new();
+        for _ in 0..n_relocs {
+            let offset = r.u32()?;
+            let kind = RelocKind::from_u8(r.u8()?)?;
+            let addend = r.i64()?;
+            relocs.push(SavedReloc { offset, kind, addend });
+        }
+        r.finished().then_some(SavedCode { alignment, bytes, relocs })
+    }
+}
+
+/// The saved code of one cache file, read at open. Records appended later are written to the file
+/// but are not indexed until the next open.
+pub struct CodeCache {
+    block_timing: bool,
+    map: Option<Arc<Mmap>>,
+    index: Index,
+    count: usize,
+    writer: Option<Writer>,
+}
+
+/// The writer thread and what keeps the file to itself.
+struct Writer {
+    tx: Option<SyncSender<Record>>,
+    handle: Option<JoinHandle<()>>,
+    _lock: Option<File>,
+}
+
+impl CodeCache {
+    /// Open the cache at `path` for code under `key`. Never fails: a file that cannot be read gives
+    /// an empty cache, and one that cannot be locked gives a read-only one. A file with another
+    /// key or format is replaced when this cache writes.
+    #[must_use]
+    pub fn open(path: &Path, key: CodeKey, block_timing: bool) -> Self {
+        open_with(path, key, block_timing, MAX_FILE_BYTES)
+    }
+
+    /// Like [`CodeCache::open`], with the file capped at `cap` bytes.
+    #[cfg(test)]
+    fn open_with_cap(path: &Path, key: CodeKey, block_timing: bool, cap: u64) -> Self {
+        open_with(path, key, block_timing, cap)
+    }
+
+    /// Whether the cache was opened with block timing.
+    #[must_use]
+    pub fn block_timing(&self) -> bool {
+        self.block_timing
+    }
+
+    /// The number of entries read at open.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Whether no entries were read at open.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Whether this cache accepts records.
+    #[must_use]
+    pub fn is_writable(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    /// Whether an entry for `pc` under `key` exists, whatever its steps.
+    #[must_use]
+    pub fn contains(&self, pc: u32, key: Key) -> bool {
+        self.index.contains_key(&(pc, key))
+    }
+
+    /// The entry for `pc` under `key` whose steps are `steps`, the latest one if there are several.
+    #[must_use]
+    pub fn find(&self, pc: u32, key: Key, steps: &[StepInfo]) -> Option<SavedEntry> {
+        let map = self.map.as_ref()?;
+        self.index
+            .get(&(pc, key))?
+            .iter()
+            .find(|(_, saved)| saved.as_ref() == steps)
+            .map(|(offset, _)| SavedEntry { map: Arc::clone(map), offset: *offset })
+    }
+
+    /// The channel records are sent on, or `None` when the cache is read-only. Drop every clone
+    /// before the cache: dropping the cache waits for the writer, which waits for the clones.
+    #[allow(dead_code, reason = "the JIT takes the sink in a later change")]
+    pub(crate) fn sink(&self) -> Option<SyncSender<Record>> {
+        self.writer.as_ref()?.tx.clone()
+    }
+}
+
+impl Drop for CodeCache {
+    fn drop(&mut self) {
+        let Some(writer) = self.writer.as_mut() else { return };
+        writer.tx = None;
+        if let Some(handle) = writer.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn open_with(path: &Path, key: CodeKey, block_timing: bool, cap: u64) -> CodeCache {
+    let mut cache = CodeCache { block_timing, map: None, index: Index::new(), count: 0, writer: None };
+    let lock = take_lock(path);
+    let rw = lock
+        .as_ref()
+        .and_then(|_| OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).ok());
+    let mut writable = rw.is_some();
+    let Some(mut file) = rw.or_else(|| File::open(path).ok()) else { return cache };
+    let Some(mut scan) = Scan::read(&file, key) else { return cache };
+    if writable && (!scan.header_ok || scan.good_end < scan.file_len) {
+        // Drop the map before the file changes under it.
+        let good_end = scan.header_ok.then_some(scan.good_end);
+        drop(scan);
+        writable = repair(&mut file, key, good_end).is_ok();
+        let Some(rescanned) = Scan::read(&file, key) else { return cache };
+        scan = rescanned;
+    }
+    let size = scan.good_end;
+    cache.map = scan.map;
+    cache.index = scan.index;
+    cache.count = scan.count;
+    if !writable || file.seek(SeekFrom::Start(size)).is_err() {
+        return cache;
+    }
+    let (tx, rx) = sync_channel::<Record>(QUEUE);
+    let spawned = thread::Builder::new().name("sh4-jit-cache-writer".to_owned()).spawn(move || {
+        let mut file = file;
+        background_qos();
+        write_loop(&mut file, &rx, size, cap);
+    });
+    if let Ok(handle) = spawned {
+        cache.writer = Some(Writer { tx: Some(tx), handle: Some(handle), _lock: lock });
+    }
+    cache
+}
+
+/// Take the exclusive lock on `<path>.lock`, which the returned file keeps while it lives.
+fn take_lock(path: &Path) -> Option<File> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let lock = OpenOptions::new().create(true).write(true).truncate(false).open(name).ok()?;
+    lock.try_lock().ok()?;
+    Some(lock)
+}
+
+/// Make the file end at `good_end`, or, when there is no good header, empty it and write one.
+fn repair(file: &mut File, key: CodeKey, good_end: Option<u64>) -> io::Result<()> {
+    if let Some(end) = good_end {
+        return file.set_len(end);
+    }
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&header(key))
+}
+
+/// What a read of the file found: the map of its good part, the index, and where the good part ends.
+struct Scan {
+    map: Option<Arc<Mmap>>,
+    index: Index,
+    count: usize,
+    good_end: u64,
+    file_len: u64,
+    header_ok: bool,
+}
+
+impl Scan {
+    /// Read the file under `key`. `None` if it is long enough for a header but cannot be mapped.
+    fn read(file: &File, key: CodeKey) -> Option<Self> {
+        let len = file.metadata().map_or(0, |m| m.len());
+        let mut scan = Self { map: None, index: Index::new(), count: 0, good_end: 0, file_len: len, header_ok: false };
+        if len < HEADER_LEN as u64 {
+            return Some(scan);
+        }
+        // SAFETY: entries are read only below the length scanned here. Another process's writer appends
+        // past that length, or cuts a torn tail back to its own good end, which is never below an entry
+        // indexed here. The one case not covered is another process replacing the file under a different
+        // key, which truncates it.
+        let map = unsafe { Mmap::map(file) }.ok()?;
+        let bytes: &[u8] = &map;
+        scan.file_len = bytes.len() as u64;
+        if bytes[..HEADER_LEN] != header(key) {
+            return Some(scan);
+        }
+        let mut pos = HEADER_LEN;
+        while let Some((pc, k, steps, next)) = entry_at(bytes, pos) {
+            scan.index.entry((pc, k)).or_default().insert(0, (pos, steps));
+            scan.count += 1;
+            pos = next;
+        }
+        scan.good_end = pos as u64;
+        scan.header_ok = true;
+        scan.map = Some(Arc::new(map));
+        Some(scan)
+    }
+}
+
+/// The writer thread: appends the records it is sent, in batches of one `write_all` each, until the
+/// file would pass `cap` or a write fails. Then it returns, which drops the channel's receiver.
+fn write_loop(file: &mut File, rx: &Receiver<Record>, mut size: u64, cap: u64) {
+    let mut batch = Vec::new();
+    while let Ok(first) = rx.recv() {
+        batch.clear();
+        let mut full = false;
+        let mut next = Some(first);
+        let mut taken = 1;
+        while let Some(rec) = next.take() {
+            if let Some(entry) = encode(&rec) {
+                let total = size + entry.len() as u64;
+                if total > cap {
+                    full = true;
+                    break;
+                }
+                size = total;
+                batch.extend_from_slice(&entry);
+            }
+            if taken == BATCH {
+                break;
+            }
+            next = rx.try_recv().ok();
+            taken += 1;
+        }
+        if file.write_all(&batch).is_err() || full {
+            return;
+        }
+    }
+}
+
+/// The bytes of one entry: its length, its body and its checksum.
+fn encode(rec: &Record) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&rec.pc.to_le_bytes());
+    body.push(rec.key.bits());
+    body.push(0);
+    body.extend_from_slice(&u16::try_from(rec.steps.len()).ok()?.to_le_bytes());
+    for s in &rec.steps {
+        body.extend_from_slice(&s.pc.to_le_bytes());
+        body.extend_from_slice(&s.raw.to_le_bytes());
+        body.extend_from_slice(&s.slot.to_le_bytes());
+        body.push(u8::from(s.delayed));
+    }
+    body.extend_from_slice(&u32::try_from(rec.code.alignment).ok()?.to_le_bytes());
+    body.extend_from_slice(&u32::try_from(rec.code.bytes.len()).ok()?.to_le_bytes());
+    body.extend_from_slice(&rec.code.bytes);
+    body.extend_from_slice(&u32::try_from(rec.code.relocs.len()).ok()?.to_le_bytes());
+    for reloc in &rec.code.relocs {
+        body.extend_from_slice(&reloc.offset.to_le_bytes());
+        body.push(reloc.kind as u8);
+        body.extend_from_slice(&reloc.addend.to_le_bytes());
+    }
+    let len = u32::try_from(body.len() + 8).ok()?;
+    let mut out = Vec::with_capacity(4 + body.len() + 8);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&fnv(&body).to_le_bytes());
+    Some(out)
+}
+
+fn header(key: CodeKey) -> [u8; HEADER_LEN] {
+    let mut h = [0; HEADER_LEN];
+    h[..8].copy_from_slice(MAGIC);
+    h[8..12].copy_from_slice(&CODE_FORMAT.to_le_bytes());
+    h[16..24].copy_from_slice(&key.0.to_le_bytes());
+    h
+}
+
+/// The body of the entry at `pos`, its stored checksum, and the offset after it. `None` when the
+/// entry is short or runs past the end.
+fn frame(bytes: &[u8], pos: usize) -> Option<(&[u8], u64, usize)> {
+    let len_bytes: [u8; 4] = bytes.get(pos..pos.checked_add(4)?)?.try_into().ok()?;
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    let next = pos.checked_add(4)?.checked_add(len)?;
+    if len < 8 || next > bytes.len() {
+        return None;
+    }
+    let sum = u64::from_le_bytes(bytes[next - 8..next].try_into().ok()?);
+    Some((&bytes[pos + 4..next - 8], sum, next))
+}
+
+/// The entry at `pos` if it is whole and its checksum holds: its PC, key and steps, and the offset
+/// after it.
+fn entry_at(bytes: &[u8], pos: usize) -> Option<(u32, Key, Box<[StepInfo]>, usize)> {
+    let (body, sum, next) = frame(bytes, pos)?;
+    if fnv(body) != sum {
+        return None;
+    }
+    let (pc, key, steps) = read_head(&mut Reader::new(body))?;
+    Some((pc, key, steps, next))
+}
+
+/// The PC, key and steps at the start of an entry body.
+fn read_head(r: &mut Reader) -> Option<(u32, Key, Box<[StepInfo]>)> {
+    let pc = r.u32()?;
+    let key = Key::from_bits(r.u8()?);
+    if r.u8()? != 0 {
+        return None;
+    }
+    let n = r.u16()?;
+    let mut steps = Vec::with_capacity(usize::from(n));
+    for _ in 0..n {
+        let step_pc = r.u32()?;
+        let raw = r.u16()?;
+        let slot = r.u16()?;
+        let delayed = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        steps.push(StepInfo { pc: step_pc, raw, delayed, slot });
+    }
+    Some((pc, key, steps.into_boxed_slice()))
+}
+
+/// A cursor over entry bytes that reads little-endian values and fails rather than panics.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.at.checked_add(n)?;
+        let out = self.bytes.get(self.at..end)?;
+        self.at = end;
+        Some(out)
+    }
+
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take(N)?.try_into().ok()
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.array::<1>()?[0])
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        self.array::<2>().map(u16::from_le_bytes)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.array::<4>().map(u32::from_le_bytes)
+    }
+
+    fn i64(&mut self) -> Option<i64> {
+        self.array::<8>().map(i64::from_le_bytes)
+    }
+
+    fn finished(&self) -> bool {
+        self.at == self.bytes.len()
+    }
+}
+
+/// FNV-1a 64 of `bytes`.
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(FNV_OFFSET, |h, &b| (h ^ u64::from(b)).wrapping_mul(FNV_PRIME))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::fs::{self, OpenOptions};
+    use std::path::PathBuf;
+    use std::process;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    /// A fresh directory under the system temp directory, removed when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir().join(format!("sh4-jit-cache-test-{}-{name}-{n}", process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("temp dir");
+            Self(dir)
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join("code.bin")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A synthetic record, distinct for each `i`.
+    fn record(i: u32) -> Record {
+        let steps = (0..=i % 3)
+            .map(|k| StepInfo {
+                pc: 0x1_0000 + 4 * i + 2 * k,
+                raw: 0x6000 | k as u16,
+                delayed: k == 1,
+                slot: if k == 1 { 9 } else { 0 },
+            })
+            .collect();
+        let code = SavedCode {
+            alignment: 1 << (i % 4),
+            bytes: (0..16 + i).map(|b| (b * 7 + i) as u8).collect(),
+            relocs: vec![SavedReloc { offset: 4 + i, kind: RelocKind::Abs8, addend: -i64::from(i) }],
+        };
+        Record { pc: 0x1_0000 + 4 * i, key: Key::from_bits(i as u8 & 0x0F), steps, code }
+    }
+
+    /// Writes `records` to a fresh cache at `path` under `key`.
+    fn write(path: &Path, key: CodeKey, records: impl IntoIterator<Item = Record>) {
+        let cache = CodeCache::open(path, key, true);
+        let tx = cache.sink().expect("writable");
+        for rec in records {
+            tx.send(rec).expect("writer alive");
+        }
+        drop(tx);
+    }
+
+    /// The stored length of the entry for record `i`, as it sits on disk.
+    fn entry_len(i: u32) -> usize {
+        encode(&record(i)).expect("encodes").len()
+    }
+
+    #[test]
+    fn records_round_trip() {
+        let dir = TempDir::new("round");
+        let key = CodeKey(7);
+        write(&dir.file(), key, (0..3).map(record));
+        let cache = CodeCache::open(&dir.file(), key, true);
+        assert_eq!(cache.len(), 3);
+        for i in 0..3 {
+            let rec = record(i);
+            let entry = cache.find(rec.pc, rec.key, &rec.steps).expect("saved");
+            assert_eq!(entry.code(), Some(rec.code));
+        }
+    }
+
+    #[test]
+    fn steps_differing_by_one_halfword_do_not_match() {
+        let dir = TempDir::new("steps");
+        let key = CodeKey(7);
+        write(&dir.file(), key, [record(1)]);
+        let cache = CodeCache::open(&dir.file(), key, true);
+        let rec = record(1);
+        assert!(cache.contains(rec.pc, rec.key));
+        let mut changed = rec.steps.clone();
+        changed[0].raw ^= 1;
+        assert!(cache.find(rec.pc, rec.key, &changed).is_none());
+        assert!(cache.find(rec.pc, rec.key, &rec.steps).is_some());
+    }
+
+    #[test]
+    fn scanning_stops_at_a_corrupt_entry() {
+        let dir = TempDir::new("corrupt");
+        let key = CodeKey(7);
+        write(&dir.file(), key, (0..3).map(record));
+        // A byte in the middle of entry 2 (of 3): inside its body, so its checksum fails.
+        let start = HEADER_LEN + entry_len(0);
+        let at = start + entry_len(1) / 2;
+        let mut bytes = fs::read(dir.file()).expect("read");
+        bytes[at] ^= 0x55;
+        fs::write(dir.file(), bytes).expect("write");
+        assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 1);
+    }
+
+    #[test]
+    fn a_torn_tail_is_cut_before_appending() {
+        let dir = TempDir::new("torn");
+        let key = CodeKey(7);
+        write(&dir.file(), key, (0..3).map(record));
+        // Cut the file half way through entry 3.
+        let cut = HEADER_LEN + entry_len(0) + entry_len(1) + entry_len(2) / 2;
+        OpenOptions::new().write(true).open(dir.file()).expect("open").set_len(cut as u64).expect("cut");
+        let cache = CodeCache::open(&dir.file(), key, true);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.is_writable());
+        let tx = cache.sink().expect("writable");
+        tx.send(record(3)).expect("writer alive");
+        drop(tx);
+        drop(cache);
+        let cache = CodeCache::open(&dir.file(), key, true);
+        assert_eq!(cache.len(), 3);
+        let rec = record(3);
+        assert!(cache.find(rec.pc, rec.key, &rec.steps).is_some());
+    }
+
+    #[test]
+    fn a_different_code_key_ignores_the_file() {
+        let dir = TempDir::new("key");
+        write(&dir.file(), CodeKey(7), (0..3).map(record));
+        assert_eq!(CodeCache::open(&dir.file(), CodeKey(8), true).len(), 0);
+    }
+
+    #[test]
+    fn a_second_open_is_read_only() {
+        let dir = TempDir::new("second");
+        let key = CodeKey(7);
+        write(&dir.file(), key, (0..2).map(record));
+        let first = CodeCache::open(&dir.file(), key, true);
+        let second = CodeCache::open(&dir.file(), key, true);
+        assert!(first.is_writable());
+        assert!(!second.is_writable());
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), first.len());
+    }
+
+    #[test]
+    fn appends_stop_at_the_cap() {
+        let dir = TempDir::new("cap");
+        let key = CodeKey(7);
+        // Five records of one size; the cap holds exactly two of them.
+        let one = entry_len(0) as u64;
+        let cap = HEADER_LEN as u64 + 2 * one;
+        let cache = CodeCache::open_with_cap(&dir.file(), key, true, cap);
+        let tx = cache.sink().expect("writable");
+        for _ in 0..5 {
+            // The writer may already have stopped at the cap, so a send can fail.
+            let _ = tx.send(record(0));
+        }
+        drop(tx);
+        drop(cache);
+        assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 2);
+    }
+
+    #[test]
+    fn an_unwritable_folder_gives_a_read_only_cache() {
+        let folder = env::temp_dir().join(format!("sh4-jit-cache-missing-{}", process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let cache = CodeCache::open(&folder.join("code.bin"), CodeKey(7), true);
+        assert!(!cache.is_writable());
+        assert!(cache.sink().is_none());
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn dropping_finishes_queued_appends() {
+        let dir = TempDir::new("queued");
+        let key = CodeKey(7);
+        let cache = CodeCache::open(&dir.file(), key, true);
+        let tx = cache.sink().expect("writable");
+        for i in 0..200 {
+            tx.send(record(i)).expect("queued");
+        }
+        drop(tx);
+        drop(cache);
+        assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 200);
+    }
+
+    #[test]
+    fn the_code_key_changes_with_block_timing() {
+        let exact = code_key(false).expect("key");
+        let block = code_key(true).expect("key");
+        assert_ne!(exact, block);
+    }
+
+    #[test]
+    fn cranelift_version_matches_the_lock_file() {
+        let lock = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock")).expect("Cargo.lock");
+        let after = lock.split("name = \"cranelift-codegen\"\n").nth(1).expect("cranelift-codegen in Cargo.lock");
+        let version =
+            after.lines().next().and_then(|l| l.strip_prefix("version = \"")).and_then(|v| v.split('"').next());
+        assert_eq!(version, Some(CRANELIFT_VERSION));
+    }
+}

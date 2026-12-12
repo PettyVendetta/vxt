@@ -222,7 +222,7 @@ fn serve(jobs: &Receiver<Msg>, done: &Sender<Done>, stop: &AtomicBool) {
 /// with the host's audio threads or the emulation thread. A pending block simply runs in the
 /// interpreter a little longer. No effect elsewhere.
 #[cfg(target_os = "macos")]
-fn background_qos() {
+pub(crate) fn background_qos() {
     /// `QOS_CLASS_UTILITY` from `<sys/qos.h>`.
     const UTILITY: u32 = 0x11;
     unsafe extern "C" {
@@ -234,7 +234,7 @@ fn background_qos() {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn background_qos() {}
+pub(crate) fn background_qos() {}
 
 #[cfg(test)]
 mod tests {
