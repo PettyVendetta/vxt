@@ -152,7 +152,7 @@ pub(crate) fn run(
         attach_code_cache(&mut m, config, &hash);
         // Only run V-Synth warm-up script for V-Synth 2.0 (VC-1 and VC-2 have distinct firmware code).
         if config.card == CardMode::VSynth {
-            crate::warm::warm_up(&mut m, &config.options, &config.cache_dir, &hash, stop);
+            crate::warm::warm_up(&mut m, &config.options, &config.cache_dir, &hash, stop, shared);
         }
         if stop.load(Ordering::Relaxed) {
             return Ok(());
@@ -1198,6 +1198,9 @@ fn play(
                 shared.jit_block_steps.store(j.block_steps, Ordering::Relaxed);
                 shared.jit_fallback_steps.store(j.fallback_steps, Ordering::Relaxed);
                 shared.jit_compiled.store(j.compiled, Ordering::Relaxed);
+                shared.jit_cached.store(j.cache_installs, Ordering::Relaxed);
+                let pending = m.jit.as_deref().map_or(0, |jit| jit.pending_jobs() as u64);
+                shared.jit_pending.store(pending, Ordering::Relaxed);
             }
             #[cfg(feature = "profiling")]
             {

@@ -260,6 +260,11 @@ pub struct Stats {
     pub jit_fallback_steps: u64,
     /// Blocks compiled by the JIT so far.
     pub jit_compiled: u64,
+    /// Blocks the JIT installed from the code cache so far, and the entry points of the warm-up list.
+    pub jit_cached: u64,
+    pub jit_warm_entries: u64,
+    /// JIT jobs sent to the compile worker and not yet installed.
+    pub jit_pending: u64,
     /// Native DSP: frames run by the interpreter and by kernels, kernel compiles, failed compiles
     /// (refreshed a few times a second).
     pub dsp_interpreted: u64,
@@ -475,6 +480,9 @@ impl EngineHandle {
             jit_block_steps: self.shared.jit_block_steps.load(Ordering::Relaxed),
             jit_fallback_steps: self.shared.jit_fallback_steps.load(Ordering::Relaxed),
             jit_compiled: self.shared.jit_compiled.load(Ordering::Relaxed),
+            jit_cached: self.shared.jit_cached.load(Ordering::Relaxed),
+            jit_warm_entries: self.shared.jit_warm_entries.load(Ordering::Relaxed),
+            jit_pending: self.shared.jit_pending.load(Ordering::Relaxed),
             dsp_interpreted: self.shared.dsp_interpreted.load(Ordering::Relaxed),
             dsp_native: self.shared.dsp_native.load(Ordering::Relaxed),
             dsp_compiles: self.shared.dsp_compiles.load(Ordering::Relaxed),

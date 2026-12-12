@@ -504,6 +504,18 @@ impl Jit {
         (!self.profile && self.worker.is_some() && cache.block_timing() == self.block_timing).then_some(cache)
     }
 
+    /// Whether an attached code cache may be used now (see [`Jit::attach_code_cache`]).
+    #[must_use]
+    pub fn has_code_cache(&self) -> bool {
+        self.usable_cache().is_some()
+    }
+
+    /// Compile or install jobs sent to the worker whose results have not been installed yet.
+    #[must_use]
+    pub fn pending_jobs(&self) -> usize {
+        self.in_flight
+    }
+
     /// Requests whose code comes from the cache and whose results have not been received yet.
     #[must_use]
     pub fn warm_installs_in_flight(&self) -> usize {

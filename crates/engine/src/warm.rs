@@ -27,12 +27,14 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
 
 use machine::Machine;
 use machine::dsp::CPU_HZ;
 use sh4_jit::Key;
 
 use crate::engine::Options;
+use crate::shared::Shared;
 
 /// File magic and format version of the entry-point cache.
 const MAGIC: &[u8; 8] = b"VXTJIT03";
@@ -204,10 +206,22 @@ pub(crate) fn save_learned(path: &Path, keys: Vec<(u32, Key)>) -> io::Result<()>
     write_keys(path, &merged)
 }
 
+/// Longest the start waits for warm-up blocks that come from the code cache to be installed.
+const CACHE_WAIT: Duration = Duration::from_secs(2);
+
 /// Set up the live machine's JIT for the worker: tiered at `opts.jit_hot_after`, and, when
 /// `opts.warm_jit` is set, the blocks of the scripted session compiled before the worker starts
-/// producing audio. A failure leaves the JIT to compile on demand, as before.
-pub(crate) fn warm_up(m: &mut Machine, opts: &Options, cache_dir: &Path, hash: &str, stop: &AtomicBool) {
+/// producing audio. When a code cache is in use, the start then waits up to [`CACHE_WAIT`] for the
+/// blocks it installs from the cache (compiles are not waited for). A failure leaves the JIT to
+/// compile on demand, as before.
+pub(crate) fn warm_up(
+    m: &mut Machine,
+    opts: &Options,
+    cache_dir: &Path,
+    hash: &str,
+    stop: &AtomicBool,
+    shared: &Shared,
+) {
     let hot = opts.jit_hot_after.max(1);
     let Some(jit) = m.jit.as_deref_mut() else {
         return;
@@ -230,8 +244,13 @@ pub(crate) fn warm_up(m: &mut Machine, opts: &Options, cache_dir: &Path, hash: &
         keys.extend(learned.into_iter().filter(|e| seen.insert(*e)));
     }
     let added = keys.len() - scripted;
+    shared.jit_warm_entries.store(keys.len() as u64, Ordering::Relaxed);
     let found = started.elapsed();
     let queued = precompile(m, &keys, hot, stop);
+    let Machine { board, jit, .. } = m;
+    if let Some(jit) = jit.as_deref_mut().filter(|jit| jit.has_code_cache()) {
+        jit.wait_installs(board, CACHE_WAIT, stop);
+    }
     // Debug and profiling builds only: a release build never reads the variable.
     if cfg!(any(debug_assertions, feature = "profiling")) && std::env::var_os("VXT_WARM_LOG").is_some() {
         eprintln!(
