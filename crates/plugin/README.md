@@ -100,7 +100,7 @@ useful to check start-up and logging only.
   held note, so a note cannot latch. The audio thread never waits for the lifecycle or the GUI thread:
   a new engine port is handed over through `Hub::exchange_audio` (a `try_lock`), and the port the
   audio thread gives up is dropped on the lifecycle thread. The engine's MIDI queue holds 8192 messages.
-- Audio out: stereo. The host sample rate is converted from 44.1 kHz with `rubato` (cubic polynomial).
+- Audio out: stereo. The host sample rate is converted from 44.1 kHz with `rubato` (256-tap windowed sinc, about 4.4 ms of delay at any rate).
 
 ## Vendored baseview and egui-baseview (macOS OpenGL fix, re-entrant events)
 

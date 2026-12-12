@@ -46,4 +46,4 @@ pub use state::{release_snapshot_base, PatchPart, RestoreReport, StateError, Sta
 pub use framebuffer::Framebuffer;
 pub use load_mute::{LoadHold, LoadMute};
 pub use port::{AudioPort, MidiTap};
-pub use resample::{ENGINE_RATE, HostResampler, InputResampler};
+pub use resample::{CHUNK as CONVERTER_CHUNK, ENGINE_RATE, HostResampler, InputResampler};

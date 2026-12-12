@@ -238,8 +238,8 @@ pub fn encode_wav(audio: &Audio) -> Vec<u8> {
     out
 }
 
-/// `audio` converted to `rate` with `rubato`'s FFT resampler (the converter the engine uses for host
-/// rates), trimmed of the converter's delay so the result starts with the first frame.
+/// `audio` converted to `rate` with `rubato`'s FFT resampler (offline, so its delay does not matter),
+/// trimmed of the converter's delay so the result starts with the first frame.
 ///
 /// # Errors
 /// [`AudioFileError::Unsupported`] when `rubato` refuses the rate pair.

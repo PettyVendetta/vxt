@@ -8,14 +8,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::*;
-use vxt_engine::{HostResampler, ENGINE_RATE};
+use vxt_engine::{HostResampler, CONVERTER_CHUNK, ENGINE_RATE};
 
 use crate::hub::Hub;
 use crate::VxtEmulator;
 
 /// Frames the converter pulls from the engine at a time (see `vxt_engine::HostResampler`), and a
 /// margin for the worker's chunk: the fill never goes below one host block plus these.
-const PULL_FRAMES: usize = 256;
+const PULL_FRAMES: usize = CONVERTER_CHUNK;
 const CHUNK_MARGIN: usize = 64;
 /// Host block assumed before the first one arrives. The host's `max_buffer_size` is only an upper
 /// bound (often 4096 or 8192 while the real blocks are 128), so the floor follows the blocks seen.
@@ -339,14 +339,14 @@ mod tests {
     #[test]
     fn the_floor_covers_a_block_the_pull_and_a_chunk() {
         // 512 host frames at 48 kHz are 470.4 engine frames.
-        assert_eq!(floor_frames(512, 48_000.0), 471 + 256 + 64);
-        assert_eq!(floor_frames(128, 44_100.0), 128 + 256 + 64);
+        assert_eq!(floor_frames(512, 48_000.0), 471 + 64 + 64);
+        assert_eq!(floor_frames(128, 44_100.0), 128 + 64 + 64);
         let setting = Setting::new();
         setting.set_buffer(Buffer::Lowest);
         setting.set_floor(floor_frames(2048, 44_100.0));
         assert_eq!(
             setting.fill_frames(),
-            2048 + 320,
+            2048 + 128,
             "a big block lifts the lowest choice"
         );
         setting.set_floor(floor_frames(128, 44_100.0));

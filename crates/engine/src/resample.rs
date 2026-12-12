@@ -1,12 +1,16 @@
 //! Host-rate conversion of the engine's 44.1 kHz frames.
 //!
-//! When both rates are whole numbers, both converters use `rubato`'s synchronous FFT resampler.
-//! On an M4 Max it costs about 0.06% of one core at 48 kHz and 0.15% at 192 kHz, where the sinc
-//! costs 0.56% and 2.1%. Its images for a 15 kHz tone are below -165 dB, its response is flat
-//! within 0.1 dB up to 20.5 kHz, and it adds about 3.3 ms of delay (160 frames at 48 kHz).
-//! Fractional rates fall back to a 256-tap windowed sinc, since the FFT needs whole rates.
-//! A cubic polynomial was tried first and dropped: it folded high frequencies back into the
-//! audible band.
+//! Both converters use `rubato`'s 256-tap windowed sinc (Blackman-Harris) at every rate, in chunks
+//! of 64 engine frames. It is flat within 0.5 dB up to 20 kHz and its 18.9 kHz image for a 15 kHz
+//! tone is below -90 dB. It adds 2.9 ms of delay and about 1.5 ms of stamp lead, 4.4 ms in all, at
+//! 48 kHz, 88.2 kHz and 96 kHz alike. It costs about 1.8% of one core at 48 kHz, 3.6% at 96 kHz
+//! and 7.1% at 192 kHz (optimized build).
+//!
+//! `rubato`'s FFT resampler was used for whole-number rates and dropped: at a chunk of 256 it costs
+//! a tenth as much, but adds 3.3 ms of delay and 12.4 ms of lead at 48 kHz (15.7 ms in all), and at
+//! a chunk of 128 the 20 kHz tone is 5.6 dB down. A 128-tap sinc was dropped too, with 20 kHz
+//! 10.3 dB down. A cubic polynomial was tried before them: it folded high frequencies back into
+//! the audible band.
 //!
 //! Only [`HostResampler::render`] runs on the audio thread. It uses `rubato`'s
 //! `process_into_buffer`, which writes into preallocated buffers, so it does not allocate once the
@@ -16,30 +20,20 @@ use std::collections::VecDeque;
 
 use crate::AudioPort;
 use audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Async, Fft, FixedAsync, FixedSync, Resampler, SincInterpolationParameters, WindowFunction};
+use rubato::{Async, FixedAsync, Resampler, SincInterpolationParameters, WindowFunction};
 
 /// Rate of the engine's frames.
 pub const ENGINE_RATE: f64 = 44_100.0;
-/// Target engine frames per resampler call on the fixed side. The converter reports its exact
-/// count through `input_frames_next`, so callers never assume this value.
-const CHUNK: usize = 256;
-/// Filter length of the windowed sinc, in taps. Used only for fractional host rates.
+/// Engine frames per resampler call on the fixed side. The converter reports its exact count
+/// through `input_frames_next`, so callers never assume it, but it is how many frames the converter
+/// pulls from the engine at a time.
+pub const CHUNK: usize = 64;
+/// Filter length of the windowed sinc, in taps.
 const SINC_LEN: usize = 256;
 
-/// `rate` as a frame count, if it is a positive whole number that fits in `usize`.
-fn whole_rate(rate: f64) -> Option<usize> {
-    #[allow(clippy::cast_precision_loss, reason = "only used as an exclusive upper bound")]
-    let limit = usize::MAX as f64;
-    (rate > 0.0 && rate.fract() == 0.0 && rate < limit).then_some(rate as usize)
-}
-
-/// A stereo converter from `from` Hz to `to` Hz. Whole-number rates get the FFT resampler, and
-/// any other rate gets the sinc fallback. Both take about `CHUNK` frames a call on the fixed side.
+/// A stereo converter from `from` Hz to `to` Hz: the windowed sinc, taking `CHUNK` frames a call
+/// on the fixed side.
 fn converter(from: f64, to: f64) -> Result<Box<dyn Resampler<f32> + Send>, String> {
-    if let (Some(src), Some(dst)) = (whole_rate(from), whole_rate(to)) {
-        let fft = Fft::<f32>::new(src, dst, CHUNK, 2, FixedSync::Input).map_err(|e| e.to_string())?;
-        return Ok(Box::new(fft));
-    }
     let params = SincInterpolationParameters::new(SINC_LEN, WindowFunction::BlackmanHarris2);
     let sinc = Async::<f32>::new_sinc(to / from, 1.1, &params, CHUNK, 2, FixedAsync::Input)
         .map_err(|e| e.to_string())?;
@@ -50,12 +44,11 @@ fn converter(from: f64, to: f64) -> Result<Box<dyn Resampler<f32> + Send>, Strin
 /// output and the input it keeps), which is how far `HostResampler::stamp_lead` puts the stamps
 /// ahead of what the host hears. Blocks of one frame are the worst case: each converter call then
 /// starts with nothing queued, so all its output but one frame is still held at the next block.
-/// The call pattern repeats, so a second of it covers every phase. It depends on how the converter
-/// splits its calls, so it is found by running one of the same kind on silence. For a fractional
-/// rate (the sinc converter) the pattern need not repeat within the second, so the value is close
-/// but not exact: rounding it up to whole host frames in `HostResampler::new` absorbs that, and
-/// `stamp_lead` keeps following the hold it sees (`d_max`) should a block ever hold more. Allocates;
-/// runs once, outside the audio thread.
+/// It depends on how the converter splits its calls, so it is found by running one of the same kind
+/// on silence for a second. The sinc's call pattern need not repeat within that second, so the
+/// value is close but not exact: rounding it up to whole host frames in `HostResampler::new`
+/// absorbs that, and `stamp_lead` keeps following the hold it sees (`d_max`) should a block ever
+/// hold more. Allocates; runs once, outside the audio thread.
 #[allow(clippy::cast_precision_loss, reason = "frame counts of a second")]
 fn worst_hold(host_rate: f64) -> Result<f64, String> {
     let mut conv = converter(ENGINE_RATE, host_rate)?;
@@ -412,7 +405,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::cast_possible_truncation, reason = "a test signal")]
-    fn fractional_host_rate_uses_the_sinc_fallback() {
+    fn fractional_host_rate_is_converted() {
         const RATE: f64 = 47_999.5;
         let (mut port, mut tx) = AudioPort::detached(1 << 20);
         for n in 0..132_300u32 {
@@ -420,7 +413,7 @@ mod tests {
             let _ = tx.push([s, s]);
         }
         let mut r = HostResampler::new(RATE, 512).expect("fractional rate");
-        assert!(r.delay_frames() > 0, "the sinc fallback reports a delay");
+        assert!(r.delay_frames() > 0, "the sinc converter reports a delay");
         let mut out = vec![[0.0f32; 2]; 96_000];
         for block in out.chunks_mut(128) {
             r.render(&mut port, block);
@@ -434,6 +427,16 @@ mod tests {
 
         let passband_db = 20.0 * (tone / reference).log10();
         assert!(passband_db.abs() < 0.5, "1 kHz level is {passband_db:.2} dB off an ideal sine");
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, reason = "frame counts of a few hundred")]
+    fn the_converter_adds_under_5_ms_at_common_rates() {
+        for rate in [48_000.0, 88_200.0, 96_000.0, 192_000.0] {
+            let r = HostResampler::new(rate, 512).expect("host rate");
+            let ms = (r.delay_frames() + r.lead_frames()) as f64 * 1000.0 / rate;
+            assert!(ms < 5.0, "{rate} Hz: delay and lead add {ms:.2} ms");
+        }
     }
 
     /// Runs `blocks` host blocks of `block` frames at `rate` on a port that is never short, and
