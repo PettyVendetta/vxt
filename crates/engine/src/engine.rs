@@ -87,6 +87,10 @@ pub struct Options {
     /// are never wrong, every instruction computes exactly, but the output is no longer the
     /// interpreter's bit for bit; exact timing (off) matches the interpreter bit for bit.
     pub jit_block_timing: bool,
+    /// Keep compiled blocks in a code file in the cache directory (see `cache::code_cache_path`), so a
+    /// later start installs them without compiling. Used with `jit_async`; the file is opened once, when
+    /// the engine starts, and never during play.
+    pub jit_code_cache: bool,
 }
 
 impl Default for Options {
@@ -107,6 +111,7 @@ impl Default for Options {
             jit_hot_after: 1,
             jit_async: true,
             jit_block_timing: true,
+            jit_code_cache: true,
         }
     }
 }
