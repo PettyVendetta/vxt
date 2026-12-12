@@ -23,6 +23,7 @@
 - New dependency allowed: `memmap2 = "0.9"` in `crates/jit/Cargo.toml` only (already 0.9.12 in `Cargo.lock`). No other new crates.
 - No Roland data (OS, snapshots, keys files, cache files, traces) in the repository or test fixtures. Real-OS tests read `VSYNTH_XT_ZIP` / `VSYNTH_XT_CACHE` at run time and print a skip note without them (pattern of `crates/engine/tests/clock.rs`).
 - Every failure reading or writing the cache degrades to "compile as today", silently; nothing is shown to the user.
+- Nothing is logged in release builds (user, 2026-12-12): no `eprintln!`/`println!`, no perf.log lines, no diagnostic files from any code this plan adds. Counters live in memory only (`Stats`, the engine's shared atomics); tests read them.
 - Commits on branch `jit-code-cache`, plain one-line messages, no AI attribution of any kind, no push.
 - Checks before each commit: `cargo fmt --check`, `cargo clippy -p <crate> --all-targets -- -D warnings` for every crate touched (workspace lints are pedantic).
 
@@ -263,21 +264,17 @@ fn wait_installs_returns_when_saved_blocks_are_in() {
 **Files:**
 - Modify: `crates/engine/src/warm.rs` (`warm_up`, line ~210)
 - Modify: `crates/engine/src/shared.rs` (line ~76), `crates/engine/src/engine.rs` (stats struct, line ~257 and ~472), `crates/engine/src/worker.rs` (line ~1175)
-- Modify: `crates/plugin/src/state.rs` (`engine_line`, line ~1287)
 - Create: `crates/engine/tests/jit_code_cache.rs`
 
 **Interfaces:**
 - Consumes: `Jit::wait_installs`, `Stats::cache_installs` (Task 3); `code_cache_path` (Task 4).
-- Produces: `shared.jit_cached: AtomicU64`, `shared.jit_warm_entries: AtomicU64`; engine stats fields `jit_cached`, `jit_warm_entries`; the perf.log engine line gains ` jit_cached=+{}` right after `total={}`.
+- Produces: `shared.jit_cached: AtomicU64`, `shared.jit_warm_entries: AtomicU64`; engine stats fields `jit_cached`, `jit_warm_entries` (in memory only; nothing is written to perf.log or printed).
 
 **Decisions:** `warm_up` stores the warm list's length in `jit_warm_entries`, and after `precompile` calls `wait_installs(board, Duration::from_secs(2), stop)` when a cache is attached. Compiles are not waited for. `jit_cached` is published beside `jit_compiled` from `jit.stats.cache_installs`.
 
-- [ ] **Step 1: Write the plugin unit test and the real-OS tests:**
+- [ ] **Step 1: Write the real-OS tests:**
 
 ```rust
-// crates/plugin/src/state.rs tests
-#[test] fn engine_line_reports_cached_blocks() // stats with jit_cached 5 → 12: line contains "jit_cached=+7"
-
 // crates/engine/tests/jit_code_cache.rs — skips with a note unless VSYNTH_XT_ZIP and VSYNTH_XT_CACHE are set.
 // Copies the boot snapshot and the *-jit-hot64.keys / *-jit-learned.keys files from VSYNTH_XT_CACHE into a fresh temp dir.
 #[test] fn second_start_installs_from_the_cache() {
@@ -294,12 +291,12 @@ fn wait_installs_returns_when_saved_blocks_are_in() {
 }
 ```
 
-- [ ] **Step 2: Run the plugin test, expect failure.** `cd crates/plugin && cargo test --lib engine_line_reports_cached_blocks`
+- [ ] **Step 2: Run them, expect compile errors** (`jit_cached`, `jit_warm_entries` missing). `cargo test -p vxt-engine --test jit_code_cache --no-run`
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run.** `cargo test -p vxt-engine --lib`; `cd crates/plugin && cargo test --lib`; then the real-OS tests:
+- [ ] **Step 4: Run.** `cargo test -p vxt-engine --lib`; then the real-OS tests:
 `VSYNTH_XT_ZIP=/Users/nikitagriaznov/Downloads/vsynth/xt-download/VSYNTHXTv202.zip VSYNTH_XT_CACHE="/Users/nikitagriaznov/Library/Application Support/VXT Emulator/cache" CARGO_PROFILE_TEST_OPT_LEVEL=3 CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=false nice -n 19 cargo test -p vxt-engine --test jit_code_cache -- --nocapture`
 Expected: both pass; the report quotes the ready times of both starts and the cached / warm counts. The user's cache folder is only read.
-- [ ] **Step 5: Commit** `git commit -m "Report ready once cached warm-up blocks are installed, and log cached installs"`
+- [ ] **Step 5: Commit** `git commit -m "Report ready once cached warm-up blocks are installed"`
 
 ---
 
