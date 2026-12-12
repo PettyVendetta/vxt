@@ -87,7 +87,7 @@ fn is_code_file(name: &str, hash: &str, card: CardMode) -> bool {
 
 /// `s` without its leading decimal digits, when there is at least one.
 fn skip_digits(s: &str) -> Option<&str> {
-    let n = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
     (n > 0).then(|| &s[n..])
 }
 
@@ -95,7 +95,7 @@ fn skip_digits(s: &str) -> Option<&str> {
 /// `.new.tmp` or `.lock` suffix (the compaction leftovers and the lock of a code file).
 fn code_file_of(name: &str) -> Option<&str> {
     let base = [".new.tmp", ".new", ".lock"].iter().find_map(|suffix| name.strip_suffix(suffix)).unwrap_or(name);
-    base.ends_with(".code").then_some(base)
+    Path::new(base).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("code")).then_some(base)
 }
 
 /// Delete the JIT code files of `hash` and `card` other than `keep`, of any snapshot version and code
@@ -118,7 +118,7 @@ pub fn remove_stale_code_caches(cache_dir: &Path, hash: &str, card: CardMode, ke
                 lock.push(".lock");
                 let _ = fs::remove_file(PathBuf::from(lock));
             }
-        } else if !name.ends_with(".lock") {
+        } else if Path::new(name).extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("lock")) {
             let _ = fs::remove_file(&path);
         }
     }
