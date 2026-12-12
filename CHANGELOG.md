@@ -20,6 +20,7 @@ Each release's notes. The section of a version also goes into its GitHub release
 - The PATCHES row (LOAD .SYX, LOAD .P00) is gone from SETUP → SOUNDS. LOAD PRESET… and LOAD PROJECT… load `.p00` files.
 - The output is silent while samples, a preset or a project load.
 - Opening SETUP closes the other panels open over the synth.
+- Later starts reuse compiled code. The compiled code is kept in a file in the cache folder, so a start that finds it needs less work before the synth is ready. The file is safe to delete: the next start builds it again.
 - At host rates other than 44.1 kHz, converting the synth's 44.1 kHz audio adds 4.4 ms, where it added 15.7 ms at 48 and 96 kHz and 8.7 ms at 88.2 kHz. The new converter stays flat to 20 kHz, with images below -90 dB, and costs about ten times the CPU of the old one: about 2% of one core per instance at 48 kHz, 7% at 192 kHz.
 
 ### Fixed
