@@ -13,6 +13,7 @@ mod inline;
 mod region;
 mod regcache;
 mod runtime;
+mod saved;
 mod worker;
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,7 @@ use worker::{Built, Job, Worker};
 pub use discover::{MAX_BLOCK_STEPS, StepInfo, discover};
 pub use region::{MAX_REGION_STEPS, MAX_REGION_UNITS, Region};
 pub use runtime::{BlockCtx, Chain, Link};
+pub use saved::{RelocKind, SavedCode, SavedReloc};
 
 /// The most cycles one step takes: a delayed branch with its slot. In exact timing (the default,
 /// see [`Jit::set_block_timing`]) a run may be entered (and a block chained, looped or joined over
@@ -799,8 +801,8 @@ impl Jit {
         let name = format!("sh4_{}_{}", if is_region { "region" } else { "block" }, self.seq);
         self.seq += 1;
         let hot = (self.region_hot > 0).then_some(self.region_hot);
-        let built = match worker::build(&mut self.module, self.helper, &name, region, hot, self.profile, self.block_timing) {
-            Ok(built) => built,
+        let built = match worker::build(&mut self.module, self.helper, &name, region, hot, self.profile, self.block_timing, false) {
+            Ok((built, _)) => built,
             Err(e) => {
                 if cfg!(any(debug_assertions, feature = "profiling")) {
                     eprintln!("jit: block {pc:08x} not compiled: {e}");

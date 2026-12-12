@@ -17,10 +17,11 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use cranelift_jit::JITModule;
-use cranelift_module::FuncId;
+use cranelift_module::{FuncId, Module};
 
 use crate::codegen;
 use crate::region::Region;
+use crate::saved::{self, SavedCode};
 
 /// A finished function, as the worker hands it back.
 pub(crate) struct Built {
@@ -36,7 +37,12 @@ pub(crate) struct Built {
 
 /// Generate, define and finalize one function in `module`. The synchronous path and the worker
 /// both compile through this, so their code is the same. `block_timing` is the cache's timing mode
-/// (see `Jit::set_block_timing`).
+/// (see `Jit::set_block_timing`). With `keep`, the code is also returned as saved code (see
+/// [`saved::to_saved`]); `None` when it has a relocation the saved form cannot hold.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the region, the chain threshold, the timing, the counters and the keep flag"
+)]
 pub(crate) fn build(
     module: &mut JITModule,
     helper: FuncId,
@@ -45,13 +51,16 @@ pub(crate) fn build(
     hot: Option<u64>,
     profile: bool,
     block_timing: bool,
-) -> Result<Built, String> {
+    keep: bool,
+) -> Result<(Built, Option<SavedCode>), String> {
     let started = Instant::now();
-    let compiled = codegen::compile_region(module, helper, name, region, hot, profile, block_timing)?;
+    let code = codegen::compile_region_code(module, helper, name, region, hot, profile, block_timing)?;
+    let saved = if keep { saved::to_saved(&code, helper) } else { None };
+    module.define_function_bytes(code.func, code.alignment, &code.bytes, &code.relocs).map_err(|e| e.to_string())?;
     module.finalize_definitions().map_err(|e| e.to_string())?;
-    let func = module.get_finalized_function(compiled.func) as usize;
+    let func = module.get_finalized_function(code.func) as usize;
     let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    Ok(Built { func, counters: compiled.counters, kinds: compiled.kinds, nanos })
+    Ok((Built { func, counters: code.counters, kinds: code.kinds, nanos }, saved))
 }
 
 /// A request for the worker.
@@ -192,8 +201,10 @@ fn serve(jobs: &Receiver<Msg>, done: &Sender<Done>, stop: &AtomicBool) {
                         let region = &job.region;
                         // A panic in code generation must not take the thread down: the request
                         // fails and its block stays interpreted.
-                        match catch_unwind(AssertUnwindSafe(|| build(m, helper, &name, region, None, job.profile, job.block_timing))) {
-                            Ok(r) => r,
+                        match catch_unwind(AssertUnwindSafe(|| {
+                            build(m, helper, &name, region, None, job.profile, job.block_timing, false)
+                        })) {
+                            Ok(r) => r.map(|(built, _)| built),
                             Err(_) => Err("code generation panicked".to_string()),
                         }
                     }

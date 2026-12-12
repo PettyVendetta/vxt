@@ -35,13 +35,14 @@
 
 use std::cell::Cell;
 
+use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, Block, Function, InstBuilder, MemFlagsData, Signature, Value, types};
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{FuncId, Linkage, Module};
+use cranelift_module::{FuncId, Linkage, Module, ModuleReloc};
 use sh4::decode::{Op, decode};
 
 use crate::discover::StepInfo;
@@ -93,7 +94,7 @@ pub(crate) fn jit_call_conv(module: &JITModule) -> CallConv {
 }
 
 /// Signature of the step helper: `(ctx, pc) -> packed`.
-fn helper_signature(module: &JITModule) -> Signature {
+pub(crate) fn helper_signature(module: &JITModule) -> Signature {
     let mut sig = module.make_signature();
     sig.call_conv = jit_call_conv(module);
     sig.params.push(AbiParam::new(types::I64));
@@ -103,7 +104,7 @@ fn helper_signature(module: &JITModule) -> Signature {
 }
 
 /// Signature of a compiled function: `(ctx) -> next entry or 0`.
-fn block_signature(module: &JITModule) -> Signature {
+pub(crate) fn block_signature(module: &JITModule) -> Signature {
     let mut sig = module.make_signature();
     sig.call_conv = jit_call_conv(module);
     sig.params.push(AbiParam::new(types::I64));
@@ -155,7 +156,9 @@ pub(crate) fn key_after(step: StepInfo, key: Key) -> Key {
     }
 }
 
-/// A compiled function, with its profile counters.
+/// A compiled function, with its profile counters (see [`compile_region`]).
+#[cfg(test)]
+#[allow(dead_code, reason = "the tests compare the function; the worker reads BlockCode")]
 pub struct Compiled {
     /// The function.
     pub func: FuncId,
@@ -165,8 +168,26 @@ pub struct Compiled {
     pub kinds: Vec<u8>,
 }
 
-/// Define a function `name` that runs `region` and chains as described in the module docs. The
-/// function is defined but not finalized: the caller calls `finalize_definitions`.
+/// A region's machine code, generated but not defined: the bytes, the alignment and the
+/// relocations `cranelift_jit` would give the function on definition, and the profile counters.
+pub struct BlockCode {
+    /// The function's id in the module it was declared in.
+    pub func: FuncId,
+    /// Profile counters, one per site (empty unless profiling). Written by the compiled code.
+    pub counters: Box<[Cell<u64>]>,
+    /// The kind of each site (`SITE_*`), in counter order.
+    pub kinds: Vec<u8>,
+    /// The machine code.
+    pub bytes: Vec<u8>,
+    /// The alignment `buffer.min_alignment` gives the code (`define_function_bytes` applies the ISA's
+    /// own minimum on top).
+    pub alignment: u64,
+    /// The relocations, as `cranelift_jit` builds them on definition.
+    pub relocs: Vec<ModuleReloc>,
+}
+
+/// Generate the function `name` that runs `region` and chains as described in the module docs,
+/// without defining it. The function is declared in `module` as local and never defined there.
 ///
 /// The function is emitted twice. The first emission holds no guest register in a variable, so
 /// every access goes to memory and is recorded ([`Touch`]). The second holds exactly the registers
@@ -180,7 +201,7 @@ pub struct Compiled {
 ///
 /// # Errors
 /// Fails if Cranelift rejects the generated function, or if the two emissions disagree.
-pub fn compile_region(
+pub fn compile_region_code(
     module: &mut JITModule,
     helper: FuncId,
     name: &str,
@@ -188,7 +209,7 @@ pub fn compile_region(
     hot: Option<u64>,
     profile: bool,
     block_timing: bool,
-) -> Result<Compiled, String> {
+) -> Result<BlockCode, String> {
     let sig = block_signature(module);
     let func_id = module.declare_function(name, Linkage::Local, &sig).map_err(|e| e.to_string())?;
     let mut scratch = Function::new();
@@ -220,15 +241,41 @@ pub fn compile_region(
         #[cfg(any(debug_assertions, feature = "profiling"))]
         eprintln!("jit disasm: IR\n{}", ctx.func.display());
     }
-    module.define_function(func_id, &mut ctx).map_err(|e| e.to_string())?;
+    // The same steps `cranelift_jit::JITModule::define_function` takes, minus the definition.
+    ctx.compile(module.isa(), &mut ControlPlane::default()).map_err(|e| format!("{e:?}"))?;
     if disasm
         && let Some(code) = ctx.compiled_code()
         && cfg!(any(debug_assertions, feature = "profiling"))
     {
         eprintln!("jit disasm: host code\n{}", code.vcode.as_deref().unwrap_or("(none)"));
     }
+    let code = ctx.compiled_code().ok_or_else(|| "no compiled code".to_string())?;
+    let alignment = code.buffer.min_alignment as u64;
+    let bytes = code.code_buffer().to_vec();
+    let relocs = code.buffer.relocs().iter().map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, func_id)).collect();
     module.clear_context(&mut ctx);
-    Ok(Compiled { func: func_id, counters, kinds })
+    Ok(BlockCode { func: func_id, counters, kinds, bytes, alignment, relocs })
+}
+
+/// [`compile_region_code`] and then the definition of its bytes: the function is defined, not
+/// finalized. The compile path of the worker and the cache goes through [`crate::worker::build`];
+/// this is the form the tests use to compare against.
+///
+/// # Errors
+/// Fails as [`compile_region_code`] does, or if the module rejects the definition.
+#[cfg(test)]
+pub fn compile_region(
+    module: &mut JITModule,
+    helper: FuncId,
+    name: &str,
+    region: &Region,
+    hot: Option<u64>,
+    profile: bool,
+    block_timing: bool,
+) -> Result<Compiled, String> {
+    let code = compile_region_code(module, helper, name, region, hot, profile, block_timing)?;
+    module.define_function_bytes(code.func, code.alignment, &code.bytes, &code.relocs).map_err(|e| e.to_string())?;
+    Ok(Compiled { func: code.func, counters: code.counters, kinds: code.kinds })
 }
 
 /// Per-function state of one emission: the region, the unit heads, the shared exit, and the sites.

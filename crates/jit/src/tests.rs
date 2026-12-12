@@ -13,14 +13,14 @@ const RAM: usize = 16 << 20;
 
 /// A flat RAM bus with the same code-page protocol as the board: a page bitmap, cleared by the
 /// first write to a marked page, which is then reported as dirty.
-struct TestBus {
+pub(crate) struct TestBus {
     mem: Vec<u8>,
     code_bits: Vec<u64>,
     dirty: Vec<u32>,
 }
 
 impl TestBus {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { mem: vec![0; RAM], code_bits: vec![0; (1 << 16) / 64], dirty: Vec::new() }
     }
 
@@ -246,7 +246,7 @@ fn compare_async(program: &[(u32, Vec<u16>)], setup: impl Fn(&mut Cpu, &mut Test
 
 /// The start state of the differential tests: `program` loaded, PC at 0x10000, privileged mode,
 /// then `setup`.
-fn start_state(program: &[(u32, Vec<u16>)], setup: &impl Fn(&mut Cpu, &mut TestBus)) -> (Cpu, TestBus) {
+pub(crate) fn start_state(program: &[(u32, Vec<u16>)], setup: &impl Fn(&mut Cpu, &mut TestBus)) -> (Cpu, TestBus) {
     let mut bus = TestBus::new();
     for (addr, code) in program {
         bus.load(*addr, code);
@@ -295,10 +295,9 @@ const NOP: u16 = 0x0009;
 /// block that is entered twice a region, so the region code runs in most programs.
 const TEST_REGION_HOT: u64 = 1;
 
-#[test]
-fn alu_loop_matches_interpreter() {
-    // r0 = sum of 100 down to 1; then a self loop.
-    let code = vec![
+/// The program of `alu_loop_matches_interpreter`.
+pub(crate) fn alu_loop_program() -> Vec<u16> {
+    vec![
         0xE000, // mov #0,r0
         0xE164, // mov #100,r1
         0x301C, // add r1,r0          loop:
@@ -308,16 +307,21 @@ fn alu_loop_matches_interpreter() {
         0x8BFA, // bf loop            (target 0x10004)
         0xAFFE, // bra self
         NOP,
-    ];
+    ]
+}
+
+#[test]
+fn alu_loop_matches_interpreter() {
+    // r0 = sum of 100 down to 1; then a self loop.
+    let code = alu_loop_program();
     let (cpu, jit) = compare(&[(0x1_0000, code)], |_, _| {}, 5_000);
     assert_eq!(cpu.r[0], 5050);
     assert!(jit.stats.block_steps > 0, "blocks ran");
 }
 
-#[test]
-fn delayed_branch_and_subroutine_match_interpreter() {
-    // bsr to a routine that adds 3 to r0 in its slot, then returns through rts; repeated.
-    let code = vec![
+/// The program of `delayed_branch_and_subroutine_match_interpreter`.
+pub(crate) fn delayed_branch_program() -> Vec<u16> {
+    vec![
         0xE000, // mov #0,r0           0x10000
         0xB004, // bsr sub             0x10002 -> 0x1000C (pc+4+8)
         0x7001, // add #1,r0           slot of bsr: 0x10004
@@ -327,7 +331,13 @@ fn delayed_branch_and_subroutine_match_interpreter() {
         0x7003, // sub routine: add #3,r0   0x1000C
         0x000B, // rts                0x1000E
         NOP,    // slot of rts        0x10010
-    ];
+    ]
+}
+
+#[test]
+fn delayed_branch_and_subroutine_match_interpreter() {
+    // bsr to a routine that adds 3 to r0 in its slot, then returns through rts; repeated.
+    let code = delayed_branch_program();
     let (cpu, _) = compare(&[(0x1_0000, code)], |_, _| {}, 3_000);
     assert!(cpu.r[0] > 0);
 }
