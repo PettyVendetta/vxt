@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -213,13 +213,13 @@ fn open_with(path: &Path, key: CodeKey, block_timing: bool, cap: u64) -> CodeCac
         .and_then(|_| OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).ok());
     let mut writable = rw.is_some();
     let Some(mut file) = rw.or_else(|| File::open(path).ok()) else { return cache };
-    let Some(mut scan) = Scan::read(&file, key) else { return cache };
+    let Some(mut scan) = Scan::read(&mut file, key) else { return cache };
     if writable && (!scan.header_ok || scan.good_end < scan.file_len) {
         // Drop the map before the file changes under it.
         let good_end = scan.header_ok.then_some(scan.good_end);
         drop(scan);
         writable = repair(&mut file, key, good_end).is_ok();
-        let Some(rescanned) = Scan::read(&file, key) else { return cache };
+        let Some(rescanned) = Scan::read(&mut file, key) else { return cache };
         scan = rescanned;
     }
     let size = scan.good_end;
@@ -271,31 +271,53 @@ struct Scan {
 }
 
 impl Scan {
-    /// Read the file under `key`. `None` if it is long enough for a header but cannot be mapped.
-    fn read(file: &File, key: CodeKey) -> Option<Self> {
-        let len = file.metadata().map_or(0, |m| m.len());
-        let mut scan = Self { map: None, index: Index::new(), count: 0, good_end: 0, file_len: len, header_ok: false };
-        if len < HEADER_LEN as u64 {
+    /// Read the file under `key`: the header and each entry through ordinary reads, then the map of
+    /// the file. `None` if the file cannot be read or mapped, or the map is shorter than the good part.
+    fn read(file: &mut File, key: CodeKey) -> Option<Self> {
+        let file_len = file.metadata().map_or(0, |m| m.len());
+        let mut scan = Self { map: None, index: Index::new(), count: 0, good_end: 0, file_len, header_ok: false };
+        if file_len < HEADER_LEN as u64 {
             return Some(scan);
         }
-        // SAFETY: entries are read only below the length scanned here. Another process's writer appends
-        // past that length, or cuts a torn tail back to its own good end, which is never below an entry
-        // indexed here. The one case not covered is another process replacing the file under a different
-        // key, which truncates it.
-        let map = unsafe { Mmap::map(file) }.ok()?;
-        let bytes: &[u8] = &map;
-        scan.file_len = bytes.len() as u64;
-        if bytes[..HEADER_LEN] != header(key) {
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let mut head = Vec::with_capacity(HEADER_LEN);
+        Read::by_ref(file).take(HEADER_LEN as u64).read_to_end(&mut head).ok()?;
+        if head[..] != header(key)[..] {
             return Some(scan);
         }
         let mut pos = HEADER_LEN;
-        while let Some((pc, k, steps, next)) = entry_at(bytes, pos) {
+        let mut framed = Vec::new();
+        let mut len_bytes = [0u8; 4];
+        loop {
+            if file.read_exact(&mut len_bytes).is_err() {
+                break;
+            }
+            let len = u32::from_le_bytes(len_bytes) as usize;
+            if len < 8 {
+                break;
+            }
+            framed.clear();
+            let Ok(n) = Read::by_ref(file).take(len as u64).read_to_end(&mut framed) else { break };
+            if n != len {
+                break;
+            }
+            let Some(body) = checked_body(&framed) else { break };
+            let Some((pc, k, steps)) = read_head(&mut Reader::new(body)) else { break };
             scan.index.entry((pc, k)).or_default().insert(0, (pos, steps));
             scan.count += 1;
-            pos = next;
+            pos += 4 + len;
         }
         scan.good_end = pos as u64;
         scan.header_ok = true;
+        // SAFETY: the map is read only below `good_end`, and every entry below it was read and checked by
+        // the scan above. Another process's writer only appends past the entries, or cuts the file back to
+        // its own good end. That end is found by the same scan, which stops at the same first bad entry, so
+        // it is never below `good_end`. A map shorter than `good_end` means the file was cut after the scan,
+        // and is refused.
+        let map = unsafe { Mmap::map(&*file) }.ok()?;
+        if (map.len() as u64) < scan.good_end {
+            return None;
+        }
         scan.map = Some(Arc::new(map));
         Some(scan)
     }
@@ -370,28 +392,28 @@ fn header(key: CodeKey) -> [u8; HEADER_LEN] {
     h
 }
 
-/// The body of the entry at `pos`, its stored checksum, and the offset after it. `None` when the
-/// entry is short or runs past the end.
+/// The body of the entry at `pos` of `bytes`, its stored checksum, and the offset after it. `None` when
+/// the entry is short or runs past the end.
 fn frame(bytes: &[u8], pos: usize) -> Option<(&[u8], u64, usize)> {
     let len_bytes: [u8; 4] = bytes.get(pos..pos.checked_add(4)?)?.try_into().ok()?;
     let len = u32::from_le_bytes(len_bytes) as usize;
     let next = pos.checked_add(4)?.checked_add(len)?;
-    if len < 8 || next > bytes.len() {
+    if len < 8 {
         return None;
     }
-    let sum = u64::from_le_bytes(bytes[next - 8..next].try_into().ok()?);
-    Some((&bytes[pos + 4..next - 8], sum, next))
+    let framed = bytes.get(pos + 4..next)?;
+    let n = len - 8;
+    let sum = u64::from_le_bytes(framed.get(n..)?.try_into().ok()?);
+    Some((framed.get(..n)?, sum, next))
 }
 
-/// The entry at `pos` if it is whole and its checksum holds: its PC, key and steps, and the offset
-/// after it.
-fn entry_at(bytes: &[u8], pos: usize) -> Option<(u32, Key, Box<[StepInfo]>, usize)> {
-    let (body, sum, next) = frame(bytes, pos)?;
-    if fnv(body) != sum {
-        return None;
-    }
-    let (pc, key, steps) = read_head(&mut Reader::new(body))?;
-    Some((pc, key, steps, next))
+/// The body of an entry given as its bytes after the length field (body and checksum), if the
+/// checksum holds.
+fn checked_body(framed: &[u8]) -> Option<&[u8]> {
+    let n = framed.len().checked_sub(8)?;
+    let body = framed.get(..n)?;
+    let sum = u64::from_le_bytes(framed.get(n..)?.try_into().ok()?);
+    (fnv(body) == sum).then_some(body)
 }
 
 /// The PC, key and steps at the start of an entry body.
@@ -656,6 +678,27 @@ mod tests {
         drop(tx);
         drop(cache);
         assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 200);
+    }
+
+    #[test]
+    fn a_file_shorter_than_the_header_is_empty() {
+        let dir = TempDir::new("short");
+        let key = CodeKey(7);
+        for n in [0usize, 1, 31] {
+            fs::write(dir.file(), vec![0xAB; n]).expect("write");
+            assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 0);
+            // A writable open recreates the file, and the append after it is read back.
+            write(&dir.file(), key, [record(0)]);
+            assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 1);
+        }
+    }
+
+    #[test]
+    fn appends_cross_batch_boundaries() {
+        let dir = TempDir::new("batches");
+        let key = CodeKey(7);
+        write(&dir.file(), key, (0..600).map(record));
+        assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 600);
     }
 
     #[test]
