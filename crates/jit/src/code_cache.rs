@@ -13,11 +13,12 @@
 //! `n_relocs: u32`, the relocations (`offset: u32`, `kind: u8`, `addend: i64` each), and last a
 //! `checksum: u64`, the FNV-1a hash of the body.
 
-use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 
@@ -82,6 +83,13 @@ pub struct Record {
     pub code: SavedCode,
 }
 
+/// What the writer thread is sent: a record to append, or a request to compact the file, with the
+/// `(pc, key)` pairs whose entries the compacted file should hold first.
+pub(crate) enum WriterMsg {
+    Record(Record),
+    Compact(HashSet<(u32, Key)>),
+}
+
 /// Entry offsets for one `(pc, key)`, the later entries first, with the steps each one was saved with.
 type Index = HashMap<(u32, Key), Vec<(usize, Box<[StepInfo]>)>>;
 
@@ -121,12 +129,15 @@ pub struct CodeCache {
     map: Option<Arc<Mmap>>,
     index: Index,
     count: usize,
+    size: u64,
+    /// Set by `Drop`: a compaction in progress stops, and a queued one is skipped.
+    stop_compaction: Arc<AtomicBool>,
     writer: Option<Writer>,
 }
 
 /// The writer thread and what keeps the file to itself.
 struct Writer {
-    tx: Option<SyncSender<Record>>,
+    tx: Option<SyncSender<WriterMsg>>,
     handle: Option<JoinHandle<()>>,
     _lock: Option<File>,
 }
@@ -187,26 +198,81 @@ impl CodeCache {
             .map(|(offset, _)| SavedEntry { map: Arc::clone(map), offset: *offset })
     }
 
+    /// Whether the file is worth compacting: this cache is writable, and it holds more than 1.5 times as
+    /// many entries as distinct `(pc, key, steps)`, or its file has reached [`MAX_FILE_BYTES`].
+    #[must_use]
+    pub fn needs_compaction(&self) -> bool {
+        self.is_writable() && (self.size >= MAX_FILE_BYTES || self.count * 2 > self.distinct() * 3)
+    }
+
+    /// The number of distinct `(pc, key, steps)` among the entries read at open.
+    fn distinct(&self) -> usize {
+        let mut seen = HashSet::new();
+        for (&(pc, key), entries) in &self.index {
+            for (_, steps) in entries {
+                seen.insert((pc, key, steps.as_ref()));
+            }
+        }
+        seen.len()
+    }
+
+    /// Ask the writer to compact the file in the background. It writes `<path>.new` with one copy of each
+    /// distinct `(pc, key, steps)` (the latest), the entries of `keep_first` first, and stops before
+    /// [`MAX_FILE_BYTES`]. This session keeps its file and map; the next writable open swaps the new file
+    /// in. Never blocks: when the writer's queue is full the request is dropped. Does nothing on a
+    /// read-only cache.
+    pub fn compact_in_background(&self, keep_first: HashSet<(u32, Key)>) {
+        let Some(tx) = self.writer.as_ref().and_then(|writer| writer.tx.as_ref()) else { return };
+        let _ = tx.try_send(WriterMsg::Compact(keep_first));
+    }
+
     /// The channel records are sent on, or `None` when the cache is read-only. Drop every clone
     /// before the cache: dropping the cache waits for the writer, which waits for the clones.
-        pub(crate) fn sink(&self) -> Option<SyncSender<Record>> {
+    pub(crate) fn sink(&self) -> Option<SyncSender<WriterMsg>> {
         self.writer.as_ref()?.tx.clone()
     }
 }
 
-impl Drop for CodeCache {
-    fn drop(&mut self) {
+impl CodeCache {
+    /// Close the channel and wait for the writer to handle its queue. A compaction still queued, or in
+    /// progress, runs to its end.
+    fn join_writer(&mut self) {
         let Some(writer) = self.writer.as_mut() else { return };
         writer.tx = None;
         if let Some(handle) = writer.handle.take() {
             let _ = handle.join();
         }
     }
+
+    /// Like dropping the cache, but a queued compaction runs to its end first (tests only: drop aborts it).
+    #[cfg(test)]
+    fn close_after_queue(mut self) {
+        self.join_writer();
+    }
+}
+
+impl Drop for CodeCache {
+    fn drop(&mut self) {
+        self.stop_compaction.store(true, Ordering::Relaxed);
+        self.join_writer();
+    }
 }
 
 fn open_with(path: &Path, key: CodeKey, block_timing: bool, cap: u64) -> CodeCache {
-    let mut cache = CodeCache { block_timing, map: None, index: Index::new(), count: 0, writer: None };
+    let stop_compaction = Arc::new(AtomicBool::new(false));
+    let mut cache = CodeCache {
+        block_timing,
+        map: None,
+        index: Index::new(),
+        count: 0,
+        size: 0,
+        stop_compaction: Arc::clone(&stop_compaction),
+        writer: None,
+    };
     let lock = take_lock(path);
+    if lock.is_some() {
+        adopt_compacted(path, key);
+    }
     let rw = lock
         .as_ref()
         .and_then(|_| OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).ok());
@@ -225,14 +291,17 @@ fn open_with(path: &Path, key: CodeKey, block_timing: bool, cap: u64) -> CodeCac
     cache.map = scan.map;
     cache.index = scan.index;
     cache.count = scan.count;
+    cache.size = size;
     if !writable || file.seek(SeekFrom::Start(size)).is_err() {
         return cache;
     }
-    let (tx, rx) = sync_channel::<Record>(QUEUE);
+    let (tx, rx) = sync_channel::<WriterMsg>(QUEUE);
+    let new_path = with_suffix(path, ".new");
     let spawned = thread::Builder::new().name("sh4-jit-cache-writer".to_owned()).spawn(move || {
         let mut file = file;
         background_qos();
-        write_loop(&mut file, &rx, size, cap);
+        let target = Compaction { new_path: &new_path, key, stop: &stop_compaction };
+        write_loop(&mut file, &rx, size, cap, &target);
     });
     if let Ok(handle) = spawned {
         cache.writer = Some(Writer { tx: Some(tx), handle: Some(handle), _lock: lock });
@@ -242,11 +311,32 @@ fn open_with(path: &Path, key: CodeKey, block_timing: bool, cap: u64) -> CodeCac
 
 /// Take the exclusive lock on `<path>.lock`, which the returned file keeps while it lives.
 fn take_lock(path: &Path) -> Option<File> {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".lock");
-    let lock = OpenOptions::new().create(true).write(true).truncate(false).open(name).ok()?;
+    let lock = OpenOptions::new().create(true).write(true).truncate(false).open(with_suffix(path, ".lock")).ok()?;
     lock.try_lock().ok()?;
     Some(lock)
+}
+
+/// `path` with `suffix` added to its name.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Replace `path` with `<path>.new`, the compacted copy an earlier session wrote, when that copy has the
+/// header of `key`. A copy with another header is removed. A failed rename (on Windows, while another
+/// process maps the file) leaves both files, to be tried at the next writable open.
+fn adopt_compacted(path: &Path, key: CodeKey) {
+    let new_path = with_suffix(path, ".new");
+    let Ok(mut new) = File::open(&new_path) else { return };
+    let mut head = [0u8; HEADER_LEN];
+    let valid = new.read_exact(&mut head).is_ok() && head == header(key);
+    drop(new);
+    if !valid {
+        let _ = fs::remove_file(&new_path);
+        return;
+    }
+    let _ = fs::rename(&new_path, path);
 }
 
 /// Make the file end at `good_end`, or, when there is no good header, empty it and write one.
@@ -322,35 +412,160 @@ impl Scan {
     }
 }
 
-/// The writer thread: appends the records it is sent, in batches of one `write_all` each, until the
-/// file would pass `cap` or a write fails. Then it returns, which drops the channel's receiver.
-fn write_loop(file: &mut File, rx: &Receiver<Record>, mut size: u64, cap: u64) {
+/// Where and how the writer compacts: the path of the compacted copy, the key its header is written under,
+/// and the flag that `Drop` sets to make a compaction stop.
+struct Compaction<'a> {
+    new_path: &'a Path,
+    key: CodeKey,
+    stop: &'a AtomicBool,
+}
+
+/// The writer thread: appends the records it is sent, in batches of one `write_all` each, and compacts
+/// the file when it is sent a compaction request, until the file would pass `cap` or a write fails. Then
+/// it returns, which drops the channel's receiver. Messages are handled in the order sent.
+fn write_loop(file: &mut File, rx: &Receiver<WriterMsg>, mut size: u64, cap: u64, target: &Compaction) {
     let mut batch = Vec::new();
-    while let Ok(first) = rx.recv() {
-        batch.clear();
-        let mut full = false;
-        let mut next = Some(first);
-        let mut taken = 1;
-        while let Some(rec) = next.take() {
-            if let Some(entry) = encode(&rec) {
-                let total = size + entry.len() as u64;
-                if total > cap {
-                    full = true;
-                    break;
+    let mut pending = None;
+    loop {
+        let msg = match pending.take() {
+            Some(msg) => msg,
+            None => match rx.recv() {
+                Ok(msg) => msg,
+                Err(_) => return,
+            },
+        };
+        match msg {
+            WriterMsg::Compact(keep_first) => {
+                if !target.stop.load(Ordering::Relaxed) {
+                    compact(file, target, size, cap, &keep_first);
                 }
-                size = total;
-                batch.extend_from_slice(&entry);
+                if file.seek(SeekFrom::Start(size)).is_err() {
+                    return;
+                }
             }
-            if taken == BATCH {
-                break;
+            WriterMsg::Record(first) => {
+                batch.clear();
+                let mut full = false;
+                let mut next = Some(first);
+                let mut taken = 0;
+                while let Some(rec) = next.take() {
+                    if let Some(entry) = encode(&rec) {
+                        let total = size + entry.len() as u64;
+                        if total > cap {
+                            full = true;
+                            break;
+                        }
+                        size = total;
+                        batch.extend_from_slice(&entry);
+                    }
+                    taken += 1;
+                    if taken == BATCH {
+                        break;
+                    }
+                    match rx.try_recv() {
+                        Ok(WriterMsg::Record(rec)) => next = Some(rec),
+                        Ok(other) => {
+                            pending = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if file.write_all(&batch).is_err() || full {
+                    return;
+                }
             }
-            next = rx.try_recv().ok();
-            taken += 1;
-        }
-        if file.write_all(&batch).is_err() || full {
-            return;
         }
     }
+}
+
+/// Write `new_path` as a compacted copy of the first `size` bytes of `file`: the header under `key`, then
+/// one copy of each distinct `(pc, key, steps)`, the latest, with the `keep_first` entries first. Entries
+/// are copied byte for byte and the copy stops before `cap`. A failure removes `new_path` and leaves the
+/// file as it was.
+fn compact(file: &mut File, target: &Compaction, size: u64, cap: u64, keep_first: &HashSet<(u32, Key)>) {
+    let written = latest_entries(file, size, target.stop, keep_first)
+        .and_then(|entries| write_compacted(file, target, &entries, cap));
+    if written.is_none() {
+        let _ = fs::remove_file(target.new_path);
+    }
+}
+
+/// A distinct block: its PC, key and steps.
+type Block = (u32, Key, Box<[StepInfo]>);
+
+/// The offset and total length (length field included) of the last copy of each distinct `(pc, key,
+/// steps)` in the first `size` bytes of `file`, in the order to write them: the entries of `keep_first`
+/// first, each group in file order. The entries are read one at a time; only the table of offsets is kept.
+fn latest_entries(
+    file: &mut File,
+    size: u64,
+    stop: &AtomicBool,
+    keep_first: &HashSet<(u32, Key)>,
+) -> Option<Vec<(u64, u64)>> {
+    file.seek(SeekFrom::Start(HEADER_LEN as u64)).ok()?;
+    let mut latest: HashMap<Block, (u64, u64)> = HashMap::new();
+    let mut reader = BufReader::new(&mut *file);
+    let mut pos = HEADER_LEN as u64;
+    let mut framed = Vec::new();
+    while pos < size {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut len_bytes = [0u8; 4];
+        if reader.read_exact(&mut len_bytes).is_err() {
+            break;
+        }
+        let len = u32::from_le_bytes(len_bytes);
+        let total = 4 + u64::from(len);
+        if len < 8 || pos + total > size {
+            break;
+        }
+        framed.resize(len as usize, 0);
+        if reader.read_exact(&mut framed).is_err() {
+            break;
+        }
+        let Some(body) = checked_body(&framed) else { break };
+        let Some((pc, key, steps)) = read_head(&mut Reader::new(body)) else { break };
+        latest.insert((pc, key, steps), (pos, total));
+        pos += total;
+    }
+    let mut kept = Vec::new();
+    let mut others = Vec::new();
+    for ((pc, key, _), at) in latest {
+        if keep_first.contains(&(pc, key)) {
+            kept.push(at);
+        } else {
+            others.push(at);
+        }
+    }
+    kept.sort_unstable();
+    others.sort_unstable();
+    kept.extend(others);
+    Some(kept)
+}
+
+/// Write the header under `key` and then the entries at `entries` (offset and total length in `file`) to
+/// `new_path`, through a buffered writer, stopping before the copy would pass `cap`.
+fn write_compacted(file: &mut File, target: &Compaction, entries: &[(u64, u64)], cap: u64) -> Option<()> {
+    let mut out = BufWriter::new(File::create(target.new_path).ok()?);
+    out.write_all(&header(target.key)).ok()?;
+    let mut total = HEADER_LEN as u64;
+    let mut buf = Vec::new();
+    for &(at, len) in entries {
+        if target.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        if total + len > cap {
+            break;
+        }
+        buf.resize(usize::try_from(len).ok()?, 0);
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(&mut buf).ok()?;
+        out.write_all(&buf).ok()?;
+        total += len;
+    }
+    out.flush().ok()
 }
 
 /// The bytes of one entry: its length, its body and its checksum.
@@ -493,6 +708,8 @@ mod tests {
     use std::path::PathBuf;
     use std::process;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -543,7 +760,7 @@ mod tests {
         let cache = CodeCache::open(path, key, true);
         let tx = cache.sink().expect("writable");
         for rec in records {
-            tx.send(rec).expect("writer alive");
+            tx.send(WriterMsg::Record(rec)).expect("writer alive");
         }
         drop(tx);
     }
@@ -607,7 +824,7 @@ mod tests {
         assert_eq!(cache.len(), 2);
         assert!(cache.is_writable());
         let tx = cache.sink().expect("writable");
-        tx.send(record(3)).expect("writer alive");
+        tx.send(WriterMsg::Record(record(3))).expect("writer alive");
         drop(tx);
         drop(cache);
         let cache = CodeCache::open(&dir.file(), key, true);
@@ -647,7 +864,7 @@ mod tests {
         let tx = cache.sink().expect("writable");
         for _ in 0..5 {
             // The writer may already have stopped at the cap, so a send can fail.
-            let _ = tx.send(record(0));
+            let _ = tx.send(WriterMsg::Record(record(0)));
         }
         drop(tx);
         drop(cache);
@@ -672,7 +889,7 @@ mod tests {
         let cache = CodeCache::open(&dir.file(), key, true);
         let tx = cache.sink().expect("writable");
         for i in 0..200 {
-            tx.send(record(i)).expect("queued");
+            tx.send(WriterMsg::Record(record(i))).expect("queued");
         }
         drop(tx);
         drop(cache);
@@ -698,6 +915,83 @@ mod tests {
         let key = CodeKey(7);
         write(&dir.file(), key, (0..600).map(record));
         assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 600);
+    }
+
+    #[test]
+    fn compaction_keeps_one_copy_of_each_block() {
+        let dir = TempDir::new("compact-one");
+        let key = CodeKey(7);
+        write(&dir.file(), key, [record(0), record(1), record(0), record(0)]);
+        let cache = CodeCache::open(&dir.file(), key, true);
+        assert_eq!(cache.len(), 4);
+        cache.compact_in_background(HashSet::new());
+        cache.close_after_queue();
+        for _ in 0..2 {
+            let cache = CodeCache::open(&dir.file(), key, true);
+            assert_eq!(cache.len(), 2);
+            for i in 0..2 {
+                let rec = record(i);
+                let entry = cache.find(rec.pc, rec.key, &rec.steps).expect("saved");
+                assert_eq!(entry.code(), Some(rec.code));
+            }
+        }
+    }
+
+    #[test]
+    fn compaction_keeps_warm_entries_first_at_the_cap() {
+        let dir = TempDir::new("compact-cap");
+        let key = CodeKey(7);
+        write(&dir.file(), key, (0..4).map(record));
+        // Room for records #3 and #4 only, which are the warm entries.
+        let cap = (HEADER_LEN + entry_len(2) + entry_len(3)) as u64;
+        let warm: HashSet<(u32, Key)> = [2u32, 3].into_iter().map(|i| (record(i).pc, record(i).key)).collect();
+        let cache = CodeCache::open_with_cap(&dir.file(), key, true, cap);
+        cache.compact_in_background(warm);
+        cache.close_after_queue();
+        let cache = CodeCache::open(&dir.file(), key, true);
+        assert_eq!(cache.len(), 2);
+        for i in [2u32, 3] {
+            let rec = record(i);
+            assert!(cache.find(rec.pc, rec.key, &rec.steps).is_some(), "record {i}");
+        }
+    }
+
+    #[test]
+    fn the_compacted_file_replaces_the_old_one_at_next_open() {
+        let dir = TempDir::new("compact-swap");
+        let key = CodeKey(7);
+        write(&dir.file(), key, [record(0), record(0), record(1)]);
+        let cache = CodeCache::open(&dir.file(), key, true);
+        cache.compact_in_background(HashSet::new());
+        cache.close_after_queue();
+        let new_file = with_suffix(&dir.file(), ".new");
+        assert!(new_file.exists());
+        let cache = CodeCache::open(&dir.file(), key, true);
+        assert!(!new_file.exists());
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn dropping_during_compaction_returns_promptly() {
+        let dir = TempDir::new("compact-drop");
+        let key = CodeKey(7);
+        // A full compaction of this many takes about half a second in debug, so the drop lands mid-copy.
+        write(&dir.file(), key, (0..20_000).map(record));
+        let cache = CodeCache::open(&dir.file(), key, true);
+        cache.compact_in_background(HashSet::new());
+        let new_file = with_suffix(&dir.file(), ".new");
+        // Wait until the writer has started the copy, so the drop lands while it is in progress.
+        let started = Instant::now();
+        while !new_file.exists() && started.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_micros(200));
+        }
+        let at = Instant::now();
+        drop(cache);
+        let took = at.elapsed();
+        assert!(!new_file.exists(), "an aborted compaction leaves no copy");
+        if !cfg!(debug_assertions) {
+            assert!(took < Duration::from_millis(100), "drop took {took:?}");
+        }
     }
 
     #[test]

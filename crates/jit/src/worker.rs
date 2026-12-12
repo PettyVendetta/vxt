@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Module};
 
-use crate::code_cache::{Record, SavedEntry};
+use crate::code_cache::{Record, SavedEntry, WriterMsg};
 use crate::codegen;
 use crate::region::Region;
 use crate::saved::{self, SavedCode};
@@ -83,7 +83,7 @@ pub(crate) enum Source {
         /// The timing mode to generate code for (see `Jit::set_block_timing`).
         block_timing: bool,
         /// The code cache's sink, when the compiled code is to be saved.
-        save: Option<SyncSender<Record>>,
+        save: Option<SyncSender<WriterMsg>>,
     },
     /// Define the code saved in the cache, without compiling it.
     Saved(SavedEntry),
@@ -261,7 +261,7 @@ fn make(
             match build(m, helper, name, region, None, profile, block_timing, true) {
                 Ok((built, Some(code))) => {
                     let unit = &region.units[0];
-                    let rec = Record { pc: unit.pc, key: unit.key, steps: unit.steps.clone(), code };
+                    let rec = WriterMsg::Record(Record { pc: unit.pc, key: unit.key, steps: unit.steps.clone(), code });
                     match tx.try_send(rec) {
                         Ok(()) => (Ok(built), true, false),
                         Err(TrySendError::Full(_)) => (Ok(built), false, true),

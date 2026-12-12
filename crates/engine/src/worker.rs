@@ -1,7 +1,7 @@
 //! The worker thread: obtains a machine at the play screen (snapshot or boot), then keeps the
 //! ring filled with DSP frames and applies queued MIDI at the right cycle.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -151,9 +151,11 @@ pub(crate) fn run(
         }
         attach_code_cache(&mut m, config, &hash);
         // Only run V-Synth warm-up script for V-Synth 2.0 (VC-1 and VC-2 have distinct firmware code).
-        if config.card == CardMode::VSynth {
-            crate::warm::warm_up(&mut m, &config.options, &config.cache_dir, &hash, stop, shared);
-        }
+        let warm = if config.card == CardMode::VSynth {
+            crate::warm::warm_up(&mut m, &config.options, &config.cache_dir, &hash, stop, shared)
+        } else {
+            HashSet::new()
+        };
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -167,6 +169,10 @@ pub(crate) fn run(
         state::prepare(&m, shared);
         shared.set_restore(report);
         shared.set_status(Status::Ready { from_cache, elapsed: started.elapsed() });
+        // Compact the code file after Ready, on its writer thread, when it holds many stale copies.
+        if let Some(cache) = m.jit.as_deref().and_then(|jit| jit.code_cache()).filter(|c| c.needs_compaction()) {
+            cache.compact_in_background(warm);
+        }
         let ring = Ring {
             capacity: ring_capacity,
             target: config.options.target_fill_frames,

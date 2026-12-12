@@ -498,6 +498,12 @@ impl Jit {
         self.code_cache = Some(cache);
     }
 
+    /// The attached code cache, if any (see [`Jit::attach_code_cache`]).
+    #[must_use]
+    pub fn code_cache(&self) -> Option<&CodeCache> {
+        self.code_cache.as_ref()
+    }
+
     /// The attached cache, when it may be used now (see [`Jit::attach_code_cache`]).
     fn usable_cache(&self) -> Option<&CodeCache> {
         let cache = self.code_cache.as_ref()?;

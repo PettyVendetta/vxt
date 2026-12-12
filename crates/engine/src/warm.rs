@@ -213,7 +213,8 @@ const CACHE_WAIT: Duration = Duration::from_secs(2);
 /// `opts.warm_jit` is set, the blocks of the scripted session compiled before the worker starts
 /// producing audio. When a code cache is in use, the start then waits up to [`CACHE_WAIT`] for the
 /// blocks it installs from the cache (compiles are not waited for). A failure leaves the JIT to
-/// compile on demand, as before.
+/// compile on demand, as before. Returns the warm list's entry points, which a compaction of the code
+/// cache keeps first.
 pub(crate) fn warm_up(
     m: &mut Machine,
     opts: &Options,
@@ -221,21 +222,21 @@ pub(crate) fn warm_up(
     hash: &str,
     stop: &AtomicBool,
     shared: &Shared,
-) {
+) -> HashSet<(u32, Key)> {
     let hot = opts.jit_hot_after.max(1);
     let Some(jit) = m.jit.as_deref_mut() else {
-        return;
+        return HashSet::new();
     };
     jit.set_hot_after(hot);
     if !opts.warm_jit {
-        return;
+        return HashSet::new();
     }
     let started = std::time::Instant::now();
     let warm_hot = WARM_HOT_AFTER.max(hot);
     // A failed scripted session leaves the learned list alone; it is still queued.
     let mut keys = match entry_points(m, warm_hot, cache_dir, hash, stop) {
         Ok(Some(keys)) => keys,
-        Ok(None) => return,
+        Ok(None) => return HashSet::new(),
         Err(_) => Vec::new(),
     };
     let mut seen: HashSet<(u32, Key)> = keys.iter().copied().collect();
@@ -262,6 +263,7 @@ pub(crate) fn warm_up(
             started.elapsed().saturating_sub(found).as_secs_f64()
         );
     }
+    keys.into_iter().collect()
 }
 
 #[cfg(test)]
