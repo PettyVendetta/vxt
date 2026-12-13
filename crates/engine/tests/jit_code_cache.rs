@@ -151,6 +151,21 @@ fn drain_paced(engine: &EngineHandle, audio: &mut AudioPort, watch: &mut Watch, 
     }
 }
 
+/// Polls the engine's status every 20 ms until it is `Ready` or `Failed`, or `timeout` passes. Returns
+/// the last status read and whether any poll read `Status::Compiling`.
+fn wait_ready_watching(engine: &EngineHandle, timeout: Duration) -> (Status, bool) {
+    let deadline = Instant::now() + timeout;
+    let mut compiling = false;
+    loop {
+        let status = engine.status();
+        compiling |= matches!(status, Status::Compiling { .. });
+        if matches!(status, Status::Ready { .. } | Status::Failed(_)) || Instant::now() >= deadline {
+            return (status, compiling);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn second_start_installs_from_the_cache() {
     let Some((zip, cache)) = inputs() else { return };
@@ -170,10 +185,10 @@ fn second_start_installs_from_the_cache() {
     let t0 = Instant::now();
     let mut engine = Engine::start(Config::new(&zip, dir)).expect("spawn");
     let mut watch1 = Watch::new(t0);
-    let status = engine.wait_ready(Duration::from_mins(15));
+    let (status, compiling1) = wait_ready_watching(&engine, Duration::from_mins(15));
     let ready1 = t0.elapsed();
     assert!(matches!(status, Status::Ready { .. }), "start 1 not ready: {status:?}");
-    eprintln!("start 1: ready after {:.2} s", ready1.as_secs_f64());
+    eprintln!("start 1: ready after {:.2} s (Status::Compiling seen before Ready: {compiling1})", ready1.as_secs_f64());
     let mut audio = engine.take_audio().expect("audio port");
     let ok1 = drain_paced(&engine, &mut audio, &mut watch1, Duration::from_secs(180), Duration::from_secs(3));
     for line in &watch1.timeline {
@@ -186,7 +201,7 @@ fn second_start_installs_from_the_cache() {
     let (warm1, _, _) = watch1.drained.expect("drained");
     eprintln!("start 1: jit_pending at Ready (first published chunk): {}", watch1.first.map_or(0, |f| f.jit_pending));
     eprintln!(
-        "start 1: warm-up {:.2} s (jit_pending first 0); final jit_compiled {}",
+        "start 1: jit_pending first 0 at {:.2} s after start; final jit_compiled {}",
         warm1.as_secs_f64(),
         stats1_final.jit_compiled
     );
@@ -204,10 +219,10 @@ fn second_start_installs_from_the_cache() {
     let t1 = Instant::now();
     let mut engine = Engine::start(Config::new(&zip, dir)).expect("spawn");
     let mut watch2 = Watch::new(t1);
-    let status = engine.wait_ready(Duration::from_mins(15));
+    let (status, compiling2) = wait_ready_watching(&engine, Duration::from_mins(15));
     let ready2 = t1.elapsed();
     assert!(matches!(status, Status::Ready { .. }), "start 2 not ready: {status:?}");
-    eprintln!("start 2: ready after {:.2} s", ready2.as_secs_f64());
+    eprintln!("start 2: ready after {:.2} s (Status::Compiling seen before Ready: {compiling2})", ready2.as_secs_f64());
     let mut audio = engine.take_audio().expect("audio port");
     let ok2 = drain_paced(&engine, &mut audio, &mut watch2, Duration::from_secs(180), Duration::ZERO);
     for line in &watch2.timeline {
@@ -233,12 +248,16 @@ fn second_start_installs_from_the_cache() {
         stats2.jit_cached,
         stats2.jit_compiled
     );
-    // Start 1's burst must still be draining at Ready, or the drain time it shows is meaningless.
+    // Start 1 compiles its warm list (empty cache, writable): it reports Compiling before Ready, and the
+    // start waits for that burst, so little of it is left to drain after Ready. Start 2 is cached: no Compiling.
+    assert!(compiling1, "start 1 never reported Status::Compiling before Ready (a full compile on an empty cache)");
+    assert!(!compiling2, "start 2 reported Status::Compiling before Ready on a warm cache");
+    let drain1 = warm1.saturating_sub(ready1);
     assert!(
-        warm1.saturating_sub(ready1) > Duration::from_secs(2),
-        "the burst was too small to measure: it drained {:?} after Ready ({warm1:?} from start, Ready at {ready1:?})",
-        warm1.saturating_sub(ready1)
+        drain1 < Duration::from_secs(1),
+        "start 1's compile burst drained {drain1:?} after Ready (jit_pending 0 at {warm1:?} from start, Ready at {ready1:?}); expected under 1 s"
     );
+    eprintln!("start 1: compile burst drained {drain1:?} after Ready");
     // Timing bars depend on machine load, so these are printed, not asserted.
     eprintln!("start 2: burst drained {:?} after Ready (not asserted)", warm2.saturating_sub(ready2));
     eprintln!(

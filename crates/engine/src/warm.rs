@@ -217,20 +217,26 @@ fn is_full_compile(compiles: usize, entries: usize) -> bool {
     entries > 0 && compiles * 2 >= entries
 }
 
-/// Progress of a full compile: the jobs still in flight, and when the count last went down.
+/// Longest the start waits for a full compile to drain, whatever progress it makes.
+const COMPILE_WAIT_MAX: Duration = Duration::from_mins(2);
+
+/// Progress of a full compile: the jobs still in flight, when the count last went down, and when
+/// the wait began.
 struct CompileWait {
     total: usize,
+    start: Instant,
     progress: Instant,
     left: usize,
 }
 
 impl CompileWait {
     fn new(total: usize, now: Instant) -> Self {
-        Self { total, progress: now, left: total }
+        Self { total, start: now, progress: now, left: total }
     }
 
-    /// Records `left` jobs in flight at `now`. `None` once none are left or no job has finished
-    /// for [`COMPILE_STALL_START`]; otherwise the percent of the compile done.
+    /// Records `left` jobs in flight at `now`. `None` when the wait ends: once none are left, once
+    /// no job has finished for [`COMPILE_STALL_START`], or once [`COMPILE_WAIT_MAX`] has passed
+    /// since the wait began. Otherwise the percent of the compile done.
     #[allow(clippy::cast_precision_loss, reason = "job counts stay far below 2^24")]
     fn step(&mut self, left: usize, now: Instant) -> Option<f32> {
         if left == 0 {
@@ -243,6 +249,9 @@ impl CompileWait {
         if now.duration_since(self.progress) >= COMPILE_STALL_START {
             return None;
         }
+        if now.duration_since(self.start) >= COMPILE_WAIT_MAX {
+            return None;
+        }
         if self.total == 0 {
             return Some(0.0);
         }
@@ -253,12 +262,13 @@ impl CompileWait {
 
 /// Set up the live machine's JIT for the worker: tiered at `opts.jit_hot_after`, and, when
 /// `opts.warm_jit` is set, the blocks of the scripted session compiled before the worker starts
-/// producing audio. When a code cache is in use, the start then waits up to [`CACHE_WAIT`] for the
+/// producing audio. When a code cache is attached, the start then waits up to [`CACHE_WAIT`] for the
 /// blocks it installs from the cache. When the warm list is mostly compiled rather than cached
-/// (see [`is_full_compile`]), the start also waits for the compile queue, reporting
-/// `Status::Compiling` until it drains or stalls for [`COMPILE_STALL_START`]. A failure leaves the
-/// JIT to compile on demand, as before. Returns the warm list's entry points, which a compaction of
-/// the code cache keeps first.
+/// (see [`is_full_compile`]) and the cache is writable, the start also waits for the compile queue,
+/// reporting `Status::Compiling` until it drains, stalls for [`COMPILE_STALL_START`], or runs
+/// [`COMPILE_WAIT_MAX`] in all. A read-only cache never fills, so it never triggers that wait.
+/// A failure leaves the JIT to compile on demand, as before. Returns the warm list's entry points,
+/// which a compaction of the code cache keeps first.
 pub(crate) fn warm_up(
     m: &mut Machine,
     opts: &Options,
@@ -297,7 +307,9 @@ pub(crate) fn warm_up(
     if let Some(jit) = jit.as_deref_mut().filter(|jit| jit.has_code_cache()) {
         jit.wait_installs(board, CACHE_WAIT, stop);
         let compiles = jit.pending_jobs().saturating_sub(jit.warm_installs_in_flight());
-        if is_full_compile(compiles, keys.len()) {
+        // A read-only or unlockable cache never fills, so its start would wait for nothing.
+        let writable = jit.code_cache().is_some_and(sh4_jit::code_cache::CodeCache::is_writable);
+        if writable && is_full_compile(compiles, keys.len()) {
             let since = Instant::now();
             shared.set_status(Status::Compiling { percent: 0.0 });
             let mut wait = CompileWait::new(jit.pending_jobs(), since);
@@ -403,5 +415,18 @@ mod tests {
         assert_eq!(w.step(80, t0 + Duration::from_secs(1)), Some(20.0));
         assert_eq!(w.step(80, t0 + Duration::from_millis(5_900)), Some(20.0));
         assert_eq!(w.step(80, t0 + Duration::from_secs(6)), None);
+    }
+
+    #[test]
+    fn compile_wait_gives_up_after_the_cap() {
+        let t0 = Instant::now();
+        let mut w = CompileWait::new(1_000_000, t0);
+        // One job finishes every 4 s, so the stall exit never fires.
+        for k in 1..=29u64 {
+            let left = 1_000_000 - k as usize;
+            let at = Duration::from_secs(4 * k);
+            assert!(w.step(left, t0 + at).is_some(), "still waiting at {at:?}");
+        }
+        assert_eq!(w.step(1_000_000 - 30, t0 + COMPILE_WAIT_MAX), None);
     }
 }

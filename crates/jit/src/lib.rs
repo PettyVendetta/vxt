@@ -552,6 +552,7 @@ impl Jit {
     /// Handle finished requests as [`Jit::wait_pending`] does, until none is in flight or `budget`
     /// passes, polling the worker in steps of at most 10 ms. Returns [`Jit::pending_jobs`] at the end.
     /// Returns at once when nothing is in flight or without the worker.
+    #[must_use]
     pub fn drain_for<B: Bus>(&mut self, bus: &mut B, budget: Duration) -> usize {
         let deadline = Instant::now() + budget;
         while self.in_flight > 0 {

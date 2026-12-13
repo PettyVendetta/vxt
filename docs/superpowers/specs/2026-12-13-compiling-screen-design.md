@@ -63,7 +63,7 @@ stay silent, and play cleanly once it is done.
 - Silence: the start's existing mute stays held until Ready.
 - Notes sent while compiling are dropped, as during boot.
 - An offline render waits, as it waits for boot.
-- Two instances opened at once on an empty cache both compile, and both show the screen.
+- Two instances opened at once on an empty cache: the one that holds the cache's lock shows the screen; the other opens the cache read-only and starts as before.
 
 ## Left to the builder
 
