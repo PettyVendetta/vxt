@@ -1318,6 +1318,37 @@ mod tests {
         assert!(!hub.loading());
     }
 
+    /// The host restores its fields through the parameters, from its map in key order:
+    /// `machine-state`, `preset`, then `work-copy`. The apply the preset arms is still pending after
+    /// the copy set that follows it, and the preset text is the host's.
+    #[test]
+    fn a_host_restore_through_the_parameters_keeps_the_armed_preset_through_the_copy_set() {
+        use std::collections::BTreeMap;
+
+        use nih_plug::params::persist::serialize_field;
+        use nih_plug::prelude::Params;
+
+        use crate::hub::tests::params_on;
+
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(MISSING));
+        let params = params_on(&hub);
+        let preset = preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])]));
+        let other = WorkCopy { current_patch: 9, ..preset.clone() };
+        let preset_text = encode_base64(&preset.encode());
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "machine-state".to_owned(),
+            serialize_field(&encode_base64(&[7u8; 32])).expect("encode the state"),
+        );
+        fields.insert("preset".to_owned(), serialize_field(&preset_text).expect("encode the preset"));
+        fields.insert("work-copy".to_owned(), serialize_field(&encode_base64(&other.encode())).expect("encode the copy"));
+        params.deserialize_fields(&fields);
+
+        assert!(hub.preset_pending(), "the apply is armed and survives the copy set");
+        assert_eq!(*hub.preset.text(), preset_text, "the preset text is the host's");
+    }
+
     #[test]
     fn a_card_switch_drops_a_pending_preset() {
         let hub = vsynth_hub();

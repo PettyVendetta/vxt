@@ -1545,7 +1545,7 @@ pub(crate) mod tests {
     }
 
     /// The persisted fields of a `VxtParams` wired to `hub`, as the plugin builds them.
-    fn params_on(hub: &Arc<Hub>) -> crate::VxtParams {
+    pub(crate) fn params_on(hub: &Arc<Hub>) -> crate::VxtParams {
         crate::VxtParams {
             input_gain: crate::gain::input_param(),
             output_gain: crate::gain::output_param(),
