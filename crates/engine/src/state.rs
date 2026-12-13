@@ -490,8 +490,8 @@ pub(crate) fn prepare(m: &Machine, shared: &Shared) {
     *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
 }
 
-/// The least a lost preset buffer is kept out of reach for, past the read's timeout (see
-/// `request_preset`).
+/// How long past its deadline a read keeps the preset buffer out of reach of a new read: a worker
+/// that stalled may still hold that buffer until then (see `request_preset`).
 const PRESET_BUFFER_MARGIN: Duration = Duration::from_secs(2);
 
 /// An empty buffer for a preset copy, with its pages touched here rather than by the first copy on
@@ -1739,7 +1739,7 @@ mod tests {
         drop(rx.try_recv().expect("the request is queued"));
         assert!(spare_lock(&shared.preset_buffer).is_none(), "the spare is lost");
         // The window the lost read left is over (its margin included): the next read may make a buffer.
-        *shared.preset_read_until.lock().expect("not poisoned") = Some(Instant::now() - Duration::from_millis(1));
+        *shared.preset_read_until.lock().expect("not poisoned") = Some(Instant::now());
         let (stop, worker) = serve_presets_on(rx, false, vec![0; 0x1000]);
         assert_eq!(requester.request_preset(Duration::from_secs(5)), Ok(None), "a later read still succeeds");
         stop.store(true, Ordering::SeqCst);
