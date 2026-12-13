@@ -3868,7 +3868,7 @@ mod tests {
         assert_eq!(guard.clock_sent, Some(false), "the internal clock is queued");
     }
 
-    /// Past the drain deadline the receiver is relinked even while a SysEx arrives: only the list's shape
+    /// Past the drain deadline the receiver is relinked even while a `SysEx` arrives: only the list's shape
     /// is needed for that.
     #[test]
     fn the_deadline_relink_ignores_a_sysex_arriving_at_that_moment() {
