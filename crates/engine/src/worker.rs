@@ -1717,8 +1717,8 @@ const MIDI_STALL_CYCLES: u64 = CPU_HZ * 3;
 /// captures are refused (the hang is not yet judged, see `MIDI_STALL_CYCLES`).
 const MIDI_REFUSE_CYCLES: u64 = CPU_HZ / 4;
 /// How long before the ring's last move a clock-source `DT1` may have been pushed and still count: the
-/// `DT1`'s own read can move the ring just before its broadcast hangs.
-const DT1_SLACK_CYCLES: u64 = CPU_HZ / 2;
+/// `DT1`'s own read can move the ring just before its broadcast hangs, within about 100 ms.
+const DT1_SLACK_CYCLES: u64 = CPU_HZ / 10;
 /// The longest a `SysEx` being read (its body waiting for the marker) holds off the refusal: past it, a
 /// ring wedged on a truncated `SysEx` is refused too.
 const SYSEX_REFUSE_CYCLES: u64 = CPU_HZ;
@@ -3842,6 +3842,19 @@ mod tests {
         let moved = midi_watch_ram(true, 1, true);
         assert_eq!(watch.step(&moved, 1, true), HangStep::None, "the DT1's read moves the ring");
         assert_eq!(watch.step(&moved, 1 + MIDI_STALL_CYCLES, true), HangStep::Trip, "3 s stall after the read");
+    }
+
+    /// A `DT1` pushed a fifth of a second before the ring's last move is outside the slack: no trip.
+    #[test]
+    fn a_dt1_a_fifth_of_a_second_before_the_last_move_does_not_trip() {
+        let mut watch = MidiHangWatch::default();
+        let first = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&first, 0, true), HangStep::None);
+        watch.clock_dt1_at = Some(0);
+        let moved = midi_watch_ram(true, 1, true);
+        assert_eq!(watch.step(&moved, CPU_HZ / 5, true), HangStep::None, "the ring moves a fifth of a second later");
+        assert_eq!(watch.step(&moved, CPU_HZ / 5 + MIDI_STALL_CYCLES, true), HangStep::None, "no trip");
+        assert!(!watch.tripped);
     }
 
     /// A `DT1` pushed a second before the ring's last move is no cause of the hang: no trip.
