@@ -160,6 +160,12 @@ pub enum FlowRequest {
     /// patches in a layout the plugin does not know. Boxed: a copy holds a whole patch body inline,
     /// and every [`crate::PanelInput`] would carry its size.
     RestoreWork(Box<WorkCopy>),
+    /// Put a light preset back into the running OS ([`FlowReply::WorkRestored`]): the steps of
+    /// [`FlowRequest::RestoreWork`] for the copy's slots, edit buffer and selected patch, with no
+    /// sample import and no Save Project, whatever the copy says. `moved` maps a saved sample
+    /// number to the number the OS gave that sample since the copy was made; the slots and the edit
+    /// buffer are pointed at those numbers. Refused, with nothing changed, as `RestoreWork` is.
+    RestorePreset { copy: Box<WorkCopy>, moved: BTreeMap<u16, u16> },
 }
 
 /// What [`FlowRequest::RestoreWork`] rebuilt.
@@ -1094,15 +1100,8 @@ struct Restoring {
 /// the flow: the samples the OS took are kept, the others reported, and the patches written.
 fn restore_work(copy: Box<WorkCopy>) -> Vec<Step> {
     vec![then(move |ctx, m, _| {
-        vsynth_running(m)?;
+        let layout = restore_layout(m, &copy)?;
         let xt = &m.board.xt_ram;
-        let layout = PatchLayout::from_xt_ram(xt).ok_or(DiskError::NotVSynth)?;
-        if let Some(bad) = std::iter::once(copy.current_patch)
-            .chain(copy.slots.iter().map(|(slot, _)| *slot))
-            .find(|&n| synth_state::user_slot(xt, usize::from(n)).is_none())
-        {
-            return Err(DiskError::BadSlot(bad));
-        }
         let mut copy = copy;
         let mut samples = std::mem::take(&mut copy.samples);
         samples.sort_by_key(|s| s.number);
@@ -1151,6 +1150,56 @@ fn restore_work(copy: Box<WorkCopy>) -> Vec<Step> {
             Ok(restore_patches())
         }));
         Ok(steps)
+    })]
+}
+
+/// The checks both rebuilds make before anything changes: the V-Synth OS runs, its patches keep to
+/// a layout the plugin knows, and every slot the copy holds (and its selected patch) is a user
+/// slot.
+fn restore_layout(m: &Machine, copy: &WorkCopy) -> Result<PatchLayout, DiskError> {
+    vsynth_running(m)?;
+    let xt = &m.board.xt_ram;
+    let layout = PatchLayout::from_xt_ram(xt).ok_or(DiskError::NotVSynth)?;
+    if let Some(bad) = std::iter::once(copy.current_patch)
+        .chain(copy.slots.iter().map(|(slot, _)| *slot))
+        .find(|&n| synth_state::user_slot(xt, usize::from(n)).is_none())
+    {
+        return Err(DiskError::BadSlot(bad));
+    }
+    Ok(layout)
+}
+
+/// The copy of a preset as it is put back, and the samples' moves as [`Restoring::map`] holds
+/// them. A preset never saves the project and never takes samples: its copy is kept without the
+/// save and without samples, and each move is `saved → (new, _)`, the name not used.
+fn prepare_preset(
+    mut copy: WorkCopy,
+    moved: BTreeMap<u16, u16>,
+) -> (WorkCopy, BTreeMap<u16, (u16, String)>) {
+    copy.project_saved = false;
+    copy.samples.clear();
+    let map = moved.into_iter().map(|(saved, new)| (saved, (new, String::new()))).collect();
+    (copy, map)
+}
+
+/// The steps of [`FlowRequest::RestorePreset`]: the checks of [`restore_work`], then the patches
+/// put back as [`restore_patches`] does, with no import and no Save Project.
+fn restore_preset(copy: Box<WorkCopy>, moved: BTreeMap<u16, u16>) -> Vec<Step> {
+    vec![then(move |ctx, m, _| {
+        let layout = restore_layout(m, &copy)?;
+        let (copy, map) = prepare_preset(*copy, moved);
+        let report = WorkRestore {
+            patches: 0,
+            samples: 0,
+            remapped: 0,
+            failed: Vec::new(),
+            saved: false,
+            save_error: None,
+            restored: Vec::new(),
+        };
+        let copy = Box::new(copy);
+        ctx.restore = Some(Box::new(Restoring { copy, layout, sent: Vec::new(), map, report }));
+        Ok(restore_patches())
     })]
 }
 
@@ -1317,7 +1366,14 @@ fn edit_after_save() -> Step {
 fn restore_reply() -> Step {
     then(|ctx, _, _| {
         let mut r = ctx.restore.take().ok_or(DiskError::Internal)?;
-        r.report.restored = r.map.into_iter().map(|(saved, (number, name))| RestoredSample { saved, number, name }).collect();
+        // A preset moves samples the OS already holds: only samples sent to an import came back.
+        let sent: Vec<u16> = r.sent.iter().map(|(saved, _)| *saved).collect();
+        r.report.restored = r
+            .map
+            .into_iter()
+            .filter(|(saved, _)| sent.contains(saved))
+            .map(|(saved, (number, name))| RestoredSample { saved, number, name })
+            .collect();
         ctx.reply = Some(FlowReply::WorkRestored(r.report));
         Ok(Vec::new())
     })
@@ -1577,6 +1633,7 @@ fn steps(request: FlowRequest) -> Vec<Step> {
             steps
         }
         FlowRequest::RestoreWork(copy) => restore_work(copy),
+        FlowRequest::RestorePreset { copy, moved } => restore_preset(copy, moved),
     }
 }
 
@@ -1859,5 +1916,37 @@ mod tests {
             assert_eq!(file, staged);
             assert_eq!(disk::sample_name(&file), name, "{os_name:?}");
         }
+    }
+
+    /// A copy of a preset: patch 1 selected, an edit buffer, no slots and no samples.
+    fn preset_copy() -> WorkCopy {
+        WorkCopy {
+            current_patch: 0,
+            edit_buffer: [0; BODY_LEN],
+            edited: false,
+            project_saved: false,
+            pinned: false,
+            slots: Vec::new(),
+            samples: Vec::new(),
+        }
+    }
+
+    fn sample_file(number: u16) -> SampleFile {
+        SampleFile {
+            number,
+            os_name: format!("Sample {number}"),
+            file_name: format!("sample {number}.wav"),
+            edited: false,
+            bytes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn restore_preset_never_saves_and_takes_no_samples() {
+        let copy = WorkCopy { project_saved: true, samples: vec![sample_file(3)], ..preset_copy() };
+        let (copy, map) = prepare_preset(copy, BTreeMap::from([(3, 7)]));
+        assert!(!copy.project_saved);
+        assert!(copy.samples.is_empty());
+        assert_eq!(map.get(&3).map(|(n, _)| *n), Some(7));
     }
 }
