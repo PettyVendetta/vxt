@@ -1182,7 +1182,7 @@ impl Hub {
         self.host_pull.store(frames, Ordering::Relaxed);
     }
 
-    /// Record the host's block size as a floor under the BUFFER choice (see `buffer::floor_frames`).
+    /// Record the host's block size as a floor under the BUFFER choice (see `buffer::fill_floor`).
     pub fn set_fill_floor(&self, frames: usize) {
         self.buffer.set_floor(frames);
         // As for `set_buffer`; lock-free, for the audio thread.

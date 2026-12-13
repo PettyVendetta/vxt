@@ -14,9 +14,13 @@ use crate::hub::Hub;
 use crate::VxtEmulator;
 
 /// Frames the converter pulls from the engine at a time (see `vxt_engine::HostResampler`), and a
-/// margin for the worker's chunk: the fill never goes below one host block plus these.
+/// margin for the worker's chunk: what one host block needs beyond itself (see `floor_frames`).
 const PULL_FRAMES: usize = CONVERTER_CHUNK;
 const CHUNK_MARGIN: usize = 64;
+/// Engine frames the fill keeps beyond what one callback takes: what the Lowest choice leaves at
+/// 128-frame blocks at 44.1 kHz (1024 - 256), so a large host block gets as long to ride out a late
+/// engine thread as a small one.
+const STALL_MARGIN: usize = 768;
 /// Host block assumed before the first one arrives. The host's `max_buffer_size` is only an upper
 /// bound (often 4096 or 8192 while the real blocks are 128), so the floor follows the blocks seen.
 pub const FIRST_BLOCK_GUESS: usize = 512;
@@ -85,9 +89,9 @@ impl Default for Buffer {
     }
 }
 
-/// The least fill, in engine frames, that a host block of `max_block` frames at `host_rate` can be
-/// served from: the block, the converter's pull and a chunk of margin. Below it the audio side
-/// would empty the ring within one callback.
+/// The engine frames one callback takes for a host block of `max_block` frames at `host_rate`: the
+/// block, the converter's pull and a chunk of margin. Below it the audio side would empty the ring
+/// within one callback. The fill floor adds a stall margin on top (see `fill_floor`).
 #[must_use]
 #[allow(
     clippy::cast_possible_truncation,
@@ -98,6 +102,13 @@ impl Default for Buffer {
 pub fn floor_frames(max_block: usize, host_rate: f64) -> usize {
     let block = (max_block as f64 * ENGINE_RATE / host_rate).ceil() as usize;
     block + PULL_FRAMES + CHUNK_MARGIN
+}
+
+/// The least fill, in engine frames, for a host block of `max_block` frames at `host_rate`: what
+/// one callback takes (see `floor_frames`) plus `STALL_MARGIN` for a late engine thread.
+#[must_use]
+pub fn fill_floor(max_block: usize, host_rate: f64) -> usize {
+    floor_frames(max_block, host_rate) + STALL_MARGIN
 }
 
 /// The setting the hub and the engine are running with. Atomics only, so the audio thread reads it.
@@ -124,7 +135,7 @@ impl Setting {
         self.code.store(buffer.code(), Ordering::Relaxed);
     }
 
-    /// Record the host's block size, as [`floor_frames`] gives it.
+    /// Record the host's block size, as [`fill_floor`] gives it.
     pub fn set_floor(&self, frames: usize) {
         self.floor.store(frames, Ordering::Relaxed);
     }
@@ -266,7 +277,7 @@ impl VxtEmulator {
             // The floor `note_block` set for this block, so the same block reports nothing new.
             self.largest_block.max(FIRST_BLOCK_GUESS)
         };
-        self.hub.set_fill_floor(floor_frames(block, self.sample_rate));
+        self.hub.set_fill_floor(fill_floor(block, self.sample_rate));
     }
 
     /// The most engine frames one callback takes from the ring, for a state capture to keep queued
@@ -293,7 +304,8 @@ impl VxtEmulator {
         self.block_since_init = true;
         if block > self.largest_block {
             self.largest_block = block;
-            self.hub.set_fill_floor(floor_frames(block.max(FIRST_BLOCK_GUESS), self.sample_rate));
+            self.hub
+                .set_fill_floor(fill_floor(block.max(FIRST_BLOCK_GUESS), self.sample_rate));
         }
     }
 
@@ -337,20 +349,30 @@ mod tests {
     }
 
     #[test]
-    fn the_floor_covers_a_block_the_pull_and_a_chunk() {
+    fn the_floor_covers_a_block_the_pull_a_chunk_and_a_stall() {
         // 512 host frames at 48 kHz are 470.4 engine frames.
         assert_eq!(floor_frames(512, 48_000.0), 471 + 64 + 64);
         assert_eq!(floor_frames(128, 44_100.0), 128 + 64 + 64);
         let setting = Setting::new();
         setting.set_buffer(Buffer::Lowest);
-        setting.set_floor(floor_frames(2048, 44_100.0));
+        setting.set_floor(fill_floor(2048, 44_100.0));
         assert_eq!(
             setting.fill_frames(),
-            2048 + 128,
+            2048 + 128 + 768,
             "a big block lifts the lowest choice"
         );
-        setting.set_floor(floor_frames(128, 44_100.0));
+        setting.set_floor(fill_floor(128, 44_100.0));
         assert_eq!(setting.fill_frames(), 1024);
+        assert_eq!(
+            fill_floor(128, 44_100.0),
+            Buffer::Lowest.frames(),
+            "Lowest is exactly the floor at 128-frame blocks"
+        );
+        assert!(
+            fill_floor(128, 48_000.0) <= Buffer::Lowest.frames(),
+            "128-frame blocks keep Lowest's latency"
+        );
+        assert_eq!(fill_floor(512, 48_000.0), 471 + 64 + 64 + 768);
     }
 
     #[test]
@@ -376,13 +398,19 @@ mod tests {
         let mut plugin = VxtEmulator::default();
         plugin.sample_rate = 48_000.0;
         plugin.hub.set_buffer(Buffer::Low);
-        plugin.hub.set_fill_floor(floor_frames(8192_usize.min(FIRST_BLOCK_GUESS), 48_000.0));
+        plugin
+            .hub
+            .set_fill_floor(fill_floor(8192_usize.min(FIRST_BLOCK_GUESS), 48_000.0));
         plugin.note_block(128);
         assert_eq!(plugin.hub.fill_frames(), Buffer::Low.frames());
         plugin.note_block(8192);
-        assert_eq!(plugin.hub.fill_frames(), floor_frames(8192, 48_000.0));
+        assert_eq!(plugin.hub.fill_frames(), fill_floor(8192, 48_000.0));
         plugin.note_block(128);
-        assert_eq!(plugin.hub.fill_frames(), floor_frames(8192, 48_000.0), "the floor does not drop back");
+        assert_eq!(
+            plugin.hub.fill_frames(),
+            fill_floor(8192, 48_000.0),
+            "the floor does not drop back"
+        );
     }
 
     /// Issue #4: a restart (`initialize` again) after a big block keeps the floor that block set, so
@@ -395,7 +423,7 @@ mod tests {
         assert_eq!(plugin.hub.fill_frames(), Buffer::DEFAULT.frames(), "a new instance starts from the guess");
         plugin.note_block(4096);
         let after_block = plugin.hub.fill_frames();
-        assert_eq!(after_block, floor_frames(4096, 44_100.0));
+        assert_eq!(after_block, fill_floor(4096, 44_100.0));
         assert!(after_block > Buffer::DEFAULT.frames(), "the block raises the latency once");
         plugin.start_floor(4096);
         assert_eq!(plugin.hub.fill_frames(), after_block, "the restart reports the same fill");
@@ -410,9 +438,9 @@ mod tests {
         plugin.sample_rate = 44_100.0;
         plugin.start_floor(8192);
         plugin.note_block(8192);
-        assert_eq!(plugin.hub.fill_frames(), floor_frames(8192, 44_100.0));
+        assert_eq!(plugin.hub.fill_frames(), fill_floor(8192, 44_100.0));
         plugin.start_floor(4096);
-        assert_eq!(plugin.hub.fill_frames(), floor_frames(4096, 44_100.0));
+        assert_eq!(plugin.hub.fill_frames(), fill_floor(4096, 44_100.0));
         plugin.start_floor(256);
         assert_eq!(plugin.hub.fill_frames(), Buffer::DEFAULT.frames());
         assert_eq!(plugin.largest_block, 256);
@@ -460,12 +488,12 @@ mod tests {
         plugin.sample_rate = 22_050.0;
         plugin.hub.set_buffer(Buffer::Lowest);
         plugin.start_floor(8192);
-        assert_eq!(plugin.hub.fill_frames(), Buffer::Lowest.frames().max(floor_frames(FIRST_BLOCK_GUESS, 22_050.0)));
+        assert_eq!(plugin.hub.fill_frames(), Buffer::Lowest.frames().max(fill_floor(FIRST_BLOCK_GUESS, 22_050.0)));
         let mut small = VxtEmulator::default();
         small.sample_rate = 22_050.0;
         small.hub.set_buffer(Buffer::Lowest);
         small.start_floor(128);
-        assert_eq!(small.hub.fill_frames(), Buffer::Lowest.frames().max(floor_frames(128, 22_050.0)));
+        assert_eq!(small.hub.fill_frames(), Buffer::Lowest.frames().max(fill_floor(128, 22_050.0)));
     }
 
     #[test]
