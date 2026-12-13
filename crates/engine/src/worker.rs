@@ -470,19 +470,16 @@ fn boot_card(
 }
 
 /// Write a machine's boot snapshot to `target` for `hash` and `card`, sealed (see [`cache::save_snapshot`]),
-/// through a temp file, then rename it. A failed write removes its leftovers and does not fail the start:
+/// which writes through a temp file of its own, then renames it. A failed write does not fail the start:
 /// the machine runs on without a cache file. After a successful write, the other snapshots of this hash
 /// and card are removed.
 fn cache_snapshot(config: &Config, m: &Machine, hash: &str, card: CardMode, target: &Path) {
-    let tmp = target.with_extension("snap.tmp");
-    if cache::save_snapshot(m, &tmp, hash).and_then(|()| fs::rename(&tmp, target)).is_ok() {
+    if cache::save_snapshot(m, target, hash).is_ok() {
         cache::remove_stale_snapshots(&config.cache_dir, hash, card, target);
-    } else {
-        let _ = fs::remove_file(&tmp);
     }
 }
 
-/// Boot the package to the play screen and save the snapshot atomically (temp file, then rename).
+/// Boot the package to the play screen and save the snapshot atomically (see [`cache_snapshot`]).
 /// Returns `None` if stopped first.
 fn boot(config: &Config, shared: &Shared, stop: &AtomicBool, hash: &str, snap: &Path) -> Result<Option<Machine>> {
     let opts = &config.options;
