@@ -439,6 +439,7 @@ fn status_pill(snap: &Snapshot) -> (String, Color32) {
         None | Some(Status::Starting) => ("Starting".into(), DOT_BUSY),
         Some(Status::LoadingSnapshot) => ("Loading snapshot".into(), DOT_BUSY),
         Some(Status::Booting { percent }) => (format!("Booting {percent:.0}%"), DOT_BUSY),
+        Some(Status::Compiling { percent }) => (format!("Compiling {percent:.0}%"), DOT_BUSY),
         Some(Status::Ready { .. }) => ("Ready".into(), DOT_READY),
         Some(Status::Failed(message)) => (format!("Error: {message}"), DOT_ERROR),
     }
@@ -1984,6 +1985,13 @@ mod tests {
             stats: None,
         };
         assert_eq!(status_pill(&booting).0, "Booting 42%");
+        let compiling = Snapshot {
+            package: None,
+            status: Some(Status::Compiling { percent: 63.4 }),
+            error: None,
+            stats: None,
+        };
+        assert_eq!(status_pill(&compiling).0, "Compiling 63%");
     }
 
     /// A `.p00`-shaped file of `len` bytes with the header fields `p00::parse` checks.
