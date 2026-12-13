@@ -796,10 +796,6 @@ impl Hub {
         matches!(lock(&self.work.rebuild).phase, Phase::Loaded)
     }
 
-    /// Whether no rebuild is pending or running (the phase is idle).
-    pub(crate) fn rebuild_idle(&self) -> bool {
-        matches!(lock(&self.work.rebuild).phase, Phase::Idle)
-    }
 
     /// Make the phase wait for the engine of `generation` (tests only).
     #[cfg(test)]
@@ -1018,7 +1014,8 @@ impl Hub {
         let mut turn = self.work.load_turn();
         if turn.is_some_and(|set| now.saturating_duration_since(set) >= LOAD_FIELDS) {
             *turn = None;
-            self.load_machine_state(Ok(Vec::new()), true);
+            self.load_machine_state_keeping_preset(Ok(Vec::new()), true);
+            self.restamp_pending_preset();
         }
     }
 
@@ -1211,7 +1208,7 @@ impl PersistentField<'_, String> for WorkCopyField {
             {
                 return;
             }
-            self.hub.load_machine_state(Ok(Vec::new()), true);
+            self.hub.load_machine_state_keeping_preset(Ok(Vec::new()), true);
         }
         let Some(decoded) = decoded else {
             self.hub.clear_work_copy();

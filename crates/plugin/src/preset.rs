@@ -195,6 +195,8 @@ impl PersistentField<'_, String> for PresetField {
             Ok(copy) => copy,
             Err(error) => {
                 *current = None;
+                // The host replaced the preset: an apply of the one before does not go ahead.
+                self.hub.cancel_preset();
                 *lock(&state.text) = Arc::new(text);
                 if cfg!(any(debug_assertions, feature = "profiling")) {
                     log::warn!("VXT Emulator: the saved preset is unreadable ({error}); kept");
@@ -263,13 +265,29 @@ impl Hub {
         }
     }
 
+    /// A reload of the machine state (an empty state set again) that keeps the host's preset: its
+    /// saved text and decoded copy, and the apply still pending, are put back after the reload, so
+    /// the clear it makes does not take the preset the host set with it.
+    pub(crate) fn load_machine_state_keeping_preset(&self, decoded: Result<Vec<u8>, String>, restart: bool) {
+        let state = &self.preset;
+        let current = lock(&state.current).clone();
+        let text = Arc::clone(&lock(&state.text));
+        let armed = lock(&state.pending).as_ref().map(|p| p.preset.clone());
+        self.load_machine_state(decoded, restart);
+        *lock(&state.current) = current;
+        *lock(&state.text) = text;
+        if let Some(copy) = armed {
+            self.arm_preset(copy);
+        }
+    }
+
     /// Drop the apply and its mute without writing anything (a card or package switch).
     pub(crate) fn cancel_preset(&self) {
         *lock(&self.preset.pending) = None;
     }
 
-    /// Keep what a rebuild moved at the current epoch, for an apply to follow (see
-    /// `WorkCopy` rebuild in `work_copy`). Nothing moved, nothing kept.
+    /// Keep what a rebuild moved at the current epoch, for an apply to follow: the sample numbers
+    /// `Hub::finish_rebuild` gave them, saved → new. Nothing moved, nothing kept.
     pub(crate) fn note_rebuild_moves(&self, moves: BTreeMap<u16, u16>) {
         if !moves.is_empty() {
             *lock(&self.preset.moved) = Some((self.work.epoch(), moves));
@@ -359,7 +377,9 @@ impl Hub {
             }
             (p.preset.clone(), p.epoch, p.serial)
         };
-        if !self.rebuild_idle() || self.host_load_starting() || lock(&self.preset.flight).is_some() {
+        // Gated on a pending rebuild, not on an idle phase: a start with no copy to rebuild leaves
+        // the phase active until a capture, which this apply refuses, so waiting for idle deadlocks.
+        if self.rebuild_pending() || self.host_load_starting() || lock(&self.preset.flight).is_some() {
             return;
         }
         let Some(card) = self.engine_card() else { return };
@@ -429,7 +449,9 @@ impl Hub {
         let mut current = lock(&state.current);
         let mut saved = lock(&state.text);
         let mut frozen = lock(&state.frozen);
-        if self.work.epoch() != epoch || *frozen == Some(inputs) {
+        // The apply is checked again under these locks: one armed since the check above must not
+        // be overwritten by a read of the machine it replaces.
+        if lock(&state.pending).is_some() || self.work.epoch() != epoch || *frozen == Some(inputs) {
             return false;
         }
         *frozen = None;
@@ -911,5 +933,68 @@ mod tests {
         let patch = part(7, 4, Vec::new());
         assert!(!hub.keep_preset(&patch, hub.work.epoch(), hub.generation()));
         assert!(hub.preset.text().is_empty());
+    }
+
+    /// An empty machine state, a non-empty preset and an empty work copy, set in key order, with
+    /// the engine started for the host and no copy to rebuild: the rebuild never ends, so the apply
+    /// must not wait for it (the rebuild is pending only with a pinned copy).
+    #[test]
+    fn a_preset_with_no_delta_or_copy_is_applied_not_stuck() {
+        let hub = Arc::new(Hub::new());
+        hub.ensure_package_and_card(Path::new(MISSING), CardMode::VSynth);
+        settle(&hub);
+        MachineState::new(Arc::clone(&hub)).set(encode_base64(&[]));
+        let preset = preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])]));
+        PresetField::new(Arc::clone(&hub)).set(encode_base64(&preset.encode()));
+        WorkCopyField::new(Arc::clone(&hub)).set(String::new());
+        assert!(hub.preset_pending(), "armed");
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        hub.tend_preset(Instant::now(), false);
+        let requests = sent(&hub);
+        assert_eq!(requests.len(), 1, "RestorePreset is sent, not held for a rebuild that never comes");
+        assert_eq!(requests[0].0.current_patch, 7);
+    }
+
+    /// A `work-copy` set that differs while the empty state set again is deferred: its reload must
+    /// keep the host's preset and its pending apply.
+    #[test]
+    fn a_repeated_empty_state_keeps_the_presets_pending_apply() {
+        let hub = Arc::new(Hub::new());
+        hub.ensure_package_and_card(Path::new(MISSING), CardMode::VSynth);
+        settle(&hub);
+        MachineState::new(Arc::clone(&hub)).set(encode_base64(&[]));
+        let first = WorkCopy { current_patch: 2, ..preset_from_part(&part(2, 1, Vec::new())) };
+        WorkCopyField::new(Arc::clone(&hub)).set(encode_base64(&first.encode()));
+        assert!(hub.rebuild_pending(), "the first copy is pinned for a rebuild");
+        MachineState::new(Arc::clone(&hub)).set(encode_base64(&[]));
+        let preset = preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])]));
+        PresetField::new(Arc::clone(&hub)).set(encode_base64(&preset.encode()));
+        assert!(hub.preset_pending());
+        let other = WorkCopy { current_patch: 9, ..preset_from_part(&part(9, 1, Vec::new())) };
+        WorkCopyField::new(Arc::clone(&hub)).set(encode_base64(&other.encode()));
+        assert!(hub.preset_pending(), "the reload kept the apply");
+        assert_eq!(lock(&hub.preset.pending).as_ref().map(|p| p.preset.current_patch), Some(7));
+        assert_eq!(stored(&hub).current_patch, 7, "the preset text is the host's");
+    }
+
+    #[test]
+    fn a_rebuild_move_is_sent_with_the_restore_and_skips_the_comparison() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])])));
+        hub.note_rebuild_moves(BTreeMap::from([(200, 210)]));
+        answer(&hub, Ok(Some(read(part(7, 4, vec![(16, [5; BODY_LEN])])))));
+        hub.tend_preset(Instant::now(), false);
+        let requests = sent(&hub);
+        assert_eq!(requests.len(), 1, "a machine that holds the preset is still written after a move");
+        assert_eq!(requests[0].1, BTreeMap::from([(200, 210)]));
+    }
+
+    #[test]
+    fn an_unreadable_preset_drops_the_older_apply() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, Vec::new())));
+        PresetField::new(Arc::clone(&hub)).set("@@not base64".to_owned());
+        assert!(!hub.preset_pending(), "the host replaced the preset");
+        assert!(!hub.loading());
     }
 }
