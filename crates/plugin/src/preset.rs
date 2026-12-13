@@ -59,7 +59,8 @@ pub(crate) const PRESET_TRIES: u8 = 3;
 
 /// How long a preset apply may stay pending from its arming, whatever holds it back. Past it the
 /// apply ends as cancelled: the mute ends, captures are allowed again, and the field keeps the
-/// preset the host set, not frozen.
+/// preset the host set, not frozen. While the plugin is parked the count restarts, so the deadline
+/// runs from the unpark and a parked apply is never cancelled by it.
 pub(crate) const PRESET_DEADLINE: Duration = Duration::from_mins(1);
 
 /// How long a running `RestorePreset` flow holds the load mute, counted from its send in wall time.
@@ -559,6 +560,11 @@ impl Hub {
         {
             let mut pending = lock(&self.preset.pending);
             if let Some(p) = pending.as_mut() {
+                // Parked, the apply's arming restarts as its mute's count does, so the deadline runs from
+                // the unpark (see `PRESET_DEADLINE`).
+                if parked {
+                    p.armed_at = now;
+                }
                 // A flow that runs is not cut: its answer, or an engine swap, ends the apply.
                 let deadline = p.running.is_none() && now.saturating_duration_since(p.armed_at) >= PRESET_DEADLINE;
                 // The mute limit cancels an apply not yet sent (see `tick_mute`).
@@ -1314,6 +1320,27 @@ mod tests {
         let other = part(9, 3, Vec::new());
         assert_eq!(hub.keep_preset(&other, epoch, generation), Kept::Changed, "captures allowed, not frozen");
         assert_eq!(stored(&hub).current_patch, 9);
+    }
+
+    /// A parked apply is not cancelled by the deadline either: while parked its count restarts, so the
+    /// deadline runs from the unpark.
+    #[test]
+    fn a_parked_apply_is_not_cancelled_by_the_deadline() {
+        let hub = vsynth_hub();
+        let patch = part(7, 4, vec![(16, [5; BODY_LEN])]);
+        hub.work.pin(true);
+        hub.force_started(hub.generation());
+        PresetField::new(Arc::clone(&hub)).set(encode_base64(&preset_from_part(&patch).encode()));
+        let armed = lock(&hub.preset.pending).as_ref().map(|p| p.armed_at).expect("armed");
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        let unparked = armed + PRESET_DEADLINE + Duration::from_secs(1);
+        hub.tend_preset(unparked, true);
+        assert!(hub.preset_pending(), "parked past the deadline: still pending");
+        hub.tend_preset(unparked + Duration::from_secs(59), false);
+        assert!(hub.preset_pending(), "the deadline counts from the unpark: not yet");
+        hub.tend_preset(unparked + PRESET_DEADLINE, false);
+        assert!(!hub.preset_pending(), "cancelled a deadline after the unpark");
+        assert!(sent(&hub).is_empty(), "nothing is written");
     }
 
     /// A `RestorePreset` flow that runs is not cut by the deadline, nor is its mute released: past
