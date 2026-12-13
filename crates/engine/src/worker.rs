@@ -1680,7 +1680,6 @@ impl CardSync {
     }
 }
 
-/// Whether `msg` is the clock-source `DT1` (`controllers::clock_source_message`), either value.
 /// Whether `msg` is a System DT1 (`02 00 00 xx`, `xx` up to the clock-source address `08`) whose data covers
 /// that address, so it writes the clock source too.
 fn reaches_clock_address(msg: &[u8]) -> bool {
@@ -1699,6 +1698,7 @@ fn is_held_clock_message(msg: &[u8]) -> bool {
     is_clock_source_message(msg) || reaches_clock_address(msg)
 }
 
+/// Whether `msg` is the clock-source `DT1` (`controllers::clock_source_message`), either value.
 fn is_clock_source_message(msg: &[u8]) -> bool {
     let off = crate::controllers::clock_source_message(false);
     msg.len() == off.len() && msg.get(..10) == off.get(..10)
@@ -1776,6 +1776,9 @@ const DRAIN_WAIT: u64 = CPU_HZ * 2;
 /// Guest time past `DRAIN_WAIT` a relink that does not fit the hang's list shape is retried, before the
 /// rescue fails.
 const RELINK_RETRY: u64 = CPU_HZ;
+
+/// The longest the clock stays held after a refused unlink (see `MidiGuard::unlink_refused_at`).
+const CLOCK_HOLD_LIMIT: u64 = 5 * CPU_HZ;
 
 /// After a drained rescue: the controller setup kept for Program Changes is queued again behind any
 /// waiting `SysEx`, and CC 123 (all notes off) goes out on every channel.
@@ -2048,6 +2051,10 @@ struct MidiGuard {
     clock_sent: Option<bool>,
     /// A drain-less relink owes CC 123 on every channel, sent once the ring moves (see `HangStep::Recovered`).
     notes_off_at_recovery: bool,
+    /// The guest cycle at which a refused unlink at recovery kept the clock held. While the list stays unsafe
+    /// (see `clock_rx_unsafe_to_write`) the unlink is retried each pass, and the hold is released after
+    /// `CLOCK_HOLD_LIMIT` at the latest, so the outbox head is never held longer.
+    unlink_refused_at: Option<u64>,
 }
 
 impl MidiGuard {
@@ -2077,6 +2084,7 @@ impl MidiGuard {
                 self.clock_sent = None;
                 self.hang = MidiHangWatch::default();
                 self.notes_off_at_recovery = false;
+                self.unlink_refused_at = None;
             }
         }
     }
@@ -2131,6 +2139,7 @@ impl MidiGuard {
                 self.notes_off_at_recovery = false;
                 // The clock is held from here, before the relink waits for the input (see `hold_clock`).
                 card.hold_clock(m);
+                self.unlink_refused_at = None;
                 // Captures are refused from here on. The relay is the head once the list is relinked
                 // behind it, so the receiver's removal by the clock DT1 below is safe.
                 #[cfg(feature = "profiling")]
@@ -2148,12 +2157,21 @@ impl MidiGuard {
                 }
                 // The relinked receiver is unlinked again, and only then the clock source goes out.
                 if synth_state::unlink_relinked_receiver(&mut m.board.xt_ram) {
-                    card.clock_hold = false;
-                    card.set_clock_source(m, clock_external);
-                    self.clock_sent = Some(clock_external);
-                } else {
+                    self.release_clock(m, card, clock_external);
+                } else if synth_state::clock_rx_unsafe_to_write(&m.board.xt_ram) {
+                    self.unlink_refused_at = Some(m.cycles);
                     #[cfg(feature = "profiling")]
-                    guard_line(shared, String::from("recovered list not unlinked"));
+                    guard_line(
+                        shared,
+                        String::from("recovered list not unlinked, clock held"),
+                    );
+                } else {
+                    self.release_clock(m, card, clock_external);
+                    #[cfg(feature = "profiling")]
+                    guard_line(
+                        shared,
+                        String::from("recovered list not unlinked, clock released"),
+                    );
                 }
                 #[cfg(feature = "profiling")]
                 guard_line(shared, format!("recovered after_ms={}", (m.cycles - self.hang.tripped_at) * 1000 / CPU_HZ));
@@ -2177,6 +2195,24 @@ impl MidiGuard {
                 }
             }
             HangStep::None => {}
+        }
+        // A refused unlink keeps the clock held while the list is unsafe: each pass retries the unlink, and the
+        // hold is released once the list is safe or `CLOCK_HOLD_LIMIT` has passed.
+        if let Some(since) = self.unlink_refused_at {
+            let timed_out = m.cycles.saturating_sub(since) >= CLOCK_HOLD_LIMIT;
+            let safe = synth_state::unlink_relinked_receiver(&mut m.board.xt_ram)
+                || !synth_state::clock_rx_unsafe_to_write(&m.board.xt_ram);
+            if safe || timed_out {
+                self.release_clock(m, card, clock_external);
+                #[cfg(feature = "profiling")]
+                guard_line(
+                    shared,
+                    format!(
+                        "refused unlink released after_ms={}",
+                        (m.cycles - since) * 1000 / CPU_HZ
+                    ),
+                );
+            }
         }
         if card.clock_hold {
             synth_state::hold_clock_dt1(&mut m.board.xt_ram);
@@ -2204,6 +2240,14 @@ impl MidiGuard {
             }
             RescueStep::None => {}
         }
+    }
+
+    /// Release the clock hold and send the host's clock source (behind any message the head still holds).
+    fn release_clock(&mut self, m: &mut Machine, card: &mut CardSync, clock_external: bool) {
+        self.unlink_refused_at = None;
+        card.clock_hold = false;
+        card.set_clock_source(m, clock_external);
+        self.clock_sent = Some(clock_external);
     }
 
     /// After the panel inputs: a flow queued in this pass parks the clock, so the OS never removes the
@@ -4506,16 +4550,63 @@ mod tests {
         );
     }
 
-    /// A refused unlink keeps the clock held: no clock source goes out while the list stays linked.
+    /// A refused unlink on a list that is not linked behind the relay with its flag clear releases the hold
+    /// at once, and the host's clock goes out.
     #[test]
-    fn a_refused_unlink_keeps_the_clock_held() {
+    fn a_refused_unlink_off_the_flag_zero_link_releases_the_hold_at_once() {
         let (mut m, mut card, shared, mut guard) = drain_less_relink(hung_pending_with_dt1());
         synth_state::set_clock_rx_subscribed(&mut m.board.xt_ram, 1);
         synth_state::set_midi_ring(&mut m.board.xt_ram, 1, true);
         m.cycles += 1;
         guard.watch(&mut m, &mut card, &shared, false, true);
-        assert!(card.clock_hold, "held while the unlink is refused");
-        assert!(!card.outbox.contains(&crate::controllers::clock_source_message(false)), "no clock source");
+        assert!(!card.clock_hold, "released at once");
+        assert_eq!(
+            card.outbox
+                .count(&crate::controllers::clock_source_message(false)),
+            1,
+            "the host's clock goes out once"
+        );
+    }
+
+    /// A refused unlink with the layout unknown keeps the clock held, retries on each pass, and releases after
+    /// five seconds of guest time; a file clock DT1 held at the head goes out by then. Recovery cannot read the
+    /// ring on an unknown layout, so the refusal is set as recovery records it.
+    #[test]
+    fn a_refused_unlink_with_an_unknown_layout_keeps_the_hold_until_five_seconds() {
+        let (mut m, mut card, shared, mut guard) = drain_less_relink(hung_pending_with_dt1());
+        let file_clock = crate::controllers::clock_source_message(true);
+        card.outbox.push_file(vec![file_clock.clone()]);
+        synth_state::break_midi_layout(&mut m.board.xt_ram);
+        let refused = m.cycles + 1;
+        guard.unlink_refused_at = Some(refused);
+        m.cycles = refused;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        assert!(card.clock_hold, "held while the layout is unknown");
+        m.cycles = refused + 5 * CPU_HZ - 1;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        card.pump(&mut m, &shared);
+        assert!(card.clock_hold, "still held before five seconds");
+        assert!(
+            card.outbox.contains(&file_clock),
+            "the file clock waits at the head"
+        );
+        m.cycles = refused + 5 * CPU_HZ;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        assert!(!card.clock_hold, "released at five seconds");
+        assert_eq!(
+            card.outbox
+                .count(&crate::controllers::clock_source_message(false)),
+            1,
+            "the host's clock goes out once"
+        );
+        for _ in 0..4 {
+            m.cycles += CPU_HZ;
+            card.pump(&mut m, &shared);
+        }
+        assert!(
+            !card.outbox.contains(&file_clock),
+            "the file clock goes out after the release"
+        );
     }
 
     /// A good unlink at recovery releases the hold and sends the host's clock.
@@ -4563,11 +4654,28 @@ mod tests {
         m.cycles += 1;
         guard.watch(&mut m, &mut card, &shared, false, true);
         assert!(!card.clock_hold, "released by the unlink");
-        for _ in 0..4 {
+        // The held message goes first, and the host's clock stays queued behind it, so the host's clock is what
+        // stays applied.
+        let host_clock = crate::controllers::clock_source_message(false);
+        m.cycles += CPU_HZ;
+        card.pump(&mut m, &shared);
+        assert!(
+            !card.outbox.contains(&file_clock),
+            "the held message goes first"
+        );
+        assert_eq!(
+            card.outbox.count(&host_clock),
+            1,
+            "the host's clock waits behind it"
+        );
+        for _ in 0..20 {
             m.cycles += CPU_HZ;
             card.pump(&mut m, &shared);
         }
-        assert!(!card.outbox.contains(&file_clock), "sent after the release");
+        assert!(
+            !card.outbox.contains(&host_clock),
+            "the host's clock goes out last"
+        );
     }
 
     /// A System bulk DT1 whose range covers the clock-source address waits at the head while held, as a file message.

@@ -929,16 +929,29 @@ pub(crate) fn unlink_relinked_receiver(ram: &mut [u8]) -> bool {
     if !midi_layout_known(ram) {
         return false;
     }
+    let relay = MIDI_RELAY_NODE_VA;
+    relinked_unsubscribed(ram)
+        && set_ram_u32(ram, relay + NODE_NEXT, relay).is_some()
+        && set_ram_u32(ram, relay + NODE_PREV, relay).is_some()
+}
+
+/// The receiver linked behind the relay with its subscription flag clear: the one list state a clock-source
+/// `DT1` must not reach (see `relink_clock_receiver`).
+fn relinked_unsubscribed(ram: &[u8]) -> bool {
     let (clock, relay) = (CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA);
-    let relinked = ram_u32(ram, MIDI_PORT_VA) == Some(relay)
+    ram_u32(ram, MIDI_PORT_VA) == Some(relay)
         && node_u32(ram, relay, NODE_NEXT) == Some(clock)
         && node_u32(ram, relay, NODE_PREV) == Some(clock)
         && node_u32(ram, clock, NODE_NEXT) == Some(relay)
         && node_u32(ram, clock, NODE_PREV) == Some(relay)
-        && ram_byte(ram, clock + CLOCK_RX_SUBSCRIBED) == Some(0);
-    relinked
-        && set_ram_u32(ram, relay + NODE_NEXT, relay).is_some()
-        && set_ram_u32(ram, relay + NODE_PREV, relay).is_some()
+        && ram_byte(ram, clock + CLOCK_RX_SUBSCRIBED) == Some(0)
+}
+
+/// Whether a clock-source `DT1` is unsafe to send now: the receiver is relinked unsubscribed, or the layout
+/// is unknown so the list cannot be checked.
+#[must_use]
+pub(crate) fn clock_rx_unsafe_to_write(ram: &[u8]) -> bool {
+    !midi_layout_known(ram) || relinked_unsubscribed(ram)
 }
 
 /// End the hang: relink the clock receiver behind the relay, so the stuck broadcast reaches its
@@ -1300,6 +1313,12 @@ pub(crate) fn os_ram_selecting(patch: u8) -> Vec<u8> {
     // Part 1's program is the setup block's pid 2 (see `current_patch`): a 7-bit field at byte 2.
     ram[(SETUP_BASE_VA - XT_RAM_BASE) as usize + 2] = patch << 1;
     ram
+}
+
+#[cfg(test)]
+/// Make the MIDI layout unknown (the relay's vtable no longer matches), so no list check can pass.
+pub(crate) fn break_midi_layout(ram: &mut [u8]) {
+    set_ram_u32(ram, MIDI_RELAY_NODE_VA + NODE_VTABLE, 0).expect("in test RAM");
 }
 
 /// `os_ram_selecting(0)` with the MIDI listener layout: both vtables, the ring bounds, and the
