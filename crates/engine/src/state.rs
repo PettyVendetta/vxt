@@ -605,7 +605,8 @@ fn serve_preset(m: &Machine, queue: &StateQueue<'_>, request: StateRequest, flow
         let copy = started.elapsed();
         Reply::Preset { raw, current_patch, snap: Arc::clone(&queue.snap), copy }
     };
-    if let Err(mpsc::SendError(reply)) = request.reply.send(reply) {
+    // Never waits (see `answer`).
+    if let Err(mpsc::TrySendError::Full(reply) | mpsc::TrySendError::Disconnected(reply)) = request.reply.try_send(reply) {
         keep_preset_spare(queue, reply.into_buffer());
     }
 }
@@ -688,7 +689,8 @@ fn scaled(d: Duration, k: f64) -> Duration {
 /// Send `reply`; when its caller has gone, its buffer is kept (see [`keep_spare`]). Preset replies
 /// are sent by [`serve_preset`], which keeps their buffers apart.
 fn answer(queue: &StateQueue<'_>, to: &mpsc::SyncSender<Reply>, reply: Reply) {
-    if let Err(mpsc::SendError(reply)) = to.send(reply) {
+    // Never waits: a reply that cannot be put down (its caller gone, or a slot full) keeps its buffer.
+    if let Err(mpsc::TrySendError::Full(reply) | mpsc::TrySendError::Disconnected(reply)) = to.try_send(reply) {
         keep_spare(queue, reply.into_buffer());
     }
 }
@@ -1712,7 +1714,7 @@ mod tests {
     fn a_preset_request_while_a_read_is_in_flight_is_refused_at_once() {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared::new(0, 4096));
-        *shared.preset_read_until.lock().expect("not poisoned") = Some(Instant::now() + Duration::from_secs(3600));
+        *shared.preset_read_until.lock().expect("not poisoned") = Some(Instant::now() + Duration::from_hours(1));
         let requester = StateRequester::new(tx, shared);
         assert!(matches!(requester.request_preset(Duration::from_secs(5)), Err(StateError::Busy)));
         assert!(rx.try_recv().is_err(), "nothing is queued for the worker");
@@ -1767,6 +1769,28 @@ mod tests {
         let request = rx.try_recv().expect("the request is queued");
         assert_eq!(request.buffer.as_ptr(), spare_ptr, "the spare buffer itself");
         assert!(request.buffer.capacity() >= synth_state::PRESET_BYTES);
+    }
+
+    /// A reply into a slot already full is not waited for: the worker keeps the buffer (in the spare)
+    /// and goes on, whether the reply is an answer or a preset copy.
+    #[test]
+    fn a_full_reply_slot_does_not_block_the_worker() {
+        let (queue_tx, queue_rx) = mpsc::channel::<StateRequest>();
+        drop(queue_tx);
+        let (reply, _held) = mpsc::sync_channel(1);
+        reply.try_send(Reply::Busy(Vec::new())).expect("fills the slot");
+        let (done, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let (spare, preset_spare, threads, parked) =
+                (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+            let queue = StateQueue { rx: &queue_rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, preset_spare: &preset_spare, threads: &threads, parked: &parked };
+            answer(&queue, &reply, Reply::Behind(Vec::with_capacity(4321)));
+            let kept = spare_lock(&spare).as_ref().map(Vec::capacity);
+            done.send(kept).expect("reported");
+        });
+        let kept = finished.recv_timeout(Duration::from_secs(2)).expect("the answer did not wait for the slot");
+        assert_eq!(kept, Some(4321), "the buffer is kept for the next read");
+        worker.join().expect("worker");
     }
 
     /// The worker's answer to a preset request goes through the slot the requester made, to the
