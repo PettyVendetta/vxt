@@ -1008,11 +1008,8 @@ fn play(
     let ext_keep = (opts.chunk_cycles * SAMPLE_RATE / CPU_HZ) as usize + EXT_INPUT_MARGIN_FRAMES;
     card.start(m);
     let mut os_watch = OsWatch::starting(crate::synth_state::is_vsynth_os_active(m), m.cycles);
-    let mut hang_watch = MidiHangWatch::default();
-    // The clock source last queued for the V-Synth OS, once it has been.
-    let mut clock_sent: Option<bool> = None;
-    // The clock source is parked at internal while a queued flow waits (see below).
-    let mut clock_park = ClockPark::default();
+    // The MIDI clock guard: the hang watch, the clock park and the clock source last queued.
+    let mut guard = MidiGuard::default();
     // Disk operations: started once the OS leaves the NAND alone, worked on by a helper thread.
     let mut disk = DiskWorker::new();
     // Flows through the OS's Disk screens: one at a time, never while a disk operation runs.
@@ -1035,39 +1032,8 @@ fn play(
         }
         let clock_external = shared.clock_external.load(Ordering::Relaxed);
         let os_active = crate::synth_state::is_vsynth_os_active(m);
-        match os_watch.step(os_active, m.cycles) {
-            OsEdge::None => {}
-            OsEdge::Assign => {
-                let clock = burst_clock(clock_external, &clock_park, flows.is_busy());
-                let mut setup = crate::controllers::setup_messages();
-                setup.push(crate::controllers::clock_source_message(clock));
-                card.assign_controllers(m, setup);
-                clock_sent = Some(clock);
-            }
-            OsEdge::Clear => {
-                card.clear_controllers(shared);
-                clock_sent = None;
-                // The OS is gone or restarting: its RAM, and any hang in it, goes with it.
-                hang_watch = MidiHangWatch::default();
-            }
-        }
-        if clock_park.unpark_if_idle(park_look(m, card, &flows, clock_sent)) == ParkEdge::Unpark {
-            #[cfg(feature = "profiling")]
-            guard_line(shared, "unpark".into());
-        }
-        if !clock_park.keeps_clock_parked(flows.is_busy()) && clock_sent.is_some_and(|sent| sent != clock_external) {
-            card.set_clock_source(m, clock_external);
-            clock_sent = Some(clock_external);
-        }
-        if os_active {
-            // A DISK screen may have moved the relay off the head: it goes back first.
-            #[cfg(feature = "profiling")]
-            if synth_state::keep_midi_relay_first(&mut m.board.xt_ram) {
-                guard_line(shared, "rotate at=loop".into());
-            }
-            #[cfg(not(feature = "profiling"))]
-            synth_state::keep_midi_relay_first(&mut m.board.xt_ram);
-        }
+        guard.os_edge(m, card, &flows, shared, clock_external, &os_watch.step(os_active, m.cycles));
+        guard.settle(m, card, &flows, shared, clock_external, os_active);
         // The MIDI clock hang watch, judged only while the OS is settled and no flow, load or card work
         // runs (the busy conditions of `note_loads`, plus the setup sent and no restore peek).
         let gate = os_active
@@ -1079,48 +1045,7 @@ fn play(
             && shared.file_pending_in.load(Ordering::Acquire) == 0
             && !card_slot.is_busy()
             && shared.card_pending_in.load(Ordering::Acquire) == 0;
-        let hang_step = hang_watch.step(&m.board.xt_ram, m.cycles, gate);
-        shared.midi_hung.store(hang_watch.refusing(), Ordering::Release);
-        match hang_step {
-            HangStep::Trip => {
-                // Captures are refused from here on. The relay is the head once the list is relinked
-                // behind it, so the receiver's removal by the clock DT1 below is safe.
-                #[cfg(feature = "profiling")]
-                {
-                    hang_watch.tripped_at = m.cycles;
-                    let since = hang_watch.last_read.map_or(m.cycles, |(_, at)| at);
-                    let (read, write) = synth_state::midi_ring(&m.board.xt_ram).map_or((0, 0), |r| (r.read, r.write));
-                    let stall_ms = (m.cycles - since) * 1000 / CPU_HZ;
-                    guard_line(shared, format!("trip stall_ms={stall_ms} read={read:x} write={write:x}"));
-                }
-            }
-            HangStep::Recovered => {
-                #[cfg(feature = "profiling")]
-                guard_line(shared, format!("recovered after_ms={}", (m.cycles - hang_watch.tripped_at) * 1000 / CPU_HZ));
-            }
-            // A rescue that did not help leaves the machine hung: no capture, and no second rescue.
-            HangStep::RescueFailed => {
-                #[cfg(feature = "profiling")]
-                guard_line(shared, "rescue failed".into());
-            }
-            HangStep::None => {}
-        }
-        match hang_watch.rescue(&mut m.board.xt_ram, m.cycles, m.cycles >= card.reply_until) {
-            RescueStep::Drained => {
-                card.set_clock_source(m, clock_external);
-                clock_sent = Some(clock_external);
-                resume_after_drain(m, card);
-                #[cfg(feature = "profiling")]
-                guard_line(shared, String::from("rescue drained and relinked"));
-            }
-            RescueStep::Relinked => {
-                card.set_clock_source(m, clock_external);
-                clock_sent = Some(clock_external);
-                #[cfg(feature = "profiling")]
-                guard_line(shared, String::from("rescue relinked without a drain"));
-            }
-            RescueStep::None => {}
-        }
+        guard.watch(m, card, shared, clock_external, gate);
         let hd_on = shared.hd_enabled.load(Ordering::Relaxed);
         if hd_on != synth_sync.was_hd {
             synth_sync.was_hd = hd_on;
@@ -1192,23 +1117,9 @@ fn play(
                 results.push_back(done.result);
             }
         }
-        // A flow queued while the clock source is MIDI waits until the receiver has left the port (its
-        // DT1 has gone out) or until the park times out, so the OS never removes it mid-broadcast.
-        match clock_park.edge(park_look(m, card, &flows, clock_sent)) {
-            ParkEdge::Park => {
-                card.set_clock_source(m, false);
-                clock_sent = Some(false);
-                #[cfg(feature = "profiling")]
-                guard_line(shared, "park".into());
-            }
-            ParkEdge::Unpark => {
-                #[cfg(feature = "profiling")]
-                guard_line(shared, "unpark".into());
-            }
-            ParkEdge::None => {}
-        }
+        guard.park(m, card, shared, &flows);
         if (flow_running || !disk.is_busy())
-            && clock_park.flow_may_start(park_look(m, card, &flows, clock_sent))
+            && guard.may_start(m, card, &flows)
             && let Some(done) = flows.poll(m)
         {
             if let Some(slot) = done.select {
@@ -1978,6 +1889,156 @@ struct ParkLook {
     rx_off: bool,
     /// No message waits in the card's outbox.
     outbox_empty: bool,
+}
+
+/// The MIDI clock guard's state across passes, and its per-pass work (see `play`): the OS edge, the
+/// settle before the inputs, the hang watch with its rescue, and the clock park around the flows.
+#[derive(Default)]
+struct MidiGuard {
+    hang: MidiHangWatch,
+    park: ClockPark,
+    /// The clock source last queued for the V-Synth OS, once it has been.
+    clock_sent: Option<bool>,
+}
+
+impl MidiGuard {
+    /// The OS's edge at this pass. Assigned: the controller setup and the clock source go out. Cleared:
+    /// the OS is gone or restarting, so its controllers and any hang in its RAM go with it.
+    fn os_edge(
+        &mut self,
+        m: &mut Machine,
+        card: &mut CardSync,
+        flows: &FlowRunner,
+        shared: &Shared,
+        clock_external: bool,
+        edge: &OsEdge,
+    ) {
+        match edge {
+            OsEdge::None => {}
+            OsEdge::Assign => {
+                let clock = burst_clock(clock_external, &self.park, flows.is_busy());
+                let mut setup = crate::controllers::setup_messages();
+                setup.push(crate::controllers::clock_source_message(clock));
+                card.assign_controllers(m, setup);
+                self.clock_sent = Some(clock);
+            }
+            OsEdge::Clear => {
+                card.clear_controllers(shared);
+                self.clock_sent = None;
+                self.hang = MidiHangWatch::default();
+            }
+        }
+    }
+
+    /// Before the panel and card inputs: a clock parked for a flow that has ended is released, the host's
+    /// clock source is sent again when the park allows it, and the relay goes back to the head while the
+    /// OS runs.
+    fn settle(
+        &mut self,
+        m: &mut Machine,
+        card: &mut CardSync,
+        flows: &FlowRunner,
+        shared: &Shared,
+        clock_external: bool,
+        os_active: bool,
+    ) {
+        #[cfg(not(feature = "profiling"))]
+        let _ = shared;
+        if self.park.unpark_if_idle(self.look(m, card, flows)) == ParkEdge::Unpark {
+            #[cfg(feature = "profiling")]
+            guard_line(shared, "unpark".into());
+        }
+        if !self.park.keeps_clock_parked(flows.is_busy()) && self.clock_sent.is_some_and(|sent| sent != clock_external) {
+            card.set_clock_source(m, clock_external);
+            self.clock_sent = Some(clock_external);
+        }
+        if os_active {
+            // A DISK screen may have moved the relay off the head: it goes back first.
+            #[cfg(feature = "profiling")]
+            if synth_state::keep_midi_relay_first(&mut m.board.xt_ram) {
+                guard_line(shared, "rotate at=loop".into());
+            }
+            #[cfg(not(feature = "profiling"))]
+            synth_state::keep_midi_relay_first(&mut m.board.xt_ram);
+        }
+    }
+
+    /// The hang watch's pass: the trip and the recovery, then the rescue, which relinks the receiver
+    /// (with the drain, when the input is idle) and sends the clock source again.
+    fn watch(&mut self, m: &mut Machine, card: &mut CardSync, shared: &Shared, clock_external: bool, gate: bool) {
+        let hang_step = self.hang.step(&m.board.xt_ram, m.cycles, gate);
+        shared.midi_hung.store(self.hang.refusing(), Ordering::Release);
+        match hang_step {
+            HangStep::Trip => {
+                // Captures are refused from here on. The relay is the head once the list is relinked
+                // behind it, so the receiver's removal by the clock DT1 below is safe.
+                #[cfg(feature = "profiling")]
+                {
+                    self.hang.tripped_at = m.cycles;
+                    let since = self.hang.last_read.map_or(m.cycles, |(_, at)| at);
+                    let (read, write) = synth_state::midi_ring(&m.board.xt_ram).map_or((0, 0), |r| (r.read, r.write));
+                    let stall_ms = (m.cycles - since) * 1000 / CPU_HZ;
+                    guard_line(shared, format!("trip stall_ms={stall_ms} read={read:x} write={write:x}"));
+                }
+            }
+            HangStep::Recovered => {
+                #[cfg(feature = "profiling")]
+                guard_line(shared, format!("recovered after_ms={}", (m.cycles - self.hang.tripped_at) * 1000 / CPU_HZ));
+            }
+            // A rescue that did not help leaves the machine hung: no capture, and no second rescue.
+            HangStep::RescueFailed => {
+                #[cfg(feature = "profiling")]
+                guard_line(shared, "rescue failed".into());
+            }
+            HangStep::None => {}
+        }
+        match self.hang.rescue(&mut m.board.xt_ram, m.cycles, m.cycles >= card.reply_until) {
+            RescueStep::Drained => {
+                card.set_clock_source(m, clock_external);
+                self.clock_sent = Some(clock_external);
+                resume_after_drain(m, card);
+                #[cfg(feature = "profiling")]
+                guard_line(shared, String::from("rescue drained and relinked"));
+            }
+            RescueStep::Relinked => {
+                card.set_clock_source(m, clock_external);
+                self.clock_sent = Some(clock_external);
+                #[cfg(feature = "profiling")]
+                guard_line(shared, String::from("rescue relinked without a drain"));
+            }
+            RescueStep::None => {}
+        }
+    }
+
+    /// After the panel inputs: a flow queued in this pass parks the clock, so the OS never removes the
+    /// receiver mid-broadcast (see `ClockPark::edge`).
+    fn park(&mut self, m: &mut Machine, card: &mut CardSync, shared: &Shared, flows: &FlowRunner) {
+        #[cfg(not(feature = "profiling"))]
+        let _ = shared;
+        match self.park.edge(self.look(m, card, flows)) {
+            ParkEdge::Park => {
+                card.set_clock_source(m, false);
+                self.clock_sent = Some(false);
+                #[cfg(feature = "profiling")]
+                guard_line(shared, "park".into());
+            }
+            ParkEdge::Unpark => {
+                #[cfg(feature = "profiling")]
+                guard_line(shared, "unpark".into());
+            }
+            ParkEdge::None => {}
+        }
+    }
+
+    /// Whether a flow may start at this pass (see `ClockPark::flow_may_start`).
+    fn may_start(&self, m: &Machine, card: &CardSync, flows: &FlowRunner) -> bool {
+        self.park.flow_may_start(self.look(m, card, flows))
+    }
+
+    /// The park's look at this pass.
+    fn look(&self, m: &Machine, card: &CardSync, flows: &FlowRunner) -> ParkLook {
+        park_look(m, card, flows, self.clock_sent)
+    }
 }
 
 /// The clock source a setup burst sends: the host's, unless a flow has the clock parked, then internal
