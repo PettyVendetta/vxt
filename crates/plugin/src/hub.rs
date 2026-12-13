@@ -967,18 +967,23 @@ impl Hub {
     /// Queue an input for the front-panel model. `false` when no engine is running.
     pub fn panel_input(&self, input: PanelInput) -> bool {
         // An analog value already sent changes nothing: the editor sends them all again to each
-        // new engine. A channel's first value is a change (the editor's position, sent as it
-        // opens, may not be the machine's): at worst one capture too many, never an edit missed. A
-        // channel the panel does not have changes nothing.
-        let changed = match input {
-            PanelInput::Analog { ch, value } => self
-                .analog_sent
-                .get(usize::from(ch))
-                .is_some_and(|sent| sent.swap(u32::from(value) + 1, Ordering::Relaxed) != u32::from(value) + 1),
-            _ => true,
+        // new engine. A channel's first value is the editor's position, sent as it opens, which may
+        // not be the machine's: it is logged as a change to capture, but not as a patch input, since
+        // the user did not move anything (a preset apply is not cancelled by it). A later value that
+        // differs is a move. A channel the panel does not have changes nothing.
+        let change = match input {
+            PanelInput::Analog { ch, value } => match self.analog_sent.get(usize::from(ch)) {
+                None => None,
+                Some(sent) => match sent.swap(u32::from(value) + 1, Ordering::Relaxed) {
+                    0 => Some(Change::Other),
+                    previous if previous == u32::from(value) + 1 => None,
+                    _ => Some(Change::Edit),
+                },
+            },
+            _ => Some(Change::Edit),
         };
-        if changed {
-            self.saved.note_change(Change::Edit);
+        if let Some(change) = change {
+            self.saved.note_change(change);
         }
         self.lock_slot().engine.as_ref().is_some_and(|e| e.send_panel_input(input))
     }
@@ -1332,13 +1337,13 @@ pub(crate) mod tests {
     }
 
     /// The editor sends every analog channel again to each new engine: a value already sent is no
-    /// change; a channel's first value (the editor opens, or a first move with no engine yet) and
-    /// a moved slider are.
+    /// change; a channel's first value (the editor opens, or a first move with no engine yet) is a
+    /// capture only, and a moved slider is an edit.
     #[test]
     fn an_analog_value_sent_again_is_no_change() {
         let hub = Hub::new();
         assert!(!hub.panel_input(PanelInput::Analog { ch: 3, value: 512 }), "no engine yet");
-        assert_eq!(hub.saved.changes(), Change::Edit.bit(), "a channel's first value");
+        assert_eq!(hub.saved.changes(), Change::Other.bit(), "a channel's first value is captured, not a move");
         hub.saved.begin_refresh();
         hub.panel_input(PanelInput::Analog { ch: 3, value: 512 });
         assert_eq!(hub.saved.changes(), 0, "sent again to a new engine");

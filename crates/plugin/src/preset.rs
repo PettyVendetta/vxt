@@ -592,6 +592,7 @@ mod tests {
     use crate::work_copy::WorkCopyField;
     use vxt_engine::disk::DiskError;
     use vxt_engine::flow::{FlowReply, WorkRestore};
+    use vxt_engine::PanelInput;
 
     fn part(current_patch: u16, edit: u8, slots: Vec<(u16, [u8; BODY_LEN])>) -> PatchPart {
         PatchPart {
@@ -803,6 +804,32 @@ mod tests {
         assert!(hub.loading(), "still muted");
         hub.tend_preset(Instant::now(), false);
         assert_eq!(sent(&hub).len(), 1, "a running apply is not sent again");
+    }
+
+    /// The editor sends every analog channel to a new engine, the first value of each being the
+    /// machine's position as the editor shows it, not a user's move: it does not end an armed apply.
+    #[test]
+    fn the_first_analog_value_of_a_channel_does_not_cancel_the_apply() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, Vec::new())));
+        hub.panel_input(PanelInput::Analog { ch: 3, value: 512 });
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        hub.tend_preset(Instant::now(), false);
+        assert!(hub.preset_pending(), "the apply is not cancelled by the editor's resend");
+        assert_eq!(sent(&hub).len(), 1, "RestorePreset is still sent");
+    }
+
+    /// A second value of an analog channel is a move the user made: it ends the armed apply.
+    #[test]
+    fn a_second_analog_value_of_a_channel_cancels_the_apply() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, Vec::new())));
+        hub.panel_input(PanelInput::Analog { ch: 3, value: 512 });
+        hub.panel_input(PanelInput::Analog { ch: 3, value: 600 });
+        hub.tend_preset(Instant::now(), false);
+        assert!(!hub.preset_pending(), "a user's panel move cancels the apply");
+        assert!(!hub.loading());
+        assert!(sent(&hub).is_empty());
     }
 
     #[test]
