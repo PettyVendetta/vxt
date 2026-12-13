@@ -440,6 +440,7 @@ pub struct SavedState {
     last_change: AtomicU64,
     /// When the first change not yet read by a preset read came, in the same form as
     /// `last_change`; zero for none. Set only while zero, so it keeps the first change of a run.
+    /// Only a patch, edit, `SysEx` or disk change sets it: a controller never makes a read due.
     preset_first: AtomicU64,
     /// How many patch inputs (a [`Change::Patch`], [`Change::Edit`] or [`Change::SysEx`]) have
     /// come since the plugin was created. Never reset: a preset apply keeps the count it was armed
@@ -572,7 +573,9 @@ impl SavedState {
         if matches!(change, Change::Patch | Change::Edit | Change::SysEx) {
             self.patch_inputs.fetch_add(1, Ordering::Relaxed);
         }
-        let _ = self.preset_first.compare_exchange(0, stamp, Ordering::Relaxed, Ordering::Relaxed);
+        if matches!(change, Change::Patch | Change::Edit | Change::SysEx | Change::Disk) {
+            let _ = self.preset_first.compare_exchange(0, stamp, Ordering::Relaxed, Ordering::Relaxed);
+        }
         let run = self.behind_run.load(Ordering::Relaxed);
         if run != 0 && self.change_reset_run.swap(run, Ordering::Relaxed) != run {
             self.forget_behind();
@@ -2432,6 +2435,19 @@ mod tests {
         assert!(!saved.preset_due(t0 + Duration::from_hours(1)), "taken, so not due");
         saved.preset_read_failed(taken);
         assert!(saved.preset_due(t0 + SETTLE), "due again once settled, after the failure");
+    }
+
+    /// A controller or any other change never makes a preset read due: a sustain pedal or a mod
+    /// wheel must not ask the engine for a preset every second. The full capture still saves them.
+    #[test]
+    fn controllers_and_other_changes_do_not_make_a_preset_read_due() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Controller);
+        saved.note_change(Change::Other);
+        let later = Instant::now() + Duration::from_hours(1);
+        assert!(!saved.preset_due(later), "no preset read for a controller or another change");
+        assert_eq!(saved.begin_preset_read(), 0, "no first change is pending for a read");
+        assert_ne!(saved.changes() & Change::Controller.bit(), 0, "the full capture still logs it");
     }
 
     /// Only a patch, an edit and a `SysEx` message count as patch inputs; a controller, the disk

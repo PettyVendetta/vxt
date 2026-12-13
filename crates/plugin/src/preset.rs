@@ -6,9 +6,9 @@
 //! be captured, so a project saved then would reopen on the older patch. The preset closes that
 //! gap with a light read of the patch memory (`vxt_engine::StateRequester::request_preset`): the
 //! selected patch number, the edit buffer and the user slots, copied between two chunks of audio
-//! in well under a millisecond, with no pause and no samples. It is read after each change, even
-//! while notes are held, and every full capture also writes it from its own patch part, so it is
-//! never older than the delta.
+//! in well under a millisecond, with no pause and no samples. It is read after each patch, edit,
+//! `SysEx` or disk change, even while notes are held (controllers do not ask for a read), and every
+//! full capture also writes it from its own patch part, so it is never older than the delta.
 //!
 //! The preset is not a substitute for the capture. It holds no engine state, no samples and no
 //! disk, so it cannot restore a sound by itself; the capture still does that, once nothing plays.
