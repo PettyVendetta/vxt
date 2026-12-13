@@ -521,14 +521,21 @@ file once at start, after the JIT is set up for play (`engine::worker::attach_co
   delete. The next start compiles again and writes a new file. Delete them when no instance is
   open: on Windows a file that an instance has mapped cannot be deleted until it closes.
 
-**Boot snapshots** (`<hash>[-vc1|-vc2]-v<snapshot version>.snap`) are sealed the same way: each file
-is encrypted with XChaCha20-Poly1305 under a key bound to this computer and the firmware (`engine::sealed`,
-magic `VXTSEAL1`). A copied snapshot fails to open, and the engine boots the package instead. Saved
-projects are unaffected: their deltas are made against the decrypted snapshot, which is the same on
-every computer.
+**Keys.** The code cache entries are signed with an HMAC, and the boot snapshots are encrypted with
+XChaCha20-Poly1305. Both keys are bound to this computer and to the firmware. Without a machine ID, the
+binding is the host name and a per-install secret (`install-key`, in the app-support folder beside the
+cache folder, 0600).
+
+**Boot snapshots** (`<hash>[-vc1|-vc2]-v<snapshot version>-sealed.snap`) are encrypted with
+XChaCha20-Poly1305 (`engine::sealed`, magic `VXTSEAL1`). The file name is bound as associated data, so a
+renamed file does not open. A copied snapshot fails to open, and the engine boots the package instead.
+The first start after the update seals an older build's plain snapshot (`-v<snapshot version>.snap`) in
+place, with no extra boot: the same bytes are sealed, and the plain file is removed. Saved projects are
+unaffected: their deltas are made against the decrypted snapshot, which is the same on every computer.
 
 Tests: `cargo test -p sh4-jit code_cache:: saved::` (format, torn tails, compaction, the cap, the
-key and layout list); `cargo test -p vxt-engine --lib cache::` (paths and stale files).
+key and layout list); `cargo test -p vxt-engine --lib cache:: sealed:: machine_id::` (paths, stale files,
+adoption, sealing and keys).
 
 ## Host interface
 

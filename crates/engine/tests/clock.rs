@@ -45,7 +45,7 @@ fn snapshot(zip: &Path) -> (PathBuf, String) {
     let cache = cache_dir();
     let hash = vxt_engine::cache::hash_file(zip).expect("hash package");
     let snap = vxt_engine::cache::snapshot_path(&cache, &hash);
-    if !snap.is_file() {
+    if vxt_engine::cache::load_snapshot(&snap, &hash).is_err() {
         let engine = Engine::start(Config::new(zip, &cache)).expect("spawn engine");
         let status = engine.wait_ready(Duration::from_hours(1));
         assert!(matches!(status, Status::Ready { .. }), "boot failed: {status:?}");

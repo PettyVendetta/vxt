@@ -23,7 +23,7 @@ use vxt_engine::disk::{AudioFile, DiskTarget};
 use vxt_engine::flow::{FlowReply, FlowRequest, FlowRunner};
 use vxt_engine::screen::ScreenText;
 use vxt_engine::synth_state;
-use vxt_engine::{AudioPort, Config, Engine, EngineHandle, Framebuffer, LoadMute, RestoreReport, StateError, Status};
+use vxt_engine::{AudioPort, CardMode, Config, Engine, EngineHandle, Framebuffer, LoadMute, RestoreReport, StateError, Status};
 
 /// CPU cycles per second of emulated time.
 const CPU_HZ: u64 = machine::dsp::CPU_HZ;
@@ -116,7 +116,7 @@ fn schedule(origin: u64, list: &[(u64, Event)]) -> VecDeque<(u64, Event)> {
 fn ensure_snapshot(zip: &Path, cache: &Path) -> PathBuf {
     let hash = vxt_engine::cache::hash_file(zip).expect("hash package");
     let snap = vxt_engine::cache::snapshot_path(cache, &hash);
-    if !snap.is_file() {
+    if vxt_engine::cache::load_snapshot(&snap, &hash).is_err() {
         let started = Instant::now();
         let engine = Engine::start(Config::new(zip, cache)).expect("spawn engine");
         let status = engine.wait_ready(Duration::from_hours(1));
@@ -257,22 +257,28 @@ fn saved_state_resumes_exactly_and_the_engine_restores_it() {
     let mut config = Config::new(&zip, &cache);
     config.restore = Some(engine_delta.clone());
     let t_start = Instant::now();
-    let mut restored_engine = Engine::start(config).expect("spawn engine");
+    let restored_engine = Engine::start(config).expect("spawn engine");
     let status = restored_engine.wait_ready(Duration::from_hours(1));
     assert!(matches!(status, Status::Ready { from_cache: true, .. }), "restored engine: {status:?}");
     eprintln!("restored engine ready in {:.2} s", t_start.elapsed().as_secs_f64());
     assert_eq!(restored_engine.restore_report(), RestoreReport::Restored);
     drop(restored_engine);
 
-    // An older build's plain snapshot of the same boot: the engine rebuilds it sealed and the saved
-    // state still restores, instead of starting fresh.
-    vxt_engine::cache::load_snapshot(&snap, &package).expect("load boot snapshot").save_state(&snap).expect("write a plain snapshot");
+    // An older build's plain snapshot of the same boot, in its own file name, in place of the sealed one:
+    // the engine seals those exact bytes (adopts them) and the saved state still restores exactly.
+    let original = vxt_engine::cache::load_snapshot(&snap, &package).expect("load boot snapshot");
+    let original_bytes = original.snapshot_bytes().expect("snapshot bytes");
+    let plain = vxt_engine::cache::plain_snapshot_path_for(&cache, &package, CardMode::VSynth);
+    std::fs::remove_file(&snap).expect("remove the sealed snapshot");
+    original.save_state(&plain).expect("write a plain snapshot");
     let mut config = Config::new(&zip, &cache);
     config.restore = Some(engine_delta.clone());
     let mut restored_engine = Engine::start(config).expect("spawn engine");
     assert!(matches!(restored_engine.wait_ready(Duration::from_hours(1)), Status::Ready { .. }));
     assert_eq!(restored_engine.restore_report(), RestoreReport::Restored, "a plain snapshot does not drop the saved state");
-    assert!(vxt_engine::cache::load_snapshot(&snap, &package).is_ok(), "the plain snapshot is replaced by a sealed one");
+    assert!(!plain.exists(), "the plain snapshot is adopted: its file is gone");
+    let adopted = vxt_engine::cache::load_snapshot(&snap, &package).expect("the adopted snapshot opens");
+    assert_eq!(adopted.snapshot_bytes().expect("snapshot bytes"), original_bytes, "the sealed file holds the plain file's machine");
     let mut port = restored_engine.take_audio().expect("audio port");
     play_paced(&mut port, Duration::from_secs(1));
     let final_stats = restored_engine.stats();

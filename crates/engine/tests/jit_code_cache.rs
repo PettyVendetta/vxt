@@ -314,7 +314,7 @@ fn cached_code_renders_the_same_audio() {
     let dir = scratch.path();
     let hash = vxt_engine::cache::hash_file(&zip).expect("hash package");
     let snap = vxt_engine::cache::snapshot_path(dir, &hash);
-    if !snap.is_file() {
+    if vxt_engine::cache::load_snapshot(&snap, &hash).is_err() {
         // The cache folder has no boot snapshot for this package yet: boot it in the scratch folder.
         let engine = Engine::start(Config::new(&zip, dir)).expect("spawn engine");
         let status = engine.wait_ready(Duration::from_hours(1));
