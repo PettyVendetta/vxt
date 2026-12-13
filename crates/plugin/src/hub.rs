@@ -1073,13 +1073,14 @@ impl Hub {
         target: Option<DiskTarget>,
         request: FlowRequest,
     ) -> Option<u64> {
-        self.saved.note_change(Change::Disk);
         let mut routed = lock(&self.flows);
         let slot = self.lock_slot();
         let generation = self.generation();
         if !routed.admit(generation, expected) {
             return None;
         }
+        // Logged once admitted: a refused flow asks the machine for nothing.
+        self.saved.note_change(Change::Disk);
         let sent = slot.engine.as_ref().is_some_and(|e| match target {
             Some(target) => e.run_flow_on(target, request),
             None => e.run_flow(request),
@@ -1661,6 +1662,19 @@ pub(crate) mod tests {
         assert!(hub.generation() > started, "the engine restarted for the restored state");
         assert_eq!(hub.lock_slot().engine_card, CardMode::Vc1, "the restored engine runs the saved card");
         hub.stop();
+    }
+
+    /// A flow the engine is not admitted for (its expected generation is gone) logs no change: the
+    /// machine was not asked for anything. An admitted flow logs its change.
+    #[test]
+    fn only_an_admitted_flow_logs_a_disk_change() {
+        let hub = Arc::new(Hub::new());
+        let disk = crate::state::Change::Disk.bit();
+        let generation = hub.generation();
+        assert!(hub.send_flow(Owner::Preset, Some(generation + 1), None, vxt_engine::flow::FlowRequest::SaveProject).is_none());
+        assert_eq!(hub.saved.changes() & disk, 0, "a refused flow logs nothing");
+        assert!(hub.send_flow(Owner::Preset, Some(generation), None, vxt_engine::flow::FlowRequest::SaveProject).is_none());
+        assert_ne!(hub.saved.changes() & disk, 0, "an admitted flow logs its change");
     }
 
     #[test]
