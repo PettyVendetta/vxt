@@ -1776,14 +1776,15 @@ impl MidiHangWatch {
     }
 
     /// The rescue of a trip, judged at each pass: when the MIDI input is idle and no `SysEx` is being
-    /// read, the backlog is dropped and the receiver relinked in the same call. Otherwise the rescue
+    /// read and the list still has the hang's shape, the backlog is dropped and the receiver relinked in the
+    /// same call (never a drain without the relink). Otherwise the rescue
     /// waits (the hang stays refused) and at `DRAIN_WAIT` relinks without a drain, needing only the
     /// list's shape; a list that is no longer that shape is retried for `RELINK_RETRY`, then fails.
     fn rescue(&mut self, ram: &mut [u8], now: u64, input_idle: bool) -> RescueStep {
         let Some(since) = self.pending_rescue else {
             return RescueStep::None;
         };
-        if input_idle && synth_state::drain_midi_ring(ram) {
+        if input_idle && synth_state::midi_hang_shape(ram) && synth_state::drain_midi_ring(ram) {
             return if synth_state::rescue_midi_hang(ram) {
                 self.rescued(ram, now, RescueStep::Drained)
             } else {
@@ -3884,6 +3885,23 @@ mod tests {
         synth_state::set_midi_ring_sysex(&mut ram, true);
         assert_eq!(watch.rescue(&mut ram, trip + DRAIN_WAIT, false), RescueStep::Relinked);
         assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(true), "relinked");
+    }
+
+    /// The list breaking while the rescue waits for an idle input leaves the ring untouched: nothing is
+    /// drained without the relink, the rescue retries for `RELINK_RETRY`, then fails.
+    #[test]
+    fn a_list_broken_while_waiting_for_idle_is_not_drained() {
+        let mut ram = synth_state::hung_midi_ram();
+        let (mut watch, trip) = tripped_watch(&mut ram);
+        synth_state::unlink_midi_list(&mut ram);
+        let before = ram.clone();
+        assert_eq!(watch.rescue(&mut ram, trip, true), RescueStep::None, "no drain on a broken list");
+        assert_eq!(ram, before, "the ring is untouched");
+        assert_eq!(watch.rescue(&mut ram, trip + DRAIN_WAIT, true), RescueStep::None, "retried");
+        assert_eq!(ram, before, "still untouched");
+        assert_eq!(watch.rescue(&mut ram, trip + DRAIN_WAIT + RELINK_RETRY, true), RescueStep::Failed);
+        assert!(watch.refusing(), "captures stay refused");
+        assert_eq!(ram, before, "never drained");
     }
 
     /// A list that is no longer the hang's shape at the deadline is retried for `RELINK_RETRY`, then the
