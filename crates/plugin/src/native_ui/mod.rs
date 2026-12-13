@@ -85,6 +85,18 @@ pub enum CosmSel {
     Two,
 }
 
+/// Whether a firmware test that runs on the wall clock is skipped in this build, with a note when it
+/// is. A debug build emulates at about 3 % of real time: a wait the test measures in wall time holds
+/// a few milliseconds of the synth, and the editor's run limits expire before the firmware answers.
+#[cfg(test)]
+pub(crate) fn skip_real_time_test() -> bool {
+    let skip = cfg!(debug_assertions);
+    if skip {
+        eprintln!("skipped: runs on the wall clock, which needs an optimized build (cargo test --release)");
+    }
+    skip
+}
+
 /// The entries the PCM wave picker lists for `catalog`, as value and label (for the editor's tests).
 #[cfg(test)]
 pub(crate) fn pcm_wave_items(catalog: Option<&vxt_engine::SynthCatalog>) -> Vec<(u16, String)> {

@@ -740,10 +740,15 @@ mod tests {
         assert_eq!(readback.matrix[3], want);
     }
 
+    /// C1 at 127 lowers a held note through a KNOB1 -> TVA level slot. It measures the level over
+    /// wall-clock windows, so it needs `--release`; a debug build skips it.
     #[test]
     fn firmware_c1_parameter_moves_a_knob1_destination() {
         const KNOB1: i32 = 105;
         const TVA_LEVEL: i32 = 65;
+        if crate::native_ui::skip_real_time_test() {
+            return;
+        }
         let Some((engine, mut audio)) = boot_firmware() else { return };
         let mut ui = NativeUiState::default();
         for bytes in [
