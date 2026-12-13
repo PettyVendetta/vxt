@@ -182,7 +182,7 @@ pub(crate) fn run(
         let state_queue = StateQueue {
             rx: inputs.state,
             package: hash.clone(),
-            snap: snap.clone(),
+            snap: Arc::from(snap.as_path()),
             spare: &shared.state_buffer,
             preset_spare: &shared.preset_buffer,
             threads: &shared.delta_threads,
