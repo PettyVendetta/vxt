@@ -634,9 +634,8 @@ impl FillControl {
     /// is at most that late) and the ring. Saturates: any pause and pull give an answer.
     fn capture_boost(&self, pause: Duration, pull: usize) -> usize {
         // `as` saturates a float too large for the type.
-        let pause = (pause.as_secs_f64() * crate::ENGINE_RATE).ceil() as usize;
-        capture_floor(pull, self.target)
-            .saturating_add(pause)
+        capture_floor(pull, self.target, true)
+            .saturating_add(pause_frames(pause))
             .saturating_add(CAPTURE_SLACK)
             .saturating_sub(self.target)
             .min(crate::state::PREBUFFER)
@@ -1097,8 +1096,8 @@ fn play(
             card_slot,
             flows.is_busy() || peek.is_some(),
             &mut captures,
-            &mut |pause| capture_ahead(&fill, ring.capacity - frames.slots(), pause, shared.host_pull.load(Ordering::Relaxed)),
-            &mut |start| look.give_way(start, midi, &pending, shared, ring.capacity - frames.slots()),
+            &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, shared.host_pull.load(Ordering::Relaxed), boost),
+            &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
         );
         // The patches' Program Change has gone out once the outbox is empty.
         patches_pending &= !card.outbox.is_empty();
@@ -1124,7 +1123,8 @@ fn play(
         // pre-buffer away at once, and a capture still waiting for it gives way.
         // While the audio side holds the pre-buffer back (see `AudioPort::set_boost_held`), a capture
         // waiting for one is answered `Behind` now, and none is raised for it.
-        if shared.boost_held.load(Ordering::Relaxed) {
+        let held = shared.boost_held.load(Ordering::Relaxed);
+        if held {
             state::refuse_waiting(&state, &mut captures);
         }
         let skips = shared.boost_skips.load(Ordering::Acquire);
@@ -1133,7 +1133,7 @@ fn play(
             fill.drop_boost(now);
             state::yield_waiting(&state, &mut captures);
         }
-        let wanted = capture_prebuffer(&fill, captures.is_waiting(), captures.expected_pause(), pull);
+        let wanted = capture_prebuffer(&fill, captures.is_waiting(), held, captures.expected_pause(), pull);
         #[cfg(feature = "profiling")]
         let boost_before = fill.boost;
         fill.prebuffer(wanted, now);
@@ -1180,8 +1180,8 @@ fn play(
                     card_slot,
                     flows.is_busy() || peek.is_some(),
                     &mut captures,
-                    &mut |pause| capture_ahead(&fill, ring.capacity - frames.slots(), pause, shared.host_pull.load(Ordering::Relaxed)),
-                    &mut |start| look.give_way(start, midi, &pending, shared, ring.capacity - frames.slots()),
+                    &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, shared.host_pull.load(Ordering::Relaxed), boost),
+                    &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
                 );
                 card.pump(m, shared);
                 shared.cycles.store(m.cycles, Ordering::Relaxed);
@@ -1220,8 +1220,8 @@ fn play(
                 card_slot,
                 flows.is_busy() || peek.is_some(),
                 &mut captures,
-                &mut |pause| capture_ahead(&fill, ring.capacity - frames.slots(), pause, shared.host_pull.load(Ordering::Relaxed)),
-                &mut |start| look.give_way(start, midi, &pending, shared, ring.capacity - frames.slots()),
+                &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, shared.host_pull.load(Ordering::Relaxed), boost),
+                &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
             );
             card.pump(m, shared);
             let mut produced = 0u64;
@@ -1658,6 +1658,7 @@ impl CaptureLook {
     fn give_way(
         &mut self,
         start: bool,
+        boost: bool,
         midi: &mut rtrb::Consumer<TimedMidi>,
         pending: &VecDeque<Scheduled>,
         shared: &Shared,
@@ -1667,7 +1668,7 @@ impl CaptureLook {
             self.first = None;
         }
         let pulled = queued < *self.first.get_or_insert(queued);
-        let floor = capture_floor(shared.host_pull.load(Ordering::Relaxed), self.target);
+        let floor = capture_floor(shared.host_pull.load(Ordering::Relaxed), self.target, boost);
         give_way(midi, pending, shared, queued, floor, pulled.then_some(self.due_by))
     }
 }
@@ -1675,8 +1676,27 @@ impl CaptureLook {
 /// What the worker queues beyond its target for a capture: the boost a request `waiting` needs for
 /// its `pause` (see `FillControl::capture_boost`). None while none waits, and none for a capture
 /// that cannot start however much is queued (see `capture_possible`).
-fn capture_prebuffer(fill: &FillControl, waiting: bool, pause: Duration, pull: usize) -> Option<usize> {
-    (waiting && capture_possible(fill, pause, pull)).then(|| fill.capture_boost(pause, pull))
+fn capture_prebuffer(fill: &FillControl, waiting: bool, held: bool, pause: Duration, pull: usize) -> Option<usize> {
+    (waiting && !held && capture_possible(fill, pause, pull, true)).then(|| fill.capture_boost(pause, pull))
+}
+
+/// `pause` in engine frames, rounded up.
+fn pause_frames(pause: Duration) -> usize {
+    // `as` saturates a float too large for the type.
+    (pause.as_secs_f64() * crate::ENGINE_RATE).ceil() as usize
+}
+
+/// The queue a capture needs before it may run (see `capture_ahead`): its boosted goal
+/// (`FillControl::capture_goal`), or, unboosted, what covers one host callback's `pull` past the
+/// floor (`capture_floor`) and the pause with its slack, with no pre-buffer raised for it.
+fn capture_need(fill: &FillControl, pause: Duration, pull: usize, boost: bool) -> usize {
+    if boost {
+        fill.capture_goal(pause, pull)
+    } else {
+        capture_floor(pull, fill.target, false)
+            .saturating_add(pause_frames(pause))
+            .saturating_add(CAPTURE_SLACK)
+    }
 }
 
 /// Whether a capture expected to pause the machine for `pause` can start at all with the host
@@ -1686,15 +1706,19 @@ fn capture_prebuffer(fill: &FillControl, waiting: bool, pause: Duration, pull: u
 /// at once. Such a capture (a host pull far above what the fill and `PREBUFFER` can queue) is
 /// answered `Behind` after the wait, without pausing the machine and without queueing ahead for
 /// it.
-fn capture_possible(fill: &FillControl, pause: Duration, pull: usize) -> bool {
-    pull > 0 && fill.capture_goal(pause, pull) >= capture_floor(pull, fill.target).saturating_add(CAPTURE_SLACK)
+fn capture_possible(fill: &FillControl, pause: Duration, pull: usize, boost: bool) -> bool {
+    if boost {
+        pull > 0 && fill.capture_goal(pause, pull) >= capture_floor(pull, fill.target, true).saturating_add(CAPTURE_SLACK)
+    } else {
+        pull > 0 && capture_need(fill, pause, pull, false) <= fill.max
+    }
 }
 
 /// Whether a capture expected to pause the machine for `pause` may start with `queued` frames
 /// queued and the host pulling up to `pull` frames a callback: once it can at all
 /// (`capture_possible`) and `queued` reaches its goal (see `FillControl::capture_goal`).
-fn capture_ahead(fill: &FillControl, queued: usize, pause: Duration, pull: usize) -> bool {
-    capture_possible(fill, pause, pull) && queued >= fill.capture_goal(pause, pull)
+fn capture_ahead(fill: &FillControl, queued: usize, pause: Duration, pull: usize, boost: bool) -> bool {
+    capture_possible(fill, pause, pull, boost) && queued >= capture_need(fill, pause, pull, boost)
 }
 
 /// The audio a capture never lets the queue fall below: what the worker keeps without a capture
@@ -1702,8 +1726,8 @@ fn capture_ahead(fill: &FillControl, queued: usize, pause: Duration, pull: usize
 /// is more, and `CAPTURE_FLOOR`. A capture thus never leaves the host less than it would have had
 /// without one: any block that would have played without a capture plays with one, a larger block
 /// than any before included.
-fn capture_floor(pull: usize, target: usize) -> usize {
-    pull.max(target).saturating_add(CAPTURE_FLOOR)
+fn capture_floor(pull: usize, target: usize, boost: bool) -> usize {
+    if boost { pull.max(target) } else { pull }.saturating_add(CAPTURE_FLOOR)
 }
 
 /// Whether a capture must give way now (see `state::serve`): the audio `queued` has fallen below
@@ -2323,7 +2347,7 @@ mod tests {
         let mut queued = f.capture_goal(pause, pull);
         let mut look = CaptureLook::new(0, pause, f.target);
         let mut start = true;
-        while look.give_way(std::mem::take(&mut start), &mut rx, &none, &shared, queued).is_none() {
+        while look.give_way(std::mem::take(&mut start), true, &mut rx, &none, &shared, queued).is_none() {
             assert!(queued >= larger, "a {larger}-frame block now would find {queued} queued: the host would run dry");
             queued -= block;
         }
@@ -2337,7 +2361,7 @@ mod tests {
     fn a_larger_block_than_ever_mid_capture_at_normal_does_not_run_dry() {
         let (normal, _) = fill(4096, 22_050);
         let left = run_capture(&normal, 512 + 256 + 64, 512, 2048);
-        assert!(left + 512 >= capture_floor(832, normal.target), "gave way within a block of its floor ({left})");
+        assert!(left + 512 >= capture_floor(832, normal.target, true), "gave way within a block of its floor ({left})");
     }
 
     /// Tiny first blocks (64 frames; the pull without the plugin's 512-frame minimum), then a
@@ -2363,13 +2387,13 @@ mod tests {
             let (mut f, t0) = fill(target, 22_050);
             let goal = f.capture_goal(FIRST_PAUSE, pull);
             assert_eq!(goal, about, "{target}");
-            assert!(goal >= capture_floor(pull, target) + pause, "{target}: goal {goal} covers the floor and the pause");
+            assert!(goal >= capture_floor(pull, target, true) + pause, "{target}: goal {goal} covers the floor and the pause");
             assert!(goal - target < PREBUFFER, "{target}: within the cover");
             f.prebuffer(Some(f.capture_boost(FIRST_PAUSE, pull)), t0);
             assert_eq!(f.goal(), goal, "{target}: the worker queues up to it");
-            assert!(!capture_ahead(&f, goal - 1, FIRST_PAUSE, pull), "{target}");
-            assert!(capture_ahead(&f, goal, FIRST_PAUSE, pull), "{target}");
-            assert!(!capture_ahead(&f, 22_050, FIRST_PAUSE, 0), "{target}: no block processed yet");
+            assert!(!capture_ahead(&f, goal - 1, FIRST_PAUSE, pull, true), "{target}");
+            assert!(capture_ahead(&f, goal, FIRST_PAUSE, pull, true), "{target}");
+            assert!(!capture_ahead(&f, 22_050, FIRST_PAUSE, 0, true), "{target}: no block processed yet");
         }
     }
 
@@ -2383,9 +2407,9 @@ mod tests {
         let sent = 512 + 256 + 64;
         for target in [4096, 1024] {
             let (f, _) = fill(target, 22_050);
-            assert!(!capture_ahead(&f, 22_050, FIRST_PAUSE, huge), "{target}: would give way at once");
-            assert!(!capture_ahead(&f, 22_050, Duration::from_millis(1), huge), "{target}: even a short pause");
-            assert!(capture_ahead(&f, f.capture_goal(FIRST_PAUSE, sent), FIRST_PAUSE, sent), "{target}: its blocks");
+            assert!(!capture_ahead(&f, 22_050, FIRST_PAUSE, huge, true), "{target}: would give way at once");
+            assert!(!capture_ahead(&f, 22_050, Duration::from_millis(1), huge, true), "{target}: even a short pause");
+            assert!(capture_ahead(&f, f.capture_goal(FIRST_PAUSE, sent), FIRST_PAUSE, sent, true), "{target}: its blocks");
         }
     }
 
@@ -2395,10 +2419,11 @@ mod tests {
     fn no_prebuffer_for_a_capture_that_cannot_start() {
         use crate::state::FIRST_PAUSE;
         let (f, _) = fill(1024, 22_050);
-        assert_eq!(capture_prebuffer(&f, true, FIRST_PAUSE, 0), None, "the pull is not known");
-        assert_eq!(capture_prebuffer(&f, true, FIRST_PAUSE, 8192 + 320), None, "beyond the cover");
-        assert_eq!(capture_prebuffer(&f, false, FIRST_PAUSE, 832), None, "none waits");
-        assert_eq!(capture_prebuffer(&f, true, FIRST_PAUSE, 832), Some(f.capture_boost(FIRST_PAUSE, 832)));
+        assert_eq!(capture_prebuffer(&f, true, false, FIRST_PAUSE, 0), None, "the pull is not known");
+        assert_eq!(capture_prebuffer(&f, true, false, FIRST_PAUSE, 8192 + 320), None, "beyond the cover");
+        assert_eq!(capture_prebuffer(&f, false, false, FIRST_PAUSE, 832), None, "none waits");
+        assert_eq!(capture_prebuffer(&f, true, false, FIRST_PAUSE, 832), Some(f.capture_boost(FIRST_PAUSE, 832)));
+        assert_eq!(capture_prebuffer(&f, true, true, FIRST_PAUSE, 832), None, "held back by the audio side: none raised");
     }
 
     /// A capture gives way when the audio queued falls below the floor, and to a message for the
@@ -2445,20 +2470,20 @@ mod tests {
         // The floor: 812 + CAPTURE_FLOOR = 900.
         shared.host_pull.store(900 - CAPTURE_FLOOR, Ordering::Relaxed);
         let mut look = CaptureLook::new(at, pause, 1024);
-        assert_eq!(look.give_way(true, &mut rx, &within, &shared, 3000), None, "a capture starts");
+        assert_eq!(look.give_way(true, true, &mut rx, &within, &shared, 3000), None, "a capture starts");
         for _ in 0..100 {
-            assert_eq!(look.give_way(false, &mut rx, &within, &shared, 3000), None, "the host stopped");
+            assert_eq!(look.give_way(false, true, &mut rx, &within, &shared, 3000), None, "the host stopped");
         }
-        assert_eq!(look.give_way(false, &mut rx, &within, &shared, 2900), Some(GiveWay::Music), "pulled: due in the pause");
+        assert_eq!(look.give_way(false, true, &mut rx, &within, &shared, 2900), Some(GiveWay::Music), "pulled: due in the pause");
         // The next capture looks afresh: what the last one saw pulled is not a pull for it.
-        assert_eq!(look.give_way(true, &mut rx, &within, &shared, 2900), None, "the next capture starts");
-        assert_eq!(look.give_way(false, &mut rx, &within, &shared, 2900), None, "nothing pulled since");
+        assert_eq!(look.give_way(true, true, &mut rx, &within, &shared, 2900), None, "the next capture starts");
+        assert_eq!(look.give_way(false, true, &mut rx, &within, &shared, 2900), None, "nothing pulled since");
         let mut look = CaptureLook::new(at, pause, 1024);
-        assert_eq!(look.give_way(true, &mut rx, &after, &shared, 3000), None);
-        assert_eq!(look.give_way(false, &mut rx, &after, &shared, 2900), None, "pulled: due after the pause");
-        assert_eq!(look.give_way(false, &mut rx, &after, &shared, 899), Some(GiveWay::Behind));
+        assert_eq!(look.give_way(true, true, &mut rx, &after, &shared, 3000), None);
+        assert_eq!(look.give_way(false, true, &mut rx, &after, &shared, 2900), None, "pulled: due after the pause");
+        assert_eq!(look.give_way(false, true, &mut rx, &after, &shared, 899), Some(GiveWay::Behind));
         let mut far = CaptureLook::new(u64::MAX - 5, Duration::MAX, 1024);
-        assert_eq!(far.give_way(true, &mut rx, &after, &shared, 3000), None, "no overflow");
+        assert_eq!(far.give_way(true, true, &mut rx, &after, &shared, 3000), None, "no overflow");
     }
 
     /// The floor follows the host's pull at every look: a larger block than any before, sent
@@ -2471,10 +2496,10 @@ mod tests {
         let none = VecDeque::new();
         shared.host_pull.store(512 + 256 + 64, Ordering::Relaxed);
         let mut look = CaptureLook::new(0, Duration::from_millis(25), 1024);
-        assert_eq!(look.give_way(true, &mut rx, &none, &shared, 3000), None);
-        assert_eq!(look.give_way(false, &mut rx, &none, &shared, 2500), None, "a 512-frame block pulled");
+        assert_eq!(look.give_way(true, true, &mut rx, &none, &shared, 3000), None);
+        assert_eq!(look.give_way(false, true, &mut rx, &none, &shared, 2500), None, "a 512-frame block pulled");
         shared.host_pull.store(4096 + 256 + 64, Ordering::Relaxed);
-        assert_eq!(look.give_way(false, &mut rx, &none, &shared, 2500), Some(GiveWay::Behind), "a 4096-frame block comes");
+        assert_eq!(look.give_way(false, true, &mut rx, &none, &shared, 2500), Some(GiveWay::Behind), "a 4096-frame block comes");
     }
 
     /// Notes sent while the pre-buffer goes back keep their spacing: off by at most the chunk the
@@ -2711,5 +2736,47 @@ mod tests {
         let mut lock = path.into_os_string();
         lock.push(".lock");
         let _ = std::fs::remove_file(PathBuf::from(lock));
+    }
+
+    /// An unboosted capture runs where the queue already covers its pause, one host callback and the
+    /// floor: nothing is raised for it. A steady queue at a roomy setting (about 4,096 frames)
+    /// covers a 30 ms pause; at the lowest setting (about 1,024) it never does. A boosted capture still
+    /// needs its whole goal.
+    #[test]
+    fn an_unboosted_capture_runs_only_where_the_queue_already_covers_its_pause() {
+        let pause = Duration::from_millis(30);
+        let pull = 832;
+        let (roomy, _) = fill(4096, 8192);
+        let (lowest, _) = fill(1024, 8192);
+        assert!(capture_ahead(&roomy, 4133, pause, pull, false), "roomy: the steady queue covers the pause");
+        assert!(!capture_ahead(&lowest, 1061, pause, pull, false), "lowest: a steady queue of about 1,061 never does");
+        assert!(!capture_ahead(&roomy, 4133, pause, pull, true), "boosted: the whole goal is still needed");
+        assert!(!capture_ahead(&roomy, 0, pause, pull, false), "an empty queue");
+        assert!(!capture_ahead(&roomy, 4133, pause, 0, false), "the pull is not known");
+    }
+
+    /// An unboosted capture gives way only below the host's pull and the floor, not below the fill
+    /// target: the queue dips under the target during the pause, as the host pulls it down.
+    #[test]
+    fn an_unboosted_capture_gives_way_only_to_the_pull_floor() {
+        let shared = Shared::new(0, 4096);
+        let (_tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
+        let pending = VecDeque::new();
+        let pause = Duration::from_millis(30);
+        shared.host_pull.store(832, Ordering::Relaxed);
+        let mut look = CaptureLook::new(0, pause, 4096);
+        assert_eq!(look.give_way(true, false, &mut rx, &pending, &shared, 3000), None, "unboosted: above pull + floor");
+        let mut look = CaptureLook::new(0, pause, 4096);
+        assert_eq!(look.give_way(true, true, &mut rx, &pending, &shared, 3000), Some(crate::state::GiveWay::Behind), "boosted: below the target's floor");
+        let mut look = CaptureLook::new(0, pause, 4096);
+        assert_eq!(look.give_way(true, false, &mut rx, &pending, &shared, 800), Some(crate::state::GiveWay::Behind), "unboosted: below pull + floor");
+    }
+
+    /// The audio side holding the pre-buffer back (`held`) raises none for a capture waiting for one.
+    #[test]
+    fn a_held_back_pre_buffer_is_never_raised_for_a_waiting_capture() {
+        let (f, _) = fill(1024, 8192);
+        assert!(capture_prebuffer(&f, true, false, crate::state::FIRST_PAUSE, 832).is_some());
+        assert_eq!(capture_prebuffer(&f, true, true, crate::state::FIRST_PAUSE, 832), None);
     }
 }

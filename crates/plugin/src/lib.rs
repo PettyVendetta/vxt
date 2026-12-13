@@ -561,6 +561,12 @@ impl Plugin for VxtEmulator {
         // start of this block. Nothing is dropped here: the relay keeps what the engine refuses.
         let to_engine = ENGINE_RATE / self.sample_rate;
         self.prepare_clock(context.transport(), buffer.samples(), t0);
+        // The pre-buffer stays back while the transport plays or external input is in use (see
+        // `SavedState::boost_hold`): the engine then raises none for a capture, even one already waiting.
+        let held = self.hub.saved.boost_hold().is_some();
+        if let Some(a) = self.audio.as_ref() {
+            a.set_boost_held(held);
+        }
         let mut clock_sent = 0;
         #[cfg(feature = "profiling")]
         let mut events = 0u64;
@@ -593,9 +599,9 @@ impl Plugin for VxtEmulator {
             self.relay.push(0, bytes, 3);
         }
         if let Some(a) = self.audio.as_mut() {
-            // A note while a state capture's pre-buffer is queued: the engine drops the pre-buffer
-            // now, so the note is stamped at the normal fill and heard on time.
-            if self.relay.has_note_on() {
+            // A note while a state capture's pre-buffer is queued, or a held pre-buffer (see above): the
+            // engine drops the pre-buffer now, so the note is stamped at the normal fill and heard on time.
+            if self.relay.has_note_on() || held {
                 a.skip_boost();
             }
             // Taken before the flush and the render of this block; it advances the resampler's
@@ -641,11 +647,6 @@ impl Plugin for VxtEmulator {
             for _ in 0..n {
                 self.params.input_gain.smoothed.next();
             }
-        }
-        // The pre-buffer stays back while the transport plays or external input is in use (see
-        // `SavedState::boost_hold`): the engine then raises none for a capture, even one already waiting.
-        if let Some(a) = self.audio.as_ref() {
-            a.set_boost_held(self.hub.saved.boost_hold().is_some());
         }
         // Audio output: silence until the engine reports ready.
         match (ready, self.audio.as_mut()) {

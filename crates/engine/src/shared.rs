@@ -112,8 +112,9 @@ pub(crate) struct Shared {
     /// What of `fill_live` is queued ahead for a state capture's pause, not for underruns: zero
     /// but for about a second around a capture that needed it.
     pub fill_boost: AtomicUsize,
-    /// Set by the audio side while it holds the pre-buffer back (see `AudioPort::set_boost_held`):
-    /// no capture waiting for one is answered otherwise, and none is raised.
+    /// Set by the audio side while it holds the pre-buffer back (see `AudioPort::set_boost_held`).
+    /// While set, the worker raises no pre-buffer for a capture and answers a capture waiting for one
+    /// `Behind`.
     pub boost_held: AtomicBool,
     /// Times the audio side skipped boosted audio (see `AudioPort::skip_boost`), counted up by it.
     pub boost_skips: AtomicU64,

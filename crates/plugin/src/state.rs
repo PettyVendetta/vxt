@@ -22,7 +22,9 @@
 //!   [`INPUT_QUIET`] of processed audio) holds the pre-buffer back the same way, since a raised one
 //!   would stamp the host's clock, notes and input late. A host whose transport runs all the time (VCV
 //!   Rack's VCV Host, a DAW looping while the user tweaks a patch) gets its state saved whenever the
-//!   audio queued covers the pause, and otherwise once the transport stops. Without either hold, the engine
+//!   audio queued covers the pause, one host callback's pull and the capture floor (no pre-buffer is
+//!   raised for it), and otherwise once the transport stops. The same holds for input, which counts
+//!   from [`INPUT_FLOOR`] (about -60 dBFS) up. Without either hold, the engine
 //!   keeps the host from running dry through the pause: it first queues enough audio for the pause
 //!   it expects (up to [`vxt_engine::PREBUFFER`] frames more than its fill, none at a large BUFFER
 //!   setting), so a note sent in that short window is heard up to about 100 ms late, never cut; and
@@ -86,6 +88,9 @@ pub const NOTE_QUIET: Duration = Duration::from_secs(2);
 /// release or an effect tail that dies away is still sound, and a capture that pauses the engine
 /// would cut it.
 pub const SOUND_QUIET: Duration = Duration::from_millis(300);
+/// The peak of external input that counts as in use: about -60 dBFS. Quieter input (a noise floor
+/// of an interface with its gain up) does not hold the pre-buffer back.
+pub const INPUT_FLOOR: f32 = 1e-3;
 /// External input counts as in use for this much processed audio after its last block that was not
 /// silent: while it does, a capture may not raise the engine's pre-buffer (see
 /// [`SavedState::boost_hold`]).
@@ -612,14 +617,17 @@ impl SavedState {
         reason = "a block is far below 2^52 frames, and a non-positive rate adds nothing"
     )]
     pub fn note_block(&self, playing: bool, frames: usize, rate: f64, at: Instant) {
-        // A transport that stopped ends the wait a held capture left: the next capture is asked at once.
-        if self.transport_playing.swap(playing, Ordering::Relaxed) && !playing {
-            self.forget_behind();
-        }
+        let held = self.boost_hold().is_some();
+        self.transport_playing.store(playing, Ordering::Relaxed);
         self.last_block.store(ns_since_epoch(at).saturating_add(1), Ordering::Relaxed);
         if rate > 0.0 {
             let ns = (frames as f64 * 1e9 / rate).round() as u64;
             self.processed.fetch_add(ns, Ordering::Relaxed);
+        }
+        // The hold ending (the transport stopped with no input in use, or the input went quiet) ends the
+        // wait a held capture left: the next capture is asked at once. A stop while the hold runs on does not.
+        if held && self.boost_hold().is_none() {
+            self.forget_behind();
         }
     }
 
@@ -667,7 +675,7 @@ impl SavedState {
     }
 
     /// What made the engine behind may have changed (a new engine, a BUFFER choice or floor, a
-    /// host load, the transport stopping after holding a capture back), or a new change waits to be
+    /// host load, the hold ending after it kept a capture back: see [`SavedState::note_block`]), or a new change waits to be
     /// captured: the next capture is asked for without the wait [`BEHIND_RETRY`] set, and counts
     /// from the first wait again. Lock-free: the audio thread calls it for a new floor.
     pub(crate) fn forget_behind(&self) {
@@ -854,7 +862,7 @@ impl SavedState {
     }
 
     /// What holds the engine's pre-buffer back, if anything: the host's transport plays in the last
-    /// block (`"transport"`), or external input that is not silent came in the last [`INPUT_QUIET`]
+    /// block (`"transport"`), or external input at or over [`INPUT_FLOOR`] came in the last [`INPUT_QUIET`]
     /// of processed audio (`"input"`). A capture asked while this holds is run only if the audio
     /// queued already covers its pause, and the engine raises nothing for it: the pre-buffer would
     /// stamp the notes and the input late. Atomics only.
@@ -870,9 +878,9 @@ impl SavedState {
     }
 
     /// Note the peak level of a block of external input that was fed to the engine: a peak at or
-    /// over [`SOUND_FLOOR`] is input in use (so is one whose peak is not a number). Atomics only.
+    /// over [`INPUT_FLOOR`] is input in use (so is one whose peak is not a number). Atomics only.
     pub fn note_input(&self, peak: f32) {
-        if peak >= SOUND_FLOOR || peak.is_nan() {
+        if peak >= INPUT_FLOOR || peak.is_nan() {
             self.last_input.store(self.processed_stamp(), Ordering::Relaxed);
         }
     }
@@ -1095,20 +1103,25 @@ impl Hub {
     /// Ask the running engine for a fresh delta within `timeout` and keep it as the newest, with the
     /// work copy read from the same capture (see `work_copy`). Blocks for up to `timeout`, so only
     /// the refresher and the flush helper call it, never a host callback.
-    pub(crate) fn take_delta(&self, timeout: Duration) -> Refresh {
+    ///
+    /// Also returns the hold (see `SavedState::boost_hold`) the capture was asked under: `None` when it
+    /// may raise the pre-buffer.
+    pub(crate) fn take_delta(&self, timeout: Duration) -> (Refresh, Option<&'static str>) {
         // Read before the requester: a reset or a load after it keeps its work copy and its delta.
         let epoch = self.work.epoch();
         #[cfg(test)]
         if let Some(delta) = SavedState::lock(&self.saved.stand_in).clone() {
-            return self.take_delta_from(epoch, self.generation(), || Ok((delta, StateTiming::default(), None)));
+            let outcome = self.take_delta_from(epoch, self.generation(), || Ok((delta, StateTiming::default(), None)));
+            return (outcome, None);
         }
         let Some((requester, generation)) = self.ready_requester() else {
-            return Refresh::NotReady;
+            return (Refresh::NotReady, None);
         };
         // A capture while the transport plays or input is in use may not raise the pre-buffer: the
         // engine runs it only if the audio queued already covers its pause (see `boost_hold`).
-        let boost = self.saved.boost_hold().is_none();
-        self.take_delta_from(epoch, generation, || requester.request_work_with_boost(timeout, boost))
+        let held = self.saved.boost_hold();
+        let outcome = self.take_delta_from(epoch, generation, || requester.request_work_with_boost(timeout, held.is_none()));
+        (outcome, held)
     }
 
     /// [`Hub::take_delta`] from the `capture` of the ready engine of `generation`, requested at the
@@ -1203,10 +1216,9 @@ impl Hub {
         let before = usage::process_usage().unwrap_or_default();
         #[cfg(feature = "profiling")]
         let started = Instant::now();
-        // Read before the capture: why it may not raise the pre-buffer, if it may not (profiling only).
-        #[cfg(feature = "profiling")]
-        let held = self.saved.boost_hold();
-        let outcome = self.take_delta(REFRESH_TIMEOUT);
+        let (outcome, held) = self.take_delta(REFRESH_TIMEOUT);
+        #[cfg(not(feature = "profiling"))]
+        let _ = held;
         #[cfg(feature = "profiling")]
         let wall = started.elapsed();
         #[cfg(feature = "profiling")]
@@ -1766,10 +1778,10 @@ mod tests {
         render(&saved, false, BLOCK, 0.0);
         assert_eq!(saved.boost_hold(), None, "stopped");
 
-        saved.note_input(SOUND_FLOOR / 2.0);
-        assert_eq!(saved.boost_hold(), None, "silent input holds nothing");
-        saved.note_input(0.5);
-        assert_eq!(saved.boost_hold(), Some("input"), "input that is not silent");
+        saved.note_input(INPUT_FLOOR / 2.0);
+        assert_eq!(saved.boost_hold(), None, "input under the threshold holds nothing");
+        saved.note_input(INPUT_FLOOR);
+        assert_eq!(saved.boost_hold(), Some("input"), "input at the threshold");
         render(&saved, false, INPUT_QUIET.saturating_sub(BLOCK), 0.0);
         assert_eq!(saved.boost_hold(), Some("input"), "less than a second of processed audio since");
         render(&saved, false, BLOCK, 0.0);
@@ -1792,6 +1804,25 @@ mod tests {
         assert!(saved.behind_holds(t0 + BEHIND_RETRY[0] / 2), "the first wait runs");
         render(&saved, false, BLOCK, 0.0);
         assert!(!saved.behind_holds(t0 + BEHIND_RETRY[0] / 2), "the transport stopped: asked again at once");
+    }
+
+    /// The back-off a held capture left ends when the hold ends (the transport stops with no input in
+    /// use, or the input goes quiet with the transport stopped), not at every stop of the transport.
+    #[test]
+    fn the_back_off_ends_when_the_hold_ends_not_at_every_stop() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Patch);
+        let t0 = Instant::now() + SETTLE;
+        saved.note_input(0.5);
+        render(&saved, false, BLOCK, 0.0);
+        saved.refresh_ended(Refresh::Behind, Change::Patch.bit(), t0);
+        render(&saved, true, BLOCK, 0.0);
+        render(&saved, false, BLOCK, 0.0);
+        assert_eq!(saved.boost_hold(), Some("input"), "the transport stopped, the input still holds");
+        assert!(saved.behind_holds(t0 + BEHIND_RETRY[0] / 2), "no reset while the hold runs");
+        render(&saved, false, INPUT_QUIET, 0.0);
+        assert_eq!(saved.boost_hold(), None, "the input went quiet");
+        assert!(!saved.behind_holds(t0 + BEHIND_RETRY[0] / 2), "the hold ended: asked again at once");
     }
 
     /// Process `audio` in 10 ms blocks (480 frames at 48 kHz), each with the output swing `swing`
