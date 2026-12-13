@@ -169,7 +169,8 @@ impl HostResampler {
 
     /// Engine frames to add to `port.consumed() + port.target_fill()` when stamping MIDI, so that a
     /// stamp lands on the audio the host is hearing. Call once per block, before `render`, with the
-    /// port's `consumed()`.
+    /// port's `consumed() - skipped()`: the frames it handed out. A skip (see `AudioPort::skip_boost`)
+    /// drops frames the host never hears, so they are not counted here.
     ///
     /// `consumed()` counts the engine frames the converter has popped, in whole calls, and the
     /// converter returns its output in whole calls (sometimes none). So `consumed()` moves in bursts.

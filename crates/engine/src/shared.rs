@@ -112,6 +112,15 @@ pub(crate) struct Shared {
     /// What of `fill_live` is queued ahead for a state capture's pause, not for underruns: zero
     /// but for about a second around a capture that needed it.
     pub fill_boost: AtomicUsize,
+    /// Times the audio side skipped boosted audio (see `AudioPort::skip_boost`), counted up by it.
+    pub boost_skips: AtomicU64,
+    /// The `boost_skips` value the worker has acted on: stored by the worker once it has published
+    /// `fill_live` and `fill_boost` without the boost. Until it matches `boost_skips`, the audio side
+    /// stamps MIDI at the fill that is left after the skip (see `AudioPort::target_fill`).
+    pub boost_skips_done: AtomicU64,
+    /// Engine frames the audio side skipped in all, as a statistic. The frames it did hand out are
+    /// `consumed` less this.
+    pub skipped_frames: AtomicU64,
     /// The most engine frames the audio side takes in one host callback (a block, converted, and
     /// what the rate converter pulls ahead), as the plugin knows it. A capture keeps at least this,
     /// and at least the fill target, queued throughout its pause.
@@ -203,6 +212,9 @@ impl Shared {
             fill_setting: AtomicUsize::new(fill),
             fill_live: AtomicUsize::new(fill),
             fill_boost: AtomicUsize::new(0),
+            boost_skips: AtomicU64::new(0),
+            boost_skips_done: AtomicU64::new(0),
+            skipped_frames: AtomicU64::new(0),
             host_pull: AtomicUsize::new(DEFAULT_HOST_PULL),
             state_buffer: Mutex::new(None),
             delta_threads: DeltaThreads::default(),

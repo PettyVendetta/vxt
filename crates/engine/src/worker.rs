@@ -609,6 +609,13 @@ impl FillControl {
         self.paused = Pause::Short;
     }
 
+    /// The audio side skipped the pre-buffer (see `AudioPort::skip_boost`): it is dropped at once,
+    /// not taken back over the usual steps, so the notes played meanwhile are on time.
+    fn drop_boost(&mut self, now: Instant) {
+        self.boost = 0;
+        self.last_boost_step = now;
+    }
+
     /// The fill the worker keeps now: the target and the pre-buffer, within the ring.
     fn goal(&self) -> usize {
         (self.target + self.boost).min(self.max)
@@ -1106,10 +1113,21 @@ fn play(
             fill.capture_paused();
         }
         fill.step(lacked, prerolled && !warming, held, now);
+        // A note the audio side skipped the pre-buffer for (see `AudioPort::skip_boost`) takes the
+        // pre-buffer away at once, and a capture still waiting for it gives way.
+        let skips = shared.boost_skips.load(Ordering::Acquire);
+        let skipped = skips != shared.boost_skips_done.load(Ordering::Relaxed);
+        if skipped {
+            fill.drop_boost(now);
+            state::yield_waiting(&state, &mut captures);
+        }
         let wanted = capture_prebuffer(&fill, captures.is_waiting(), captures.expected_pause(), pull);
         fill.prebuffer(wanted, now);
         shared.fill_live.store(fill.goal(), Ordering::Relaxed);
         shared.fill_boost.store(fill.goal() - fill.target, Ordering::Relaxed);
+        if skipped {
+            shared.boost_skips_done.store(skips, Ordering::Release);
+        }
         let target = fill.goal();
         let goal = if prerolled { target } else { ring.preroll.max(target) };
         if ring.capacity - frames.slots() >= goal {
@@ -2238,6 +2256,19 @@ mod tests {
         let (mut small, t1) = fill(1024, 4096);
         small.prebuffer(Some(PREBUFFER), t1);
         assert_eq!(small.goal(), 4096);
+    }
+
+    /// A skip of the pre-buffer (`AudioPort::skip_boost`) drops it at once: the goal is the target,
+    /// with no step back to it.
+    #[test]
+    fn dropping_the_boost_takes_the_goal_to_the_target_at_once() {
+        let t0 = Instant::now();
+        let mut f = FillControl::new(1024, 22_050, t0);
+        f.prebuffer(Some(4000), t0);
+        assert_eq!(f.goal(), 1024 + 4000);
+        f.drop_boost(t0 + Duration::from_millis(1));
+        assert_eq!(f.goal(), f.target, "no boost left");
+        assert_eq!(f.boost, 0);
     }
 
     /// A capture's pre-buffer is sized to its pause: the expected pause, one host callback and the

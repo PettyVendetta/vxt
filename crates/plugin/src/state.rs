@@ -1342,7 +1342,7 @@ fn engine_line(prev: &vxt_engine::Stats, now: &vxt_engine::Stats, wall: Duration
     let block = now.jit_block_steps.saturating_sub(prev.jit_block_steps);
     let fallback = now.jit_fallback_steps.saturating_sub(prev.jit_fallback_steps);
     format!(
-        "t={:.3} engine speed={:.2}x busy={:.0}% run_mhz={:.0} interp={:.1}% skip={:.1}% jit_compiled=+{} total={} underrun_frames=+{} produced=+{} dsp_interp=+{} dsp_native=+{} dsp_compiles=+{} dsp_failed=+{}",
+        "t={:.3} engine speed={:.2}x busy={:.0}% run_mhz={:.0} interp={:.1}% skip={:.1}% jit_compiled=+{} total={} underrun_frames=+{} skipped_frames=+{} produced=+{} dsp_interp=+{} dsp_native=+{} dsp_compiles=+{} dsp_failed=+{}",
         wall_secs(),
         cycles / wall / 240e6,
         busy / wall * 100.0,
@@ -1352,6 +1352,7 @@ fn engine_line(prev: &vxt_engine::Stats, now: &vxt_engine::Stats, wall: Duration
         now.jit_compiled.saturating_sub(prev.jit_compiled),
         now.jit_compiled,
         now.underrun_frames.saturating_sub(prev.underrun_frames),
+        now.skipped_frames.saturating_sub(prev.skipped_frames),
         now.produced_frames.saturating_sub(prev.produced_frames),
         now.dsp_interpreted.saturating_sub(prev.dsp_interpreted),
         now.dsp_native.saturating_sub(prev.dsp_native),

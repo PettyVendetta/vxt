@@ -531,6 +531,7 @@ impl Plugin for VxtEmulator {
         clippy::cast_sign_loss,
         reason = "a host event time is a non-negative sample offset"
     )]
+    #[allow(clippy::too_many_lines, reason = "the host's block callback runs its steps in one order; splitting it would hide that order")]
     fn process(
         &mut self,
         buffer: &mut Buffer,
@@ -585,9 +586,15 @@ impl Plugin for VxtEmulator {
             self.relay.push(0, bytes, 3);
         }
         if let Some(a) = self.audio.as_mut() {
+            // A note while a state capture's pre-buffer is queued: the engine drops the pre-buffer
+            // now, so the note is stamped at the normal fill and heard on time.
+            if self.relay.has_note_on() {
+                a.skip_boost();
+            }
             // Taken before the flush and the render of this block; it advances the resampler's
-            // stamp state, so it runs once per block.
-            let lead = self.resampler.as_mut().map_or(0, |r| r.stamp_lead(a.consumed()));
+            // stamp state, so it runs once per block. Skipped frames were never heard, so they are
+            // left out: passing `consumed()` would add each skip to the lead for good.
+            let lead = self.resampler.as_mut().map_or(0, |r| r.stamp_lead(a.consumed() - a.skipped()));
             self.relay.flush(a, lead);
         }
 

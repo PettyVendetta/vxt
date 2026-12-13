@@ -463,6 +463,15 @@ pub(crate) fn serve(
     }
 }
 
+/// A note came while a request waited for its pre-buffer. The audio side dropped that pre-buffer so
+/// the note is heard on time (see `AudioPort::skip_boost`), so the waiting request is answered
+/// [`Reply::Yielded`] and the plugin asks again later. Does nothing when none waits.
+pub(crate) fn yield_waiting(queue: &StateQueue<'_>, captures: &mut Captures) {
+    if let Some((request, _)) = captures.waiting.take() {
+        answer(queue, &request.reply, Reply::Yielded(request.buffer));
+    }
+}
+
 /// Answer `request` with the machine's state, unless `give_way` says otherwise first.
 fn capture(
     m: &mut Machine,
@@ -981,6 +990,29 @@ mod tests {
         let (reply, _) = serve_one(soon, &mut captures, &mut |_| Some(GiveWay::Behind));
         assert!(matches!(reply, Some(Reply::Behind(_))));
         assert!(!captures.take_paused(), "low before it began: no pause");
+    }
+
+    /// A note yields a request waiting for its pre-buffer: `yield_waiting` answers it `Yielded` and
+    /// captures nothing; with none waiting it does nothing.
+    #[test]
+    fn a_note_yields_a_request_waiting_for_its_pre_buffer() {
+        let (tx, rx) = mpsc::channel();
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        let mut card = CardSlot::new(None);
+        let (spare, threads, parked) = (Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked };
+        let (reply, answer) = mpsc::channel();
+        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: Instant::now() + Duration::from_secs(5) }).expect("queued");
+        let mut captures = Captures::default();
+        serve(&mut m, &queue, &mut card, false, &mut captures, &mut |_| false, &mut |_| None);
+        assert!(captures.is_waiting(), "not ahead: it waits");
+        assert!(answer.try_recv().is_err(), "no reply while it waits");
+        yield_waiting(&queue, &mut captures);
+        assert!(!captures.is_waiting());
+        assert!(matches!(answer.try_recv(), Ok(Reply::Yielded(_))), "answered Yielded");
+        assert!(!captures.take_paused(), "no capture ran");
+        yield_waiting(&queue, &mut captures);
+        assert!(answer.try_recv().is_err(), "none waiting: nothing to answer");
     }
 
     /// A capture that gave way after running longer than its expected pause measured a longer one:

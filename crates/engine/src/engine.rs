@@ -243,6 +243,9 @@ pub struct Stats {
     pub underrun_calls: u64,
     /// Frames the audio side filled with silence.
     pub underrun_frames: u64,
+    /// Engine frames the audio side skipped: the pre-buffer of a state capture, dropped for a note
+    /// (see `AudioPort::skip_boost`). Not heard; `consumed` counts them, and they are not underruns.
+    pub skipped_frames: u64,
     /// Stereo frames the worker has produced.
     pub produced_frames: u64,
     /// MIDI sends refused because the queue was full (attempts; the plugin retries them).
@@ -472,6 +475,7 @@ impl EngineHandle {
         Stats {
             underrun_calls: self.shared.underrun_calls.load(Ordering::Relaxed),
             underrun_frames: self.shared.underrun_frames.load(Ordering::Relaxed),
+            skipped_frames: self.shared.skipped_frames.load(Ordering::Relaxed),
             produced_frames: self.shared.produced_frames.load(Ordering::Relaxed),
             dropped_midi: self.shared.dropped_midi.load(Ordering::Relaxed),
             dropped_frames: self.shared.dropped_frames.load(Ordering::Relaxed),
