@@ -389,9 +389,16 @@ and `poc --jit` keeps the synchronous path.
   Region formation runs on the calling thread, and the point of this mode is to keep compiles off it.
 * **Warm-up.** `engine::warm::precompile` calls `lookup` for every entry point of the warm list.
   With the worker that only queues the compiles, so warm-up returns at once and the blocks are
-  installed as the workers finish them, while audio plays. (The alternative, waiting for the queue
-  to drain before the engine reports ready, is 2 s instead of 0.3 s and was not better for dropouts
-  under load; see *Measurements*.)
+  installed as the workers finish them, while audio plays. (Waiting for the queue to drain before
+  the engine reports ready took 2 s instead of 0.3 s and was not better for dropouts under load; see
+  *Measurements*.)
+  The exception is a full compile: when compile jobs are still queued after `CACHE_WAIT` (2 s) and
+  they make up at least half of the warm list, and the code cache is writable, the start waits
+  silently, reporting `Status::Compiling { percent }`, until the queue drains, 5 s pass with no job
+  finished, 120 s pass in all, or the start is stopped. The wait is limited to this case on
+  purpose: a partial compile, or a start without a writable cache, keeps the return at once and the
+  install while audio plays. A cache that cannot be written never fills, so it would make every
+  start wait.
   The learned list (`{hash}-v{SNAPSHOT_VERSION}-jit-learned.keys` in the cache directory) holds the
   entry points the live JIT compiled in earlier sessions, such as program changes in the user's own
   sounds, which the scripted session does not reach. The worker saves it every 60 s while playing
@@ -503,7 +510,8 @@ file once at start, after the JIT is set up for play (`engine::worker::attach_co
   the file; a `.new` with another key's header is removed.
 * **Failure.** Failures are silent. A file that cannot be read gives an empty cache. One that cannot
   be locked gives a read-only cache. An I/O error while the file is read gives a read-only session
-  that truncates nothing. The JIT then compiles as it would without a cache.
+  that truncates nothing. The JIT then compiles as it would without a cache, and the start does not
+  wait for the compile queue (see *Warm-up*), since only a writable cache fills.
 * **Deleting.** The `.code`, `.lock`, `.new` and `.new.tmp` files of the cache folder are safe to
   delete. The next start compiles again and writes a new file. Delete them when no instance is
   open: on Windows a file that an instance has mapped cannot be deleted until it closes.

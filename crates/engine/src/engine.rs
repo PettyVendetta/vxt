@@ -212,6 +212,8 @@ pub enum Status {
     Booting { percent: f32 },
     /// Reading the cached boot snapshot for this package.
     LoadingSnapshot,
+    /// Compiling the warm-up blocks the code cache did not hold; `percent` of them done. Only on a full compile.
+    Compiling { percent: f32 },
     /// Producing audio. `from_cache` tells whether a snapshot was loaded instead of booting.
     Ready { from_cache: bool, elapsed: Duration },
     /// Startup or a worker error. The engine produces no audio after this.

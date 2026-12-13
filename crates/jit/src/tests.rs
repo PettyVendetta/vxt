@@ -9,7 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sh4::{Bus, Cpu, RamRegion, cpu::sr};
 
@@ -2672,6 +2672,42 @@ fn wait_installs_returns_when_saved_blocks_are_in() {
     assert_eq!(jit.warm_installs_in_flight(), 0);
     assert!(jit.stats.cache_installs > 0, "blocks were installed from the cache");
     assert_eq!(jit.stats.cache_installs, jit.stats.async_installs);
+}
+
+#[test]
+fn drain_for_installs_compiled_blocks() {
+    const STEPS: u64 = 3_000;
+    let file = CacheFile::new("drain");
+    let program = [(0x1_0000, alu_loop_program())];
+    let (_, _, _, first) = run_cached(&program, STEPS, &file, 1, false);
+    let keys = first.block_keys();
+    assert!(!keys.is_empty(), "the first run compiled blocks");
+    drop(first);
+    let (_, bus) = start_state(&program, &|_, _: &mut TestBus| {});
+    let mut host = TestHost { bus, advances: Vec::new() };
+    let mut jit = Jit::new().expect("cranelift host");
+    jit.set_async(true).expect("compile worker");
+    jit.set_hot_after(1);
+    for (pc, key) in keys {
+        let _ = jit.lookup(&mut host.bus, pc, key);
+    }
+    let start = Instant::now();
+    while jit.drain_for(&mut host.bus, Duration::from_millis(100)) > 0 {
+        assert!(start.elapsed() < Duration::from_secs(10), "the compiles did not finish");
+    }
+    assert_eq!(jit.pending_jobs(), 0);
+    assert!(jit.stats.async_installs > 0, "blocks were compiled and installed");
+}
+
+#[test]
+fn drain_for_returns_at_once_when_idle() {
+    let (_, bus) = start_state(&[(0x1_0000, alu_loop_program())], &|_, _: &mut TestBus| {});
+    let mut host = TestHost { bus, advances: Vec::new() };
+    let mut jit = Jit::new().expect("cranelift host");
+    jit.set_async(true).expect("compile worker");
+    let t = Instant::now();
+    assert_eq!(jit.drain_for(&mut host.bus, Duration::from_secs(1)), 0);
+    assert!(t.elapsed() < Duration::from_millis(100));
 }
 
 /// Dropping the JIT with compiles queued, each one to be saved, returns: the worker stops and drops its
