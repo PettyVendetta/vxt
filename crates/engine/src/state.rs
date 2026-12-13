@@ -261,6 +261,10 @@ impl Captures {
 
     /// The pause a capture is admitted for: an unboosted one, before any was measured, is sized for
     /// `UNBOOSTED_FIRST_PAUSE`; the rest use `expected_pause`.
+    /// After a slow unboosted give-way the estimate stays raised: it lowers only through its cap, which
+    /// moves when a capture completes with a shorter measured pause, and with the estimate this high an
+    /// unboosted capture is not admitted to lower it. So in practice no further unboosted capture runs
+    /// until the transport stops or the engine restarts; boosted captures are unaffected.
     pub(crate) fn expected_pause_for(&self, boost: bool) -> Duration {
         if boost {
             return self.expected_pause();

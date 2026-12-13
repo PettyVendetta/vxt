@@ -1689,13 +1689,17 @@ fn capture_prebuffer(fill: &FillControl, waiting: bool, held: bool, pause: Durat
 
 /// The pull a capture keeps queued (see `capture_floor`): the host's for a boosted one; for an
 /// unboosted one, at least the least fill the plugin keeps (`fill_floor`), so the margin the plugin
-/// adds for a late engine thread is kept too. Zero (not known) stays zero.
+/// adds for a late engine thread is kept too. Zero while either is not known: an unboosted capture
+/// is then refused (see `capture_possible`) until the plugin has pushed its floor.
 fn pull_for(shared: &Shared, boost: bool) -> usize {
     let host = shared.host_pull.load(Ordering::Relaxed);
-    if boost || host == 0 {
+    let least = shared.fill_floor.load(Ordering::Relaxed);
+    if boost {
         host
+    } else if host == 0 || least == 0 {
+        0
     } else {
-        host.max(shared.fill_floor.load(Ordering::Relaxed))
+        host.max(least)
     }
 }
 
@@ -2788,6 +2792,7 @@ mod tests {
         let pending = VecDeque::new();
         let pause = Duration::from_millis(30);
         shared.host_pull.store(832, Ordering::Relaxed);
+        shared.fill_floor.store(832, Ordering::Relaxed);
         let mut look = CaptureLook::new(0, pause, 4096, 0);
         assert_eq!(look.give_way(true, false, &mut rx, &pending, &shared, 3000), None, "unboosted: above pull + floor");
         let mut look = CaptureLook::new(0, pause, 4096, 0);
@@ -2813,6 +2818,7 @@ mod tests {
         let pending = VecDeque::new();
         let pause = Duration::from_millis(30);
         shared.host_pull.store(832, Ordering::Relaxed);
+        shared.fill_floor.store(832, Ordering::Relaxed);
         // target 2048 grown from base 1024: the margin is 1024, the floor 832 + 1024 + 88 = 1944.
         let mut look = CaptureLook::new(0, pause, 2048, 1024);
         assert_eq!(look.give_way(true, false, &mut rx, &pending, &shared, 1900), Some(crate::state::GiveWay::Behind), "below the floor");
@@ -2875,5 +2881,18 @@ mod tests {
         let estimate = crate::state::UNBOOSTED_FIRST_PAUSE;
         assert!(capture_ahead(&normal, 4096, estimate, 1377, false), "512-frame blocks: it runs");
         assert!(!capture_ahead(&normal, 4096, estimate, 2970, false), "about 2,048-frame blocks: Behind");
+    }
+
+    /// Until the plugin has pushed its least fill, no unboosted capture is admitted: its pull is zero
+    /// (so `capture_possible` refuses it), while a boosted one keeps the host's pull as before.
+    #[test]
+    fn an_unknown_least_fill_admits_no_unboosted_capture() {
+        let shared = Shared::new(0, 4096);
+        shared.host_pull.store(832, Ordering::Relaxed);
+        assert_eq!(pull_for(&shared, false), 0, "unboosted, the least fill not known: refused");
+        assert_eq!(pull_for(&shared, true), 832, "boosted: the host's pull");
+        let (normal, _) = fill(4096, 8192);
+        let estimate = crate::state::UNBOOSTED_FIRST_PAUSE;
+        assert!(!capture_ahead(&normal, 4096, estimate, pull_for(&shared, false), false), "no unboosted capture");
     }
 }

@@ -23,9 +23,9 @@
 //!   a raised one would stamp the host's clock, notes and input late. Under a playing transport or
 //!   input in use, a capture runs unboosted: the audio queued must cover one host callback's pull,
 //!   the fill's margin, the capture floor and its pause, and the first pause is estimated at 30 ms
-//!   (`vxt_engine::StateRequester`). So saves during playback happen only at BUFFER Normal, and only
-//!   while the host's block leaves room: up to about 2,048 frames a block (a larger block raises the
-//!   least fill past what Normal holds). At Low and Lowest the queue never covers the pause. A host
+//!   (`vxt_engine::StateRequester`). So saves during playback happen only at BUFFER Normal only, with
+//!   host blocks up to about 1,024 frames and short pauses (around 50 ms or less); 2,048-frame blocks
+//!   are refused. At Low and Lowest the queue never covers the pause. A host
 //!   whose transport runs all the time (VCV Rack's VCV Host, a DAW looping while the user tweaks a
 //!   patch) gets its full state saved only at those settings, and otherwise once the transport stops.
 //!   The preset save still covers the patch meanwhile. A fill that underruns chronically takes no
