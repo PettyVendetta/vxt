@@ -35,7 +35,7 @@ fn main() {
 
     let hash = vxt_engine::cache::hash_file(Path::new(package)).expect("hash package");
     let snap = vxt_engine::cache::snapshot_path(Path::new(cache), &hash);
-    let mut m = Machine::load_state(&snap).unwrap_or_else(|e| panic!("no boot snapshot at {}: {e}", snap.display()));
+    let mut m = vxt_engine::cache::load_snapshot(&snap, &hash).unwrap_or_else(|e| panic!("no boot snapshot at {}: {e}", snap.display()));
     m.idle_profile = false;
     m.idle_skip = true;
     let exact = std::env::var_os("JIT_BENCH_EXACT").is_some();

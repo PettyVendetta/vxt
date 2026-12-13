@@ -493,11 +493,13 @@ file once at start, after the JIT is set up for play (`engine::worker::attach_co
   list lacks.
   Each entry also stores its steps, and a lookup matches them exactly.
   The engine also binds the key to a hash of this computer's ID and the firmware hash, so a cache
-  copied to another computer or used with other firmware is never loaded, and without a machine ID
-  no cache is used.
-* **Format.** A 32-byte header: `VXTJITC1`, the code format (`u32`), zeros, the key (`u64`). Then
-  entries, each a length (`u32`), a body and an FNV-1a checksum (`u64`). The body holds the block's
-  PC, key and steps, the code alignment, the code bytes and the relocations. The file is read
+  copied to another computer or used with other firmware is never loaded. Without a readable
+  machine ID the hash of the home folder path stands in for it.
+* **Format.** Code format 2. A 32-byte header: `VXTJITC1`, the code format (`u32`), zeros, the key (`u64`).
+  Then entries, each a length (`u32`), a body and a MAC (`u64`): the first 8 bytes of HMAC-SHA256 over
+  the body, with a key bound to this computer and the firmware (made by the engine). An entry whose MAC
+  does not hold is dropped, so a file written on another computer fails its check. The body holds the
+  block's PC, key and steps, the code alignment, the code bytes and the relocations. The file is read
   through a memory map.
 * **One writer.** The process that takes the exclusive lock on `.lock` is the only writer. Any other
   open reads the file and writes nothing. The lock is held for the cache's life.
@@ -519,8 +521,21 @@ file once at start, after the JIT is set up for play (`engine::worker::attach_co
   delete. The next start compiles again and writes a new file. Delete them when no instance is
   open: on Windows a file that an instance has mapped cannot be deleted until it closes.
 
+**Keys.** The code cache entries are signed with an HMAC, and the boot snapshots are encrypted with
+XChaCha20-Poly1305. Both keys are bound to this computer and to the firmware. Without a machine ID, the
+binding is the host name and a per-install secret (`install-key`, in the app-support folder beside the
+cache folder, 0600).
+
+**Boot snapshots** (`<hash>[-vc1|-vc2]-v<snapshot version>-sealed.snap`) are encrypted with
+XChaCha20-Poly1305 (`engine::sealed`, magic `VXTSEAL1`). The file name is bound as associated data, so a
+renamed file does not open. A copied snapshot fails to open, and the engine boots the package instead.
+The first start after the update seals an older build's plain snapshot (`-v<snapshot version>.snap`) in
+place, with no extra boot: the same bytes are sealed, and the plain file is removed. Saved projects are
+unaffected: their deltas are made against the decrypted snapshot, which is the same on every computer.
+
 Tests: `cargo test -p sh4-jit code_cache:: saved::` (format, torn tails, compaction, the cap, the
-key and layout list); `cargo test -p vxt-engine --lib cache::` (paths and stale files).
+key and layout list); `cargo test -p vxt-engine --lib cache:: sealed:: machine_id::` (paths, stale files,
+adoption, sealing and keys).
 
 ## Host interface
 

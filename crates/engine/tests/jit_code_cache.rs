@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use machine::Machine;
 use machine::dsp::{CPU_HZ, DspEngine};
-use sh4_jit::code_cache::{CodeCache, code_key};
+use sh4_jit::code_cache::{CodeCache, MacKey, code_key};
 use vxt_engine::{AudioPort, Config, Engine, EngineHandle, Stats, Status};
 
 /// The tests share the CPU and time real starts, so they run one at a time.
@@ -266,8 +266,8 @@ fn second_start_installs_from_the_cache() {
 
 /// The machine at the play screen, with the asynchronous JIT (its blocks compile on the worker), as the
 /// engine runs it. `cache`, when given, is attached to the JIT (see `Jit::attach_code_cache`).
-fn machine(snap: &Path, cache: Option<&Path>) -> Machine {
-    let mut m = Machine::load_state(snap).expect("load snapshot");
+fn machine(snap: &Path, hash: &str, cache: Option<&Path>) -> Machine {
+    let mut m = vxt_engine::cache::load_snapshot(snap, hash).expect("load snapshot");
     m.idle_skip = true;
     m.idle_profile = false;
     m.enable_jit().expect("JIT");
@@ -281,7 +281,7 @@ fn machine(snap: &Path, cache: Option<&Path>) -> Machine {
         let block_timing = m.block_timing();
         let key = code_key(block_timing).expect("code key");
         let jit = m.jit.as_deref_mut().expect("JIT");
-        jit.attach_code_cache(CodeCache::open(path, key, block_timing));
+        jit.attach_code_cache(CodeCache::open(path, key, block_timing, MacKey([7; 32])));
     }
     m
 }
@@ -314,7 +314,7 @@ fn cached_code_renders_the_same_audio() {
     let dir = scratch.path();
     let hash = vxt_engine::cache::hash_file(&zip).expect("hash package");
     let snap = vxt_engine::cache::snapshot_path(dir, &hash);
-    if !snap.is_file() {
+    if vxt_engine::cache::load_snapshot(&snap, &hash).is_err() {
         // The cache folder has no boot snapshot for this package yet: boot it in the scratch folder.
         let engine = Engine::start(Config::new(&zip, dir)).expect("spawn engine");
         let status = engine.wait_ready(Duration::from_hours(1));
@@ -324,15 +324,15 @@ fn cached_code_renders_the_same_audio() {
     let code = dir.join("audio.code");
 
     // A: compiled on the worker, no cache.
-    let a = render(&mut machine(&snap, None));
+    let a = render(&mut machine(&snap, &hash, None));
 
     // B1: the same run, saving its blocks to the code file.
-    let b1 = render(&mut machine(&snap, Some(&code)));
+    let b1 = render(&mut machine(&snap, &hash, Some(&code)));
     assert!(code.is_file(), "the first cached run writes the code file");
     assert_eq!(a.len(), b1.len());
 
     // B: the same run again, installing its blocks from the code file.
-    let mut m = machine(&snap, Some(&code));
+    let mut m = machine(&snap, &hash, Some(&code));
     let b = render(&mut m);
     let installs = m.jit.as_deref().expect("JIT").stats.cache_installs;
 

@@ -112,38 +112,61 @@ pub(crate) fn run(
             .with_context(|| format!("hashing {}", config.package.display()))?;
         fs::create_dir_all(&config.cache_dir)
             .with_context(|| format!("creating {}", config.cache_dir.display()))?;
+        // An older build's plain snapshot becomes the sealed one before anything reads the cache.
+        cache::adopt_plain_snapshot(&config.cache_dir, &hash, CardMode::VSynth);
+        if config.card != CardMode::VSynth {
+            cache::adopt_plain_snapshot(&config.cache_dir, &hash, config.card);
+        }
         let base_snap = cache::snapshot_path_for(&config.cache_dir, &hash, CardMode::VSynth);
         let snap = cache::snapshot_path_for(&config.cache_dir, &hash, config.card);
         // A saved state is rebuilt on the cached boot snapshot (booted first if the cache has none).
         // When it cannot be used, the engine starts as it would without one, and says why.
+        let mut booted: Option<Machine> = None;
         let restored = match config.restore.as_deref() {
             None => None,
             Some(delta) => {
-                if !snap.is_file() && boot_card(config, shared, stop, &base_snap, &snap)?.is_none() {
-                    return Ok(());
+                // A snapshot that does not open here (missing, an older build's plain file, or another
+                // computer's) is rebuilt first, so the saved state is not dropped for it. The machine this
+                // start boots is kept: it is the fallback when the file it wrote does not open.
+                if state::base_payload(&snap, &hash).is_err() {
+                    match boot_card(config, shared, stop, &hash, &base_snap, &snap)? {
+                        Some(m) => booted = Some(m),
+                        None => return Ok(()),
+                    }
                 }
-                Some(state::restore(delta, &hash, &snap))
+                Some(restore_saved(delta, &hash, &snap, booted.as_ref()))
             }
         };
         let (mut m, from_cache, report) = match restored {
-            Some(Ok(m)) => (m, true, RestoreReport::Restored),
+            Some(Ok(m)) => {
+                cache::remove_stale_snapshots(&config.cache_dir, &hash, config.card, &snap);
+                (m, booted.is_none(), RestoreReport::Restored)
+            }
             other => {
                 let report = match other {
                     Some(Err(reason)) => RestoreReport::Fresh(reason),
                     _ => RestoreReport::NotRequested,
                 };
-                let cached = if snap.is_file() {
-                    shared.set_status(Status::LoadingSnapshot);
-                    Machine::load_state(&snap).ok()
+                if let Some(fresh) = booted {
+                    // This start booted, so the machine is as fresh as it gets: no second boot.
+                    (fresh, false, report)
                 } else {
-                    None
-                };
-                match cached {
-                    Some(m) => (m, true, report),
-                    None => match boot_card(config, shared, stop, &base_snap, &snap)? {
-                        Some(m) => (m, false, report),
-                        None => return Ok(()),
-                    },
+                    let cached = if snap.is_file() {
+                        shared.set_status(Status::LoadingSnapshot);
+                        cache::load_snapshot(&snap, &hash).ok()
+                    } else {
+                        None
+                    };
+                    match cached {
+                        Some(m) => {
+                            cache::remove_stale_snapshots(&config.cache_dir, &hash, config.card, &snap);
+                            (m, true, report)
+                        }
+                        None => match boot_card(config, shared, stop, &hash, &base_snap, &snap)? {
+                            Some(m) => (m, false, report),
+                            None => return Ok(()),
+                        },
+                    }
                 }
             }
         };
@@ -187,7 +210,7 @@ pub(crate) fn run(
         };
         let state_queue = StateQueue {
             rx: inputs.state,
-            package: hash.clone(),
+            package: Arc::from(hash.as_str()),
             snap: Arc::from(snap.as_path()),
             spare: &shared.state_buffer,
             preset_spare: &shared.preset_buffer,
@@ -344,23 +367,27 @@ fn boot_card(
     config: &Config,
     shared: &Shared,
     stop: &AtomicBool,
+    hash: &str,
     base_snap: &Path,
     target_snap: &Path,
 ) -> Result<Option<Machine>> {
     if config.card == CardMode::VSynth {
-        return boot(config, shared, stop, target_snap);
+        return boot(config, shared, stop, hash, target_snap);
     }
     let mut m = if base_snap.is_file() {
         shared.set_status(Status::LoadingSnapshot);
-        match Machine::load_state(base_snap) {
-            Ok(m) => m,
-            Err(_) => match boot(config, shared, stop, base_snap)? {
+        match cache::load_snapshot(base_snap, hash) {
+            Ok(m) => {
+                cache::remove_stale_snapshots(&config.cache_dir, hash, CardMode::VSynth, base_snap);
+                m
+            }
+            Err(_) => match boot(config, shared, stop, hash, base_snap)? {
                 Some(m) => m,
                 None => return Ok(None),
             },
         }
     } else {
-        match boot(config, shared, stop, base_snap)? {
+        match boot(config, shared, stop, hash, base_snap)? {
             Some(m) => m,
             None => return Ok(None),
         }
@@ -449,16 +476,40 @@ fn boot_card(
         );
     }
 
-    let tmp = target_snap.with_extension("snap.tmp");
-    m.save_state(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, target_snap).with_context(|| format!("renaming snapshot to {}", target_snap.display()))?;
+    cache_snapshot(config, &m, hash, config.card, target_snap);
     m.set_block_timing(config.options.jit && config.options.jit_block_timing);
     Ok(Some(m))
 }
 
-/// Boot the package to the play screen and save the snapshot atomically (temp file, then rename).
+/// Rebuild a saved state on the boot snapshot at `snap`. The file is the base when it opens. When it does
+/// not, and this start booted (`booted`), the machine that was booted is the base instead: its snapshot
+/// bytes are the ones the file was written from, so the saved state still restores exactly.
+fn restore_saved(delta: &[u8], hash: &str, snap: &Path, booted: Option<&Machine>) -> Result<Machine, String> {
+    match booted {
+        Some(fresh) if state::base_payload(snap, hash).is_err() => {
+            let base = fresh
+                .snapshot_bytes()
+                .and_then(|bytes| machine::delta::snapshot_payload_from(bytes.as_slice()))
+                .map_err(|e| format!("reading the boot snapshot: {e}"))?;
+            state::restore_on(delta, hash, &base)
+        }
+        _ => state::restore(delta, hash, snap),
+    }
+}
+
+/// Write a machine's boot snapshot to `target` for `hash` and `card`, sealed (see [`cache::save_snapshot`]),
+/// which writes through a temp file of its own, then renames it. A failed write does not fail the start:
+/// the machine runs on without a cache file. After a successful write, the other snapshots of this hash
+/// and card are removed.
+fn cache_snapshot(config: &Config, m: &Machine, hash: &str, card: CardMode, target: &Path) {
+    if cache::save_snapshot(m, target, hash).is_ok() {
+        cache::remove_stale_snapshots(&config.cache_dir, hash, card, target);
+    }
+}
+
+/// Boot the package to the play screen and save the snapshot atomically (see [`cache_snapshot`]).
 /// Returns `None` if stopped first.
-fn boot(config: &Config, shared: &Shared, stop: &AtomicBool, snap: &Path) -> Result<Option<Machine>> {
+fn boot(config: &Config, shared: &Shared, stop: &AtomicBool, hash: &str, snap: &Path) -> Result<Option<Machine>> {
     let opts = &config.options;
     let pkg = vsynth_pkg::load(&config.package)
         .with_context(|| format!("loading {}", config.package.display()))?;
@@ -484,9 +535,8 @@ fn boot(config: &Config, shared: &Shared, stop: &AtomicBool, snap: &Path) -> Res
         let percent = (m.cycles as f64 / total * 100.0).min(100.0) as f32;
         shared.set_status(Status::Booting { percent });
     }
-    let tmp = snap.with_extension("snap.tmp");
-    m.save_state(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, snap).with_context(|| format!("renaming snapshot to {}", snap.display()))?;
+    // A boot is always of V-Synth 2.0, whichever card is requested: a card's boot starts from this file.
+    cache_snapshot(config, &m, hash, CardMode::VSynth, snap);
     m.set_block_timing(opts.jit && opts.jit_block_timing);
     Ok(Some(m))
 }
@@ -496,8 +546,8 @@ fn boot(config: &Config, shared: &Shared, stop: &AtomicBool, snap: &Path) -> Res
 /// machine's JIT is set up for play, so the file is never opened during play. Nothing is attached
 /// unless the option is on and the JIT compiles on its worker. Errors are silent: the JIT then
 /// compiles as it would without a cache. Other code files of this hash and card are removed when the
-/// file can be written, since their keys no longer match this build. The key is bound to this computer
-/// and the firmware, so a copied file is never loaded, and without a machine ID no cache is used.
+/// file can be written, since their keys no longer match this build. The file's key and each entry's MAC
+/// are bound to this computer and the firmware, so a file copied from elsewhere is never used.
 fn attach_code_cache(m: &mut Machine, config: &Config, hash: &str) {
     if !config.options.jit_code_cache {
         return;
@@ -507,9 +557,13 @@ fn attach_code_cache(m: &mut Machine, config: &Config, hash: &str) {
         return;
     }
     let block_timing = jit.block_timing();
-    let Some(key) = cache::code_cache_key(block_timing, hash) else { return };
+    let Some(key) = cache::code_cache_key(block_timing, hash, &config.cache_dir) else { return };
+    let Some(mac) = crate::machine_id::cache_key(crate::machine_id::KeyPurpose::CodeCache, hash, &config.cache_dir)
+    else {
+        return;
+    };
     let path = cache::code_cache_path(&config.cache_dir, hash, config.card, key);
-    let code = sh4_jit::code_cache::CodeCache::open(&path, key, block_timing);
+    let code = sh4_jit::code_cache::CodeCache::open(&path, key, block_timing, sh4_jit::code_cache::MacKey(mac));
     if code.is_writable() {
         cache::remove_stale_code_caches(&config.cache_dir, hash, config.card, &path);
     }
@@ -3526,7 +3580,7 @@ mod tests {
         m.set_jit_async(true).unwrap();
         let path = std::env::temp_dir().join(format!("vxt-fork-cache-{}.code", std::process::id()));
         let key = sh4_jit::code_cache::code_key(false).unwrap();
-        let code = sh4_jit::code_cache::CodeCache::open(&path, key, false);
+        let code = sh4_jit::code_cache::CodeCache::open(&path, key, false, sh4_jit::code_cache::MacKey([7; 32]));
         m.jit.as_deref_mut().unwrap().attach_code_cache(code);
         let mut fork = m.fork().unwrap();
         assert!(fork.jit.is_none());

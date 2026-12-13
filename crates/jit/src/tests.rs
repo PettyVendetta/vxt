@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use sh4::{Bus, Cpu, RamRegion, cpu::sr};
 
-use crate::code_cache::{CodeCache, code_key};
+use crate::code_cache::{CodeCache, MacKey, code_key};
 use crate::{Chain, Jit, JitHost, Key, MAX_BLOCK_STEPS, MAX_STEP_CYCLES, Start};
 
 /// Physical RAM of the test bus (addresses are masked with `0x00FF_FFFF`).
@@ -2537,7 +2537,7 @@ impl CacheFile {
 
     /// The cache at this file, for the code of the given timing mode.
     fn open(&self, block_timing: bool) -> CodeCache {
-        CodeCache::open(&self.0, code_key(block_timing).expect("code key"), block_timing)
+        CodeCache::open(&self.0, code_key(block_timing).expect("code key"), block_timing, MacKey([7; 32]))
     }
 
     fn len(&self) -> u64 {

@@ -17,14 +17,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use machine::Machine;
-use machine::delta;
 use machine::dsp::DspEngine;
 use machine::panel::Switch;
 use vxt_engine::disk::{AudioFile, DiskTarget};
 use vxt_engine::flow::{FlowReply, FlowRequest, FlowRunner};
 use vxt_engine::screen::ScreenText;
 use vxt_engine::synth_state;
-use vxt_engine::{AudioPort, Config, Engine, EngineHandle, Framebuffer, LoadMute, RestoreReport, StateError, Status};
+use vxt_engine::{AudioPort, CardMode, Config, Engine, EngineHandle, Framebuffer, LoadMute, RestoreReport, StateError, Status};
 
 /// CPU cycles per second of emulated time.
 const CPU_HZ: u64 = machine::dsp::CPU_HZ;
@@ -117,7 +116,7 @@ fn schedule(origin: u64, list: &[(u64, Event)]) -> VecDeque<(u64, Event)> {
 fn ensure_snapshot(zip: &Path, cache: &Path) -> PathBuf {
     let hash = vxt_engine::cache::hash_file(zip).expect("hash package");
     let snap = vxt_engine::cache::snapshot_path(cache, &hash);
-    if !snap.is_file() {
+    if vxt_engine::cache::load_snapshot(&snap, &hash).is_err() {
         let started = Instant::now();
         let engine = Engine::start(Config::new(zip, cache)).expect("spawn engine");
         let status = engine.wait_ready(Duration::from_hours(1));
@@ -157,8 +156,8 @@ fn saved_state_resumes_exactly_and_the_engine_restores_it() {
     let package = vxt_engine::cache::hash_file(&zip).expect("hash package");
 
     // Stage 1: the same machine, run twice from the same base, must agree exactly after a save.
-    let base = delta::snapshot_payload(&snap).expect("base payload");
-    let mut original = Machine::load_state(&snap).expect("load boot snapshot");
+    let base = vxt_engine::cache::snapshot_payload(&snap, &package).expect("base payload");
+    let mut original = vxt_engine::cache::load_snapshot(&snap, &package).expect("load boot snapshot");
     prepare(&mut original);
     let origin = original.cycles;
     let mut audio_original = Vec::new();
@@ -256,13 +255,30 @@ fn saved_state_resumes_exactly_and_the_engine_restores_it() {
     drop(other);
 
     let mut config = Config::new(&zip, &cache);
-    config.restore = Some(engine_delta);
+    config.restore = Some(engine_delta.clone());
     let t_start = Instant::now();
-    let mut restored_engine = Engine::start(config).expect("spawn engine");
+    let restored_engine = Engine::start(config).expect("spawn engine");
     let status = restored_engine.wait_ready(Duration::from_hours(1));
     assert!(matches!(status, Status::Ready { from_cache: true, .. }), "restored engine: {status:?}");
     eprintln!("restored engine ready in {:.2} s", t_start.elapsed().as_secs_f64());
     assert_eq!(restored_engine.restore_report(), RestoreReport::Restored);
+    drop(restored_engine);
+
+    // An older build's plain snapshot of the same boot, in its own file name, in place of the sealed one:
+    // the engine seals those exact bytes (adopts them) and the saved state still restores exactly.
+    let original = vxt_engine::cache::load_snapshot(&snap, &package).expect("load boot snapshot");
+    let original_bytes = original.snapshot_bytes().expect("snapshot bytes");
+    let plain = vxt_engine::cache::plain_snapshot_path_for(&cache, &package, CardMode::VSynth);
+    std::fs::remove_file(&snap).expect("remove the sealed snapshot");
+    original.save_state(&plain).expect("write a plain snapshot");
+    let mut config = Config::new(&zip, &cache);
+    config.restore = Some(engine_delta.clone());
+    let mut restored_engine = Engine::start(config).expect("spawn engine");
+    assert!(matches!(restored_engine.wait_ready(Duration::from_hours(1)), Status::Ready { .. }));
+    assert_eq!(restored_engine.restore_report(), RestoreReport::Restored, "a plain snapshot does not drop the saved state");
+    assert!(!plain.exists(), "the plain snapshot is adopted: its file is gone");
+    let adopted = vxt_engine::cache::load_snapshot(&snap, &package).expect("the adopted snapshot opens");
+    assert_eq!(adopted.snapshot_bytes().expect("snapshot bytes"), original_bytes, "the sealed file holds the plain file's machine");
     let mut port = restored_engine.take_audio().expect("audio port");
     play_paced(&mut port, Duration::from_secs(1));
     let final_stats = restored_engine.stats();
@@ -437,7 +453,7 @@ fn no_state_is_taken_during_a_flow_and_the_one_after_it_restores_audible() {
     let saved = live.engine.request_state(Duration::from_secs(10)).expect("a state once the flow has ended");
     drop(live);
 
-    let base = delta::snapshot_payload(&snap).expect("base payload");
+    let base = vxt_engine::cache::snapshot_payload(&snap, &package).expect("base payload");
     let m = Machine::from_delta(&base, &saved, &package).expect("decode the saved state");
     assert!(
         synth_state::user_samples(&m.board.sdram).iter().any(|w| w.number == number),
@@ -493,9 +509,9 @@ fn capture_during(m: &mut Machine, request: FlowRequest, base: &[u8], package: &
 #[ignore = "runs flows on the user's OS package; see the module docs"]
 fn a_state_saved_on_a_disk_screen_comes_back_to_patch_play() {
     let Some((zip, cache, snap, package)) = firmware() else { return };
-    let base = delta::snapshot_payload(&snap).expect("base payload");
+    let base = vxt_engine::cache::snapshot_payload(&snap, &package).expect("base payload");
     let fresh = || {
-        let mut m = Machine::load_state(&snap).expect("load boot snapshot");
+        let mut m = vxt_engine::cache::load_snapshot(&snap, &package).expect("load boot snapshot");
         prepare(&mut m);
         run_for(&mut m, CPU_HZ / 2);
         m
@@ -580,7 +596,7 @@ fn a_state_saved_on_a_disk_screen_comes_back_to_patch_play() {
 #[ignore = "runs a flow on the user's OS package; see the module docs"]
 fn work_part_lists_the_written_slot_and_the_edit() {
     let Some((zip, cache, snap, package)) = firmware() else { return };
-    let boot = Machine::load_state(&snap).expect("load boot snapshot");
+    let boot = vxt_engine::cache::load_snapshot(&snap, &package).expect("load boot snapshot");
     let factory_18 = synth_state::user_slot(&boot.board.xt_ram, 18).expect("slot 18");
     assert_ne!(synth_state::user_slot(&boot.board.xt_ram, 17), Some(factory_18), "slots 17 and 18 differ at the boot");
     drop(boot);
@@ -619,7 +635,7 @@ fn work_part_lists_the_written_slot_and_the_edit() {
         part.project_saved,
         part.samples
     );
-    let base = delta::snapshot_payload(&snap).expect("base payload");
+    let base = vxt_engine::cache::snapshot_payload(&snap, &package).expect("base payload");
     let m = Machine::from_delta(&base, &saved, &package).expect("decode the saved state");
     let edit = synth_state::edit_buffer(&m.board.xt_ram).expect("edit buffer");
     assert_eq!(part.slots.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [17], "only the written slot differs from the boot");

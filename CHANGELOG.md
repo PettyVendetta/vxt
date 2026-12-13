@@ -19,7 +19,7 @@ Each release's notes. The section of a version also goes into its GitHub release
 ### Changed
 
 - Compiled code is kept in the cache folder, so later starts sound about 2 s sooner without warm-up dropouts.
-- The JIT code cache works only on the computer and with the firmware that made it.
+- The JIT code cache and the boot snapshots work only on the computer and with the firmware that made them.
 - BUFFER defaults to LOWEST: about 23 ms, or 31 ms with 512-frame host buffers.
 - Converting to host rates other than 44.1 kHz adds 4.4 ms instead of up to 15.7 ms.
 - The output is muted while samples, a preset or a project load.

@@ -11,9 +11,12 @@
 //! after this field) and a body: `pc: u32`, `key: u8`, a zero `u8`, `n_steps: u16`, the steps (`pc:
 //! u32`, `raw: u16`, `slot: u16`, `delayed: u8` each), `alignment: u32`, `code_len: u32`, the code,
 //! `n_relocs: u32`, the relocations (`offset: u32`, `kind: u8`, `addend: i64` each), and last a
-//! `checksum: u64`, the FNV-1a hash of the body.
+//! `mac: u64`, the first 8 bytes of HMAC-SHA256 over the body with the cache's MAC key. The MAC key is
+//! bound to the computer and the firmware (made by the engine), so entries copied from another computer
+//! fail their check and are dropped.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -24,7 +27,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use cranelift_module::Module;
+use hmac::{Hmac, Mac};
 use memmap2::Mmap;
+use sha2::Sha256;
 
 use crate::Key;
 use crate::codegen;
@@ -33,7 +38,7 @@ use crate::saved::{RelocKind, SavedCode, SavedReloc};
 use crate::worker::background_qos;
 
 /// Version of the entry layout. A file of another version is replaced.
-pub const CODE_FORMAT: u32 = 1;
+pub const CODE_FORMAT: u32 = 2;
 /// The largest size the writer lets the file reach.
 pub const MAX_FILE_BYTES: u64 = 256 << 20;
 /// How close to the cap a file counts as full for [`CodeCache::needs_compaction`]: a saved block is a few
@@ -54,6 +59,16 @@ const FNV_PRIME: u64 = 0x0100_0000_01b3;
 /// The key a cache file is valid under: a hash of everything that decides the saved code's bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CodeKey(pub u64);
+
+/// The key that signs each entry of a cache file. The engine makes it from this computer and the firmware.
+#[derive(Clone, Copy)]
+pub struct MacKey(pub [u8; 32]);
+
+impl fmt::Debug for MacKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MacKey(..)")
+    }
+}
 
 /// The [`CodeKey`] of this build on this host, with block timing on or off.
 ///
@@ -256,16 +271,17 @@ struct Writer {
 impl CodeCache {
     /// Open the cache at `path` for code under `key`. Never fails: a file that cannot be read gives
     /// an empty cache, and one that cannot be locked gives a read-only one. A file with another
-    /// key or format is replaced when this cache writes.
+    /// key or format is replaced when this cache writes. Entries whose MAC does not hold under `mac`
+    /// are not read.
     #[must_use]
-    pub fn open(path: &Path, key: CodeKey, block_timing: bool) -> Self {
-        open_with(path, key, block_timing, MAX_FILE_BYTES)
+    pub fn open(path: &Path, key: CodeKey, block_timing: bool, mac: MacKey) -> Self {
+        open_with(path, key, block_timing, MAX_FILE_BYTES, mac)
     }
 
     /// Like [`CodeCache::open`], with the file capped at `cap` bytes.
     #[cfg(test)]
-    fn open_with_cap(path: &Path, key: CodeKey, block_timing: bool, cap: u64) -> Self {
-        open_with(path, key, block_timing, cap)
+    fn open_with_cap(path: &Path, key: CodeKey, block_timing: bool, cap: u64, mac: MacKey) -> Self {
+        open_with(path, key, block_timing, cap, mac)
     }
 
     /// Whether the cache was opened with block timing.
@@ -367,7 +383,7 @@ impl Drop for CodeCache {
     }
 }
 
-fn open_with(path: &Path, key: CodeKey, block_timing: bool, cap: u64) -> CodeCache {
+fn open_with(path: &Path, key: CodeKey, block_timing: bool, cap: u64, mac: MacKey) -> CodeCache {
     let stop_compaction = Arc::new(AtomicBool::new(false));
     let mut cache = CodeCache {
         block_timing,
@@ -390,7 +406,7 @@ fn open_with(path: &Path, key: CodeKey, block_timing: bool, cap: u64) -> CodeCac
         .and_then(|_| OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).ok());
     let mut writable = rw.is_some();
     let Some(mut file) = rw.or_else(|| File::open(path).ok()) else { return cache };
-    let Some(mut scan) = Scan::read(&mut file, key) else { return cache };
+    let Some(mut scan) = Scan::read(&mut file, key, &mac) else { return cache };
     if scan.io_error {
         writable = false;
     } else if writable && (!scan.header_ok || scan.good_end < scan.file_len) {
@@ -398,7 +414,7 @@ fn open_with(path: &Path, key: CodeKey, block_timing: bool, cap: u64) -> CodeCac
         let good_end = scan.header_ok.then_some(scan.good_end);
         drop(scan);
         writable = repair(&mut file, key, good_end).is_ok();
-        let Some(rescanned) = Scan::read(&mut file, key) else { return cache };
+        let Some(rescanned) = Scan::read(&mut file, key, &mac) else { return cache };
         scan = rescanned;
     }
     let size = scan.good_end;
@@ -418,7 +434,7 @@ fn open_with(path: &Path, key: CodeKey, block_timing: bool, cap: u64) -> CodeCac
     let spawned = thread::Builder::new().name("sh4-jit-cache-writer".to_owned()).spawn(move || {
         let mut file = file;
         background_qos();
-        let target = Compaction { new_path: &new_path, tmp_path: &tmp_path, key, stop: &stop_compaction };
+        let target = Compaction { new_path: &new_path, tmp_path: &tmp_path, key, mac, stop: &stop_compaction };
         write_loop(&mut file, &rx, size, cap, &at_cap, &target);
     });
     if let Ok(handle) = spawned {
@@ -486,7 +502,7 @@ struct Scan {
 impl Scan {
     /// Read the file under `key`: the header and each entry through ordinary reads, then the map of
     /// the file. `None` if the file cannot be read or mapped, or the map is shorter than the good part.
-    fn read(file: &mut File, key: CodeKey) -> Option<Self> {
+    fn read(file: &mut File, key: CodeKey, mac: &MacKey) -> Option<Self> {
         let file_len = file.metadata().map_or(0, |m| m.len());
         let mut scan = Self {
             map: None,
@@ -532,7 +548,7 @@ impl Scan {
                     break;
                 }
             }
-            let Some(body) = checked_body(&framed) else { break };
+            let Some(body) = checked_body(&framed, mac) else { break };
             let Some((pc, k, steps)) = read_head(&mut Reader::new(body)) else { break };
             let entries = scan.index.entry((pc, k)).or_default();
             if entries.iter().all(|(_, saved)| saved.as_ref() != steps.as_ref()) {
@@ -565,6 +581,7 @@ struct Compaction<'a> {
     new_path: &'a Path,
     tmp_path: &'a Path,
     key: CodeKey,
+    mac: MacKey,
     stop: &'a AtomicBool,
 }
 
@@ -604,7 +621,7 @@ fn write_loop(
                 let mut next = Some(first);
                 let mut taken = 0;
                 while let Some(rec) = next.take() {
-                    if let Some(entry) = encode(&rec) {
+                    if let Some(entry) = encode(&rec, &target.mac) {
                         let total = size + entry.len() as u64;
                         if total > cap {
                             at_cap.store(true, Ordering::Relaxed);
@@ -646,7 +663,7 @@ fn compact(
     keep_first: &HashSet<(u32, Key)>,
     gate: Option<&CopyGate>,
 ) {
-    let written = latest_entries(file, size, target.stop, keep_first)
+    let written = latest_entries(file, size, target.stop, keep_first, &target.mac)
         .and_then(|entries| write_compacted(file, target, &entries, cap, gate));
     if written.is_none() {
         let _ = fs::remove_file(target.tmp_path);
@@ -664,6 +681,7 @@ fn latest_entries(
     size: u64,
     stop: &AtomicBool,
     keep_first: &HashSet<(u32, Key)>,
+    mac: &MacKey,
 ) -> Option<Vec<(u64, u64)>> {
     file.seek(SeekFrom::Start(HEADER_LEN as u64)).ok()?;
     let mut latest: HashMap<Block, (u64, u64)> = HashMap::new();
@@ -683,7 +701,7 @@ fn latest_entries(
         }
         framed.resize(len as usize, 0);
         reader.read_exact(&mut framed).ok()?;
-        let Some(body) = checked_body(&framed) else { break };
+        let Some(body) = checked_body(&framed, mac) else { break };
         let Some((pc, key, steps)) = read_head(&mut Reader::new(body)) else { break };
         latest.insert((pc, key, steps), (pos, total));
         pos += total;
@@ -745,8 +763,8 @@ fn write_compacted(
     fs::rename(target.tmp_path, target.new_path).ok()
 }
 
-/// The bytes of one entry: its length, its body and its checksum.
-fn encode(rec: &Record) -> Option<Vec<u8>> {
+/// The bytes of one entry: its length, its body and its MAC.
+fn encode(rec: &Record, mac: &MacKey) -> Option<Vec<u8>> {
     let mut body = Vec::new();
     body.extend_from_slice(&rec.pc.to_le_bytes());
     body.push(rec.key.bits());
@@ -771,7 +789,7 @@ fn encode(rec: &Record) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(4 + body.len() + 8);
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&body);
-    out.extend_from_slice(&fnv(&body).to_le_bytes());
+    out.extend_from_slice(&entry_mac(mac, &body).to_le_bytes());
     Some(out)
 }
 
@@ -798,13 +816,20 @@ fn frame(bytes: &[u8], pos: usize) -> Option<(&[u8], u64, usize)> {
     Some((framed.get(..n)?, sum, next))
 }
 
-/// The body of an entry given as its bytes after the length field (body and checksum), if the
-/// checksum holds.
-fn checked_body(framed: &[u8]) -> Option<&[u8]> {
+/// The body of an entry given as its bytes after the length field (body and MAC), if the MAC holds.
+fn checked_body<'a>(framed: &'a [u8], mac: &MacKey) -> Option<&'a [u8]> {
     let n = framed.len().checked_sub(8)?;
     let body = framed.get(..n)?;
-    let sum = u64::from_le_bytes(framed.get(n..)?.try_into().ok()?);
-    (fnv(body) == sum).then_some(body)
+    let stored = u64::from_le_bytes(framed.get(n..)?.try_into().ok()?);
+    (entry_mac(mac, body) == stored).then_some(body)
+}
+
+/// The MAC of an entry body: the first 8 bytes of HMAC-SHA256 over it with `mac`, as a little-endian `u64`.
+fn entry_mac(mac: &MacKey, body: &[u8]) -> u64 {
+    let mut hmac = Hmac::<Sha256>::new_from_slice(&mac.0).expect("HMAC takes a key of any length");
+    hmac.update(body);
+    let tag = hmac.finalize().into_bytes();
+    u64::from_le_bytes(tag[..8].try_into().expect("a SHA-256 tag is 32 bytes"))
 }
 
 /// The PC, key and steps at the start of an entry body.
@@ -873,7 +898,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// FNV-1a 64 of `bytes`.
+/// FNV-1a 64 of `bytes`, for the code key and its binding (entries are checked by [`entry_mac`]).
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(FNV_OFFSET, |h, &b| (h ^ u64::from(b)).wrapping_mul(FNV_PRIME))
 }
@@ -889,6 +914,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    /// The MAC key the tests open their files under.
+    const TEST_MAC: MacKey = MacKey([7; 32]);
 
     /// A fresh directory under the system temp directory, removed when dropped.
     struct TempDir(PathBuf);
@@ -934,7 +962,7 @@ mod tests {
 
     /// Writes `records` to a fresh cache at `path` under `key`.
     fn write(path: &Path, key: CodeKey, records: impl IntoIterator<Item = Record>) {
-        let cache = CodeCache::open(path, key, true);
+        let cache = CodeCache::open(path, key, true, TEST_MAC);
         let tx = cache.sink().expect("writable");
         for rec in records {
             tx.send(WriterMsg::Record(rec)).expect("writer alive");
@@ -944,7 +972,7 @@ mod tests {
 
     /// The stored length of the entry for record `i`, as it sits on disk.
     fn entry_len(i: u32) -> usize {
-        encode(&record(i)).expect("encodes").len()
+        encode(&record(i), &TEST_MAC).expect("encodes").len()
     }
 
     #[test]
@@ -952,7 +980,7 @@ mod tests {
         let dir = TempDir::new("round");
         let key = CodeKey(7);
         write(&dir.file(), key, (0..3).map(record));
-        let cache = CodeCache::open(&dir.file(), key, true);
+        let cache = CodeCache::open(&dir.file(), key, true, TEST_MAC);
         assert_eq!(cache.len(), 3);
         for i in 0..3 {
             let rec = record(i);
@@ -966,7 +994,7 @@ mod tests {
         let dir = TempDir::new("steps");
         let key = CodeKey(7);
         write(&dir.file(), key, [record(1)]);
-        let cache = CodeCache::open(&dir.file(), key, true);
+        let cache = CodeCache::open(&dir.file(), key, true, TEST_MAC);
         let rec = record(1);
         assert!(cache.contains(rec.pc, rec.key));
         let mut changed = rec.steps.clone();
@@ -986,7 +1014,7 @@ mod tests {
         let mut bytes = fs::read(dir.file()).expect("read");
         bytes[at] ^= 0x55;
         fs::write(dir.file(), bytes).expect("write");
-        assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 1);
+        assert_eq!(CodeCache::open(&dir.file(), key, true, TEST_MAC).len(), 1);
     }
 
     #[test]
@@ -997,14 +1025,14 @@ mod tests {
         // Cut the file half way through entry 3.
         let cut = HEADER_LEN + entry_len(0) + entry_len(1) + entry_len(2) / 2;
         OpenOptions::new().write(true).open(dir.file()).expect("open").set_len(cut as u64).expect("cut");
-        let cache = CodeCache::open(&dir.file(), key, true);
+        let cache = CodeCache::open(&dir.file(), key, true, TEST_MAC);
         assert_eq!(cache.len(), 2);
         assert!(cache.is_writable());
         let tx = cache.sink().expect("writable");
         tx.send(WriterMsg::Record(record(3))).expect("writer alive");
         drop(tx);
         drop(cache);
-        let cache = CodeCache::open(&dir.file(), key, true);
+        let cache = CodeCache::open(&dir.file(), key, true, TEST_MAC);
         assert_eq!(cache.len(), 3);
         let rec = record(3);
         assert!(cache.find(rec.pc, rec.key, &rec.steps).is_some());
@@ -1014,7 +1042,33 @@ mod tests {
     fn a_different_code_key_ignores_the_file() {
         let dir = TempDir::new("key");
         write(&dir.file(), CodeKey(7), (0..3).map(record));
-        assert_eq!(CodeCache::open(&dir.file(), CodeKey(8), true).len(), 0);
+        assert_eq!(CodeCache::open(&dir.file(), CodeKey(8), true, TEST_MAC).len(), 0);
+    }
+
+    #[test]
+    fn a_different_mac_key_drops_the_entries() {
+        let dir = TempDir::new("mac-other");
+        let key = CodeKey(7);
+        write(&dir.file(), key, (0..3).map(record));
+        let cache = CodeCache::open(&dir.file(), key, true, MacKey([8; 32]));
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_writable());
+        drop(cache);
+        // The entries that failed their check were cut from the file, so none are left under either key.
+        assert_eq!(CodeCache::open(&dir.file(), key, true, TEST_MAC).len(), 0);
+    }
+
+    #[test]
+    fn the_same_mac_key_keeps_the_entries() {
+        let dir = TempDir::new("mac-same");
+        let key = CodeKey(7);
+        write(&dir.file(), key, (0..3).map(record));
+        let cache = CodeCache::open(&dir.file(), key, true, TEST_MAC);
+        assert_eq!(cache.len(), 3);
+        for i in 0..3 {
+            let rec = record(i);
+            assert!(cache.find(rec.pc, rec.key, &rec.steps).is_some(), "record {i}");
+        }
     }
 
     #[test]
@@ -1022,8 +1076,8 @@ mod tests {
         let dir = TempDir::new("second");
         let key = CodeKey(7);
         write(&dir.file(), key, (0..2).map(record));
-        let first = CodeCache::open(&dir.file(), key, true);
-        let second = CodeCache::open(&dir.file(), key, true);
+        let first = CodeCache::open(&dir.file(), key, true, TEST_MAC);
+        let second = CodeCache::open(&dir.file(), key, true, TEST_MAC);
         assert!(first.is_writable());
         assert!(!second.is_writable());
         assert_eq!(first.len(), 2);
@@ -1037,7 +1091,7 @@ mod tests {
         // Five records of one size; the cap holds exactly two of them.
         let one = entry_len(0) as u64;
         let cap = HEADER_LEN as u64 + 2 * one;
-        let cache = CodeCache::open_with_cap(&dir.file(), key, true, cap);
+        let cache = CodeCache::open_with_cap(&dir.file(), key, true, cap, TEST_MAC);
         let tx = cache.sink().expect("writable");
         for _ in 0..5 {
             // The writer may already have stopped at the cap, so a send can fail.
@@ -1045,7 +1099,7 @@ mod tests {
         }
         drop(tx);
         drop(cache);
-        assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 2);
+        assert_eq!(CodeCache::open(&dir.file(), key, true, TEST_MAC).len(), 2);
     }
 
     #[test]
@@ -1055,7 +1109,7 @@ mod tests {
         // Room for four copies of record 0. Records past the cap are dropped, and the writer goes on.
         let one = entry_len(0) as u64;
         let cap = HEADER_LEN as u64 + 4 * one;
-        let cache = CodeCache::open_with_cap(&dir.file(), key, true, cap);
+        let cache = CodeCache::open_with_cap(&dir.file(), key, true, cap, TEST_MAC);
         let tx = cache.sink().expect("writable");
         for _ in 0..10 {
             tx.send(WriterMsg::Record(record(0))).expect("writer alive");
@@ -1069,14 +1123,14 @@ mod tests {
         assert!(cache.needs_compaction());
         cache.compact_in_background(HashSet::new());
         cache.close_after_queue();
-        let cache = CodeCache::open_with_cap(&dir.file(), key, true, cap);
+        let cache = CodeCache::open_with_cap(&dir.file(), key, true, cap, TEST_MAC);
         assert_eq!(cache.len(), 1, "the compacted copy holds one copy of record 0");
         assert!(!with_suffix(&dir.file(), ".new").exists(), "the copy was adopted");
         let tx = cache.sink().expect("writable");
         tx.send(WriterMsg::Record(record(1))).expect("writer alive");
         drop(tx);
         drop(cache);
-        let cache = CodeCache::open_with_cap(&dir.file(), key, true, cap);
+        let cache = CodeCache::open_with_cap(&dir.file(), key, true, cap, TEST_MAC);
         assert_eq!(cache.len(), 2);
         let rec = record(1);
         assert!(cache.find(rec.pc, rec.key, &rec.steps).is_some(), "the append after compaction is read back");
@@ -1090,7 +1144,7 @@ mod tests {
         let mut bad = record(0);
         bad.code.relocs[0].offset = 9;
         write(&dir.file(), key, [bad]);
-        let cache = CodeCache::open(&dir.file(), key, true);
+        let cache = CodeCache::open(&dir.file(), key, true, TEST_MAC);
         let rec = record(0);
         let entry = cache.find(rec.pc, rec.key, &rec.steps).expect("saved");
         assert_eq!(entry.code(), None);
@@ -1099,7 +1153,7 @@ mod tests {
         let mut edge = record(0);
         edge.code.relocs[0].offset = 8;
         write(&dir.file(), key, [edge]);
-        let cache = CodeCache::open(&dir.file(), key, true);
+        let cache = CodeCache::open(&dir.file(), key, true, TEST_MAC);
         let entry = cache.find(rec.pc, rec.key, &rec.steps).expect("saved");
         assert!(entry.code().is_some());
     }
@@ -1108,7 +1162,7 @@ mod tests {
     fn an_unwritable_folder_gives_a_read_only_cache() {
         let folder = env::temp_dir().join(format!("sh4-jit-cache-missing-{}", process::id()));
         let _ = fs::remove_dir_all(&folder);
-        let cache = CodeCache::open(&folder.join("code.bin"), CodeKey(7), true);
+        let cache = CodeCache::open(&folder.join("code.bin"), CodeKey(7), true, TEST_MAC);
         assert!(!cache.is_writable());
         assert!(cache.sink().is_none());
         assert_eq!(cache.len(), 0);
@@ -1119,14 +1173,14 @@ mod tests {
     fn dropping_finishes_queued_appends() {
         let dir = TempDir::new("queued");
         let key = CodeKey(7);
-        let cache = CodeCache::open(&dir.file(), key, true);
+        let cache = CodeCache::open(&dir.file(), key, true, TEST_MAC);
         let tx = cache.sink().expect("writable");
         for i in 0..200 {
             tx.send(WriterMsg::Record(record(i))).expect("queued");
         }
         drop(tx);
         drop(cache);
-        assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 200);
+        assert_eq!(CodeCache::open(&dir.file(), key, true, TEST_MAC).len(), 200);
     }
 
     #[test]
@@ -1135,10 +1189,10 @@ mod tests {
         let key = CodeKey(7);
         for n in [0usize, 1, 31] {
             fs::write(dir.file(), vec![0xAB; n]).expect("write");
-            assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 0);
+            assert_eq!(CodeCache::open(&dir.file(), key, true, TEST_MAC).len(), 0);
             // A writable open recreates the file, and the append after it is read back.
             write(&dir.file(), key, [record(0)]);
-            assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 1);
+            assert_eq!(CodeCache::open(&dir.file(), key, true, TEST_MAC).len(), 1);
         }
     }
 
@@ -1147,7 +1201,7 @@ mod tests {
         let dir = TempDir::new("batches");
         let key = CodeKey(7);
         write(&dir.file(), key, (0..600).map(record));
-        assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 600);
+        assert_eq!(CodeCache::open(&dir.file(), key, true, TEST_MAC).len(), 600);
     }
 
     #[test]
@@ -1155,12 +1209,12 @@ mod tests {
         let dir = TempDir::new("compact-one");
         let key = CodeKey(7);
         write(&dir.file(), key, [record(0), record(1), record(0), record(0)]);
-        let cache = CodeCache::open(&dir.file(), key, true);
+        let cache = CodeCache::open(&dir.file(), key, true, TEST_MAC);
         assert_eq!(cache.len(), 4);
         cache.compact_in_background(HashSet::new());
         cache.close_after_queue();
         for _ in 0..2 {
-            let cache = CodeCache::open(&dir.file(), key, true);
+            let cache = CodeCache::open(&dir.file(), key, true, TEST_MAC);
             assert_eq!(cache.len(), 2);
             for i in 0..2 {
                 let rec = record(i);
@@ -1178,10 +1232,10 @@ mod tests {
         // Room for records #3 and #4 only, which are the warm entries.
         let cap = (HEADER_LEN + entry_len(2) + entry_len(3)) as u64;
         let warm: HashSet<(u32, Key)> = [2u32, 3].into_iter().map(|i| (record(i).pc, record(i).key)).collect();
-        let cache = CodeCache::open_with_cap(&dir.file(), key, true, cap);
+        let cache = CodeCache::open_with_cap(&dir.file(), key, true, cap, TEST_MAC);
         cache.compact_in_background(warm);
         cache.close_after_queue();
-        let cache = CodeCache::open(&dir.file(), key, true);
+        let cache = CodeCache::open(&dir.file(), key, true, TEST_MAC);
         assert_eq!(cache.len(), 2);
         for i in [2u32, 3] {
             let rec = record(i);
@@ -1194,12 +1248,12 @@ mod tests {
         let dir = TempDir::new("compact-swap");
         let key = CodeKey(7);
         write(&dir.file(), key, [record(0), record(0), record(1)]);
-        let cache = CodeCache::open(&dir.file(), key, true);
+        let cache = CodeCache::open(&dir.file(), key, true, TEST_MAC);
         cache.compact_in_background(HashSet::new());
         cache.close_after_queue();
         let new_file = with_suffix(&dir.file(), ".new");
         assert!(new_file.exists());
-        let cache = CodeCache::open(&dir.file(), key, true);
+        let cache = CodeCache::open(&dir.file(), key, true, TEST_MAC);
         assert!(!new_file.exists());
         assert_eq!(cache.len(), 2);
     }
@@ -1210,7 +1264,7 @@ mod tests {
         let key = CodeKey(7);
         // A full compaction of this many takes about half a second in debug.
         write(&dir.file(), key, (0..20_000).map(record));
-        let cache = CodeCache::open(&dir.file(), key, true);
+        let cache = CodeCache::open(&dir.file(), key, true, TEST_MAC);
         let gate = Arc::new(CopyGate::default());
         cache.compact_gated(HashSet::new(), Arc::clone(&gate));
         // The writer waits inside the copy, so the drop below always lands mid-copy.
@@ -1238,7 +1292,7 @@ mod tests {
         let mut partial = header(key).to_vec();
         partial.extend_from_slice(&[0xAB; 7]);
         fs::write(&tmp, partial).expect("write");
-        let cache = CodeCache::open(&dir.file(), key, true);
+        let cache = CodeCache::open(&dir.file(), key, true, TEST_MAC);
         assert_eq!(cache.len(), 3);
         for i in 0..3 {
             let rec = record(i);
@@ -1246,7 +1300,7 @@ mod tests {
         }
         drop(cache);
         assert!(!tmp.exists());
-        assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 3);
+        assert_eq!(CodeCache::open(&dir.file(), key, true, TEST_MAC).len(), 3);
     }
 
     #[test]
