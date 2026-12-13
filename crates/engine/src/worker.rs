@@ -962,6 +962,7 @@ fn play(
     let ext_keep = (opts.chunk_cycles * SAMPLE_RATE / CPU_HZ) as usize + EXT_INPUT_MARGIN_FRAMES;
     card.start(m);
     let mut os_watch = OsWatch::starting(crate::synth_state::is_vsynth_os_active(m), m.cycles);
+    let mut hang_watch = MidiHangWatch::default();
     // The clock source last queued for the V-Synth OS, once it has been.
     let mut clock_sent: Option<bool> = None;
     // The clock source is parked at internal while a queued flow waits (see below), from `park_since`.
@@ -1009,6 +1010,32 @@ fn play(
         if os_active {
             // A DISK screen may have moved the relay off the head: it goes back first.
             synth_state::keep_midi_relay_first(&mut m.board.xt_ram);
+        }
+        // The MIDI clock hang watch, judged only while the OS is settled and no flow, load or card work
+        // runs (the busy conditions of `note_loads`, plus the setup sent and no restore peek).
+        let gate = os_active
+            && os_watch.is_assigned()
+            && !flows.is_busy()
+            && peek.is_none()
+            && !patches_pending
+            && !card.file_loading
+            && shared.file_pending_in.load(Ordering::Acquire) == 0
+            && !card_slot.is_busy()
+            && shared.card_pending_in.load(Ordering::Acquire) == 0;
+        match hang_watch.step(&m.board.xt_ram, m.cycles, gate) {
+            HangStep::Trip => {
+                // Captures are refused from here on. The relay is the head once the list is relinked
+                // behind it, so the receiver's removal by the clock DT1 below is safe.
+                shared.midi_hung.store(true, Ordering::Release);
+                if synth_state::rescue_midi_hang(&mut m.board.xt_ram) {
+                    hang_watch.rescued_at = Some(m.cycles);
+                    card.set_clock_source(m, clock_external);
+                    clock_sent = Some(clock_external);
+                }
+            }
+            HangStep::Recovered => shared.midi_hung.store(false, Ordering::Release),
+            // A rescue that did not help leaves the machine hung: no capture, and no second rescue.
+            HangStep::None | HangStep::RescueFailed => {}
         }
         let hd_on = shared.hd_enabled.load(Ordering::Relaxed);
         if hd_on != synth_sync.was_hd {
@@ -1127,6 +1154,7 @@ fn play(
             &state,
             card_slot,
             flows.is_busy() || peek.is_some(),
+            shared.midi_hung.load(Ordering::Acquire),
             &mut captures,
             &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
             &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
@@ -1211,6 +1239,7 @@ fn play(
                     &state,
                     card_slot,
                     flows.is_busy() || peek.is_some(),
+                    shared.midi_hung.load(Ordering::Acquire),
                     &mut captures,
                     &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
                     &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
@@ -1251,6 +1280,7 @@ fn play(
                 &state,
                 card_slot,
                 flows.is_busy() || peek.is_some(),
+                shared.midi_hung.load(Ordering::Acquire),
                 &mut captures,
                 &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
                 &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
@@ -1629,6 +1659,11 @@ struct OsWatch {
 }
 
 impl OsWatch {
+    /// Whether the controller setup was queued for the current activity.
+    fn is_assigned(&self) -> bool {
+        self.assigned
+    }
+
     /// A watch for a machine that starts at cycle `now`. An OS already running then (a snapshot or a
     /// finished boot) has long finished starting up, so it counts as settled.
     fn starting(active: bool, now: u64) -> Self {
@@ -1646,6 +1681,70 @@ impl OsWatch {
             return OsEdge::Assign;
         }
         OsEdge::None
+    }
+}
+
+/// Guest time the MIDI-in ring may hold unread entries without the read position moving before
+/// the MIDI task counts as hung (with `synth_state::midi_hang_shape`).
+const MIDI_STALL_CYCLES: u64 = CPU_HZ * 3;
+
+/// Watches the OS's MIDI-in ring for the clock-source hang (see `synth_state::midi_hang_shape`).
+#[derive(Default)]
+struct MidiHangWatch {
+    /// The read position last seen, and the cycle it was first seen at.
+    last_read: Option<(u32, u64)>,
+    /// Tripped and not yet recovered.
+    tripped: bool,
+    /// The cycle of the rescue, while its effect is awaited.
+    rescued_at: Option<u64>,
+    /// A rescue did not get the ring moving: stays hung, no further rescue.
+    failed: bool,
+}
+
+/// What the watch saw at one check (see [`MidiHangWatch::step`]).
+#[derive(Debug, PartialEq, Eq)]
+enum HangStep {
+    None,
+    /// The MIDI task is hung: the caller refuses captures and rescues the listener list.
+    Trip,
+    /// The ring moved again after a trip.
+    Recovered,
+    /// The rescue did not get the ring moving.
+    RescueFailed,
+}
+
+impl MidiHangWatch {
+    /// One check at guest cycle `now`. `gate` says the conditions of the watch's gate hold (no flow,
+    /// no load, the setup sent): while it does not, the stall timer restarts when it opens again.
+    fn step(&mut self, ram: &[u8], now: u64, gate: bool) -> HangStep {
+        let Some(ring) = synth_state::midi_ring(ram).filter(|_| gate) else {
+            self.last_read = None;
+            return HangStep::None;
+        };
+        if self.last_read.is_none_or(|(read, _)| read != ring.read) {
+            self.last_read = Some((ring.read, now));
+            if self.tripped {
+                self.tripped = false;
+                self.rescued_at = None;
+                self.failed = false;
+                return HangStep::Recovered;
+            }
+            return HangStep::None;
+        }
+        if ring.write == ring.read {
+            self.last_read = Some((ring.read, now));
+            return HangStep::None;
+        }
+        let since = self.last_read.map_or(now, |(_, at)| at);
+        if !self.tripped && now.saturating_sub(since) >= MIDI_STALL_CYCLES && synth_state::midi_hang_shape(ram) {
+            self.tripped = true;
+            return HangStep::Trip;
+        }
+        if self.tripped && !self.failed && let Some(at) = self.rescued_at && now.saturating_sub(at) >= MIDI_STALL_CYCLES {
+            self.failed = true;
+            return HangStep::RescueFailed;
+        }
+        HangStep::None
     }
 }
 
@@ -2947,5 +3046,80 @@ mod tests {
         let off = clock_source_message(false);
         assert!(!is_clock_source_message(&off[..off.len() - 1]), "truncated");
         assert!(!is_clock_source_message(&[]));
+    }
+
+    /// A worker's MIDI watch: the ring read at `step` with `pending` entries, the listener shape a
+    /// hang leaves (`hung`) or the healthy list.
+    fn midi_watch_ram(hung: bool, step: u32, pending: bool) -> Vec<u8> {
+        let mut ram = if hung { crate::synth_state::hung_midi_ram() } else { crate::synth_state::healthy_midi_ram() };
+        crate::synth_state::set_midi_ring(&mut ram, step, pending);
+        ram
+    }
+
+    /// A hang with entries pending trips once the ring has stood still for the stall time, and not
+    /// before. It trips once.
+    #[test]
+    fn watch_trips_after_the_stall_on_the_hang_shape() {
+        let ram = midi_watch_ram(true, 0, true);
+        let mut watch = MidiHangWatch::default();
+        assert_eq!(watch.step(&ram, 0, true), HangStep::None);
+        assert_eq!(watch.step(&ram, MIDI_STALL_CYCLES - 1, true), HangStep::None);
+        assert_eq!(watch.step(&ram, MIDI_STALL_CYCLES, true), HangStep::Trip);
+        assert_eq!(watch.step(&ram, MIDI_STALL_CYCLES + 10, true), HangStep::None, "once");
+    }
+
+    /// A ring whose read position moves on every check is never a stall.
+    #[test]
+    fn watch_never_trips_on_a_moving_ring() {
+        let mut watch = MidiHangWatch::default();
+        for i in 0..10u32 {
+            let ram = midi_watch_ram(true, i, true);
+            assert_ne!(watch.step(&ram, u64::from(i) * MIDI_STALL_CYCLES, true), HangStep::Trip, "step {i}");
+        }
+    }
+
+    /// A stalled ring with the healthy list (the relay first, the receiver subscribed) is no hang.
+    #[test]
+    fn watch_never_trips_without_the_shape() {
+        let ram = midi_watch_ram(false, 0, true);
+        let mut watch = MidiHangWatch::default();
+        assert_eq!(watch.step(&ram, 0, true), HangStep::None);
+        assert_ne!(watch.step(&ram, 5 * MIDI_STALL_CYCLES, true), HangStep::Trip);
+    }
+
+    /// While the gate is shut nothing is judged, and the stall time starts again when it opens.
+    #[test]
+    fn watch_never_trips_while_gated() {
+        let ram = midi_watch_ram(true, 0, true);
+        let mut watch = MidiHangWatch::default();
+        assert_eq!(watch.step(&ram, 0, false), HangStep::None);
+        assert_eq!(watch.step(&ram, MIDI_STALL_CYCLES, false), HangStep::None);
+        assert_eq!(watch.step(&ram, 5 * MIDI_STALL_CYCLES, true), HangStep::None, "the gate opens: the timer starts");
+        assert_eq!(watch.step(&ram, 6 * MIDI_STALL_CYCLES - 1, true), HangStep::None);
+        assert_eq!(watch.step(&ram, 6 * MIDI_STALL_CYCLES, true), HangStep::Trip);
+    }
+
+    /// After a trip, the ring moving again is a recovery, once.
+    #[test]
+    fn watch_recovers_when_the_ring_moves() {
+        let mut watch = MidiHangWatch::default();
+        let stalled = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&stalled, 0, true), HangStep::None);
+        assert_eq!(watch.step(&stalled, MIDI_STALL_CYCLES, true), HangStep::Trip);
+        let moved = midi_watch_ram(true, 1, true);
+        assert_eq!(watch.step(&moved, MIDI_STALL_CYCLES + 1, true), HangStep::Recovered);
+        assert_eq!(watch.step(&moved, MIDI_STALL_CYCLES + 2, true), HangStep::None);
+    }
+
+    /// A rescue that does not get the ring moving is reported once, and no second rescue is asked.
+    #[test]
+    fn watch_reports_a_failed_rescue_once() {
+        let mut watch = MidiHangWatch::default();
+        let ram = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&ram, 0, true), HangStep::None);
+        assert_eq!(watch.step(&ram, MIDI_STALL_CYCLES, true), HangStep::Trip);
+        watch.rescued_at = Some(MIDI_STALL_CYCLES);
+        assert_eq!(watch.step(&ram, 2 * MIDI_STALL_CYCLES, true), HangStep::RescueFailed);
+        assert_eq!(watch.step(&ram, 3 * MIDI_STALL_CYCLES, true), HangStep::None);
     }
 }

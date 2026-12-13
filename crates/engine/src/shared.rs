@@ -174,6 +174,9 @@ pub(crate) struct Shared {
     pub flow_results: Mutex<VecDeque<FlowResult>>,
     /// A flow is queued or running (it holds the synth's panel).
     pub flow_busy: AtomicBool,
+    /// The V-Synth OS's MIDI task is hung (see `synth_state::midi_hang_shape`): a state capture is
+    /// answered busy until the worker has seen its MIDI-in ring move again.
+    pub midi_hung: AtomicBool,
     /// The `vxt-delta` threads of state requests, joined when the engine handle is dropped.
     pub delta_threads: DeltaThreads,
     /// Payload buffers the worker had no helper thread to free on (the engine was stopping): kept
@@ -235,6 +238,7 @@ impl Shared {
             disk_results: Mutex::new(VecDeque::new()),
             flow_results: Mutex::new(VecDeque::new()),
             flow_busy: AtomicBool::new(false),
+            midi_hung: AtomicBool::new(false),
             fill_setting: AtomicUsize::new(fill),
             fill_live: AtomicUsize::new(fill),
             fill_boost: AtomicUsize::new(0),

@@ -733,7 +733,6 @@ pub(crate) fn keep_midi_relay_first(ram: &mut [u8]) -> bool {
 /// The MIDI-in ring's read and write positions, when the layout is known and both lie inside the
 /// ring on an entry boundary.
 #[must_use]
-#[allow(dead_code, reason = "the hang guard that calls this is added next")]
 pub(crate) fn midi_ring(ram: &[u8]) -> Option<MidiRing> {
     if !midi_layout_known(ram) {
         return None;
@@ -747,7 +746,6 @@ pub(crate) fn midi_ring(ram: &[u8]) -> Option<MidiRing> {
 
 /// The MIDI-in ring as [`midi_ring`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "the hang guard that calls this is added next")]
 pub(crate) struct MidiRing {
     pub read: u32,
     pub write: u32,
@@ -772,7 +770,6 @@ pub(crate) fn clock_rx_subscribed(ram: &[u8]) -> Option<bool> {
 /// Whether the listener lists have the exact shape the hang leaves: the relay alone on the port,
 /// and the clock receiver unlinked but still pointing at the relay, with its flag cleared.
 #[must_use]
-#[allow(dead_code, reason = "the hang guard that calls this is added next")]
 pub(crate) fn midi_hang_shape(ram: &[u8]) -> bool {
     if !midi_layout_known(ram) {
         return false;
@@ -800,7 +797,6 @@ fn relink_clock_receiver(ram: &mut [u8]) -> Option<()> {
 
 /// End the hang: relink the clock receiver behind the relay, so the stuck broadcast reaches its
 /// old head and returns. Only when `midi_hang_shape` holds. Returns whether it relinked.
-#[allow(dead_code, reason = "the hang guard that calls this is added next")]
 pub(crate) fn rescue_midi_hang(ram: &mut [u8]) -> bool {
     midi_hang_shape(ram) && relink_clock_receiver(ram).is_some()
 }
@@ -1182,6 +1178,35 @@ pub(crate) fn midi_ram(order: &[u32]) -> Vec<u8> {
     let flag = u8::from(order.contains(&CLOCK_RX_NODE_VA));
     set_ram_byte(&mut ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, flag).expect("in test RAM");
     ram
+}
+
+/// The healthy listener list: the relay first, the clock receiver subscribed behind it.
+#[cfg(test)]
+pub(crate) fn healthy_midi_ram() -> Vec<u8> {
+    midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA])
+}
+
+/// The listener shape the clock-source hang leaves, with the ring empty: the receiver removed as
+/// head, the relay alone on the port. The receiver keeps its links to the relay, and its flag is
+/// cleared.
+#[cfg(test)]
+pub(crate) fn hung_midi_ram() -> Vec<u8> {
+    let mut ram = midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA]);
+    set_ram_u32(&mut ram, MIDI_PORT_VA, MIDI_RELAY_NODE_VA).expect("in test RAM");
+    set_ram_u32(&mut ram, MIDI_RELAY_NODE_VA + NODE_PREV, MIDI_RELAY_NODE_VA).expect("in test RAM");
+    set_ram_u32(&mut ram, MIDI_RELAY_NODE_VA + NODE_NEXT, MIDI_RELAY_NODE_VA).expect("in test RAM");
+    set_ram_byte(&mut ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, 0).expect("in test RAM");
+    ram
+}
+
+/// Set the MIDI-in ring's read position to entry `step` and, when `pending`, its write position one
+/// entry on (otherwise both stay at the read).
+#[cfg(test)]
+pub(crate) fn set_midi_ring(ram: &mut [u8], step: u32, pending: bool) {
+    let read = MIDI_RING_START_VA + 4 * step;
+    let write = if pending { read + 4 } else { read };
+    set_ram_u32(ram, MIDI_RING_VA + RING_READ, read).expect("in test RAM");
+    set_ram_u32(ram, MIDI_RING_VA + RING_WRITE, write).expect("in test RAM");
 }
 
 /// Offset between a wave number and the id the OS gives a sample it holds in sample RAM.
@@ -1936,17 +1961,6 @@ mod tests {
         assert_eq!(slot_name(&ram, 0), None);
     }
 
-    /// The hang's listener shape: the receiver removed as head, the relay alone on the port. The
-    /// receiver keeps its links to the relay, and its flag is cleared.
-    fn hang_ram() -> Vec<u8> {
-        let mut ram = midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA]);
-        set_ram_u32(&mut ram, MIDI_PORT_VA, MIDI_RELAY_NODE_VA).expect("in test RAM");
-        set_ram_u32(&mut ram, MIDI_RELAY_NODE_VA + NODE_PREV, MIDI_RELAY_NODE_VA).expect("in test RAM");
-        set_ram_u32(&mut ram, MIDI_RELAY_NODE_VA + NODE_NEXT, MIDI_RELAY_NODE_VA).expect("in test RAM");
-        set_ram_byte(&mut ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, 0).expect("in test RAM");
-        ram
-    }
-
     /// The two listener nodes' links, in the order `[clock receiver, relay]`.
     fn node_links(ram: &[u8]) -> [(Option<u32>, Option<u32>); 2] {
         [CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA].map(|node| (node_u32(ram, node, NODE_PREV), node_u32(ram, node, NODE_NEXT)))
@@ -2004,7 +2018,7 @@ mod tests {
 
     #[test]
     fn hang_shape_is_recognised() {
-        let ram = hang_ram();
+        let ram = hung_midi_ram();
         assert!(midi_layout_known(&ram));
         assert!(midi_hang_shape(&ram));
         let mut sysex = ram;
@@ -2028,7 +2042,7 @@ mod tests {
 
     #[test]
     fn rescue_relinks_the_receiver_behind_the_relay() {
-        let mut ram = hang_ram();
+        let mut ram = hung_midi_ram();
         assert!(rescue_midi_hang(&mut ram));
         assert_eq!(ram, midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA]), "the list is the two nodes, relay first");
         assert!(!midi_hang_shape(&ram));

@@ -537,12 +537,17 @@ fn preset_spare_buffer() -> Vec<u8> {
 /// of emulated time and hands the card's changes to its file. That run is part of the emulation
 /// (as if the capture had come a little later) and stays when the capture then gives way.
 ///
+/// While `midi_hung` (the V-Synth OS's MIDI task is stuck: see `synth_state::midi_hang_shape`) every
+/// capture is answered [`Reply::Busy`] at once, as during a flow. A preset read is not affected.
+///
 /// A request whose caller has stopped waiting is dropped unanswered.
+#[allow(clippy::too_many_arguments, reason = "the worker's four inputs: the flow and hang flags, captures and two closures")]
 pub(crate) fn serve(
     m: &mut Machine,
     queue: &StateQueue<'_>,
     card: &mut CardSlot,
     flow_busy: bool,
+    midi_hung: bool,
     captures: &mut Captures,
     ahead: &mut dyn FnMut(Duration, bool) -> bool,
     give_way: &mut dyn FnMut(bool, bool) -> Option<GiveWay>,
@@ -552,7 +557,7 @@ pub(crate) fn serve(
         if request.until <= now {
             // Its caller has gone: nobody to pause for.
             keep_spare(queue, request.buffer);
-        } else if flow_busy {
+        } else if flow_busy || midi_hung {
             answer(queue, &request.reply, Reply::Busy(request.buffer));
         } else if ahead(captures.expected_pause(), true) {
             capture(m, queue, card, request, captures, give_way);
@@ -571,7 +576,7 @@ pub(crate) fn serve(
             keep_spare(queue, request.buffer);
             continue;
         }
-        if flow_busy {
+        if flow_busy || midi_hung {
             answer(queue, &request.reply, Reply::Busy(request.buffer));
         } else if !request.boost {
             // It may not raise the audio queued: it runs only if the audio covers its pause already,
@@ -1125,7 +1130,7 @@ mod tests {
                 let mut captures = Captures::default();
                 while !stop.load(Ordering::SeqCst) {
                     let busy = flow_busy.load(Ordering::SeqCst);
-                    serve(&mut m, &queue, &mut card, busy, &mut captures, &mut |_, _| true, &mut |_, _| None);
+                    serve(&mut m, &queue, &mut card, busy, false, &mut captures, &mut |_, _| true, &mut |_, _| None);
                     std::thread::sleep(Duration::from_millis(1));
                 }
             })
@@ -1170,7 +1175,7 @@ mod tests {
                 while !stop.load(Ordering::SeqCst) {
                     let mut waiting = |_, _| input.load(Ordering::SeqCst).then_some(GiveWay::Music);
                     let mut ahead = |_, _| ready.load(Ordering::SeqCst);
-                    serve(&mut m, &queue, &mut card, false, &mut captures, &mut ahead, &mut waiting);
+                    serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut ahead, &mut waiting);
                     if captures.take_paused() {
                         paused.store(true, Ordering::SeqCst);
                     }
@@ -1255,7 +1260,7 @@ mod tests {
         let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let (reply, answer) = mpsc::sync_channel(1);
         tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until, boost, kind: RequestKind::Capture }).expect("queued");
-        serve(&mut m, &queue, &mut card, false, captures, &mut |_, _| true, give_way);
+        serve(&mut m, &queue, &mut card, false, false, captures, &mut |_, _| true, give_way);
         (answer.try_recv().ok(), spare.into_inner().unwrap_or_else(PoisonError::into_inner))
     }
 
@@ -1292,7 +1297,7 @@ mod tests {
         let (reply, answer) = mpsc::sync_channel(1);
         tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: Instant::now() + Duration::from_secs(5), boost: true, kind: RequestKind::Capture }).expect("queued");
         let mut captures = Captures::default();
-        serve(&mut m, &queue, &mut card, false, &mut captures, &mut |_, _| false, &mut |_, _| None);
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut |_, _| false, &mut |_, _| None);
         assert!(captures.is_waiting(), "not ahead: it waits");
         assert!(answer.try_recv().is_err(), "no reply while it waits");
         yield_waiting(&queue, &mut captures);
@@ -1317,7 +1322,7 @@ mod tests {
         tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: Instant::now() + Duration::from_secs(5), boost: false, kind: RequestKind::Capture })
             .expect("queued");
         let mut captures = Captures::default();
-        serve(&mut m, &queue, &mut card, false, &mut captures, &mut |_, _| false, &mut |_, _| None);
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut |_, _| false, &mut |_, _| None);
         assert!(matches!(answer.try_recv(), Ok(Reply::Behind(_))), "answered Behind at once");
         assert!(!captures.is_waiting(), "it waits for nothing: no pre-buffer is raised for it");
         assert!(!captures.take_paused(), "no pause");
@@ -1337,7 +1342,7 @@ mod tests {
             .expect("queued");
         let mut captures = Captures::default();
         let mut asked = Vec::new();
-        serve(&mut m, &queue, &mut card, false, &mut captures, &mut |pause, _| {
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut |pause, _| {
             asked.push(pause);
             true
         }, &mut |_, _| None);
@@ -1359,7 +1364,7 @@ mod tests {
         tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: Instant::now() + Duration::from_secs(5), boost: true, kind: RequestKind::Capture })
             .expect("queued");
         let mut captures = Captures::default();
-        serve(&mut m, &queue, &mut card, false, &mut captures, &mut |_, _| false, &mut |_, _| None);
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut |_, _| false, &mut |_, _| None);
         assert!(captures.is_waiting(), "boosted and not ahead: it waits for a pre-buffer");
         refuse_waiting(&queue, &mut captures);
         assert!(!captures.is_waiting(), "no longer waiting: nothing raises a pre-buffer for it");
@@ -1413,7 +1418,7 @@ mod tests {
         let until = Instant::now() + Duration::from_secs(5);
         tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until, boost: true, kind: RequestKind::Capture }).expect("queued");
         // A flow runs: answered busy at once, to nobody.
-        serve(&mut m, &queue, &mut card, true, &mut Captures::default(), &mut |_, _| true, &mut |_, _| None);
+        serve(&mut m, &queue, &mut card, true, false, &mut Captures::default(), &mut |_, _| true, &mut |_, _| None);
         let kept = || spare_lock(&spare).as_ref().map(Vec::capacity);
         assert_eq!(kept(), Some(4321), "the busy answer's buffer is kept");
         keep_spare(&queue, Vec::with_capacity(100));
@@ -1450,7 +1455,7 @@ mod tests {
         let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let (reply, answer) = mpsc::sync_channel(1);
         tx.send(StateRequest { reply, buffer: Vec::new(), until: Instant::now() + Duration::from_secs(5), boost: true, kind: RequestKind::Capture }).expect("queued");
-        serve(&mut m, &queue, &mut card, false, &mut Captures::default(), &mut |_, _| true, &mut |_, _| None);
+        serve(&mut m, &queue, &mut card, false, false, &mut Captures::default(), &mut |_, _| true, &mut |_, _| None);
         let Ok(Reply::Captured(state)) = answer.try_recv() else { panic!("captured") };
         assert_eq!(state.payload.capacity(), len + 4096, "encoded into the spare, not grown");
         assert_eq!(spare_lock(&spare).as_ref().map(Vec::capacity), Some(0), "the request's buffer is kept");
@@ -1476,7 +1481,7 @@ mod tests {
             asked == 1
         };
         let mut captures = Captures::default();
-        serve(&mut m, &queue, &mut card, false, &mut captures, &mut ahead, &mut |_, _| None);
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut ahead, &mut |_, _| None);
         assert!(matches!(first_answer.try_recv(), Ok(Reply::Captured(_))), "the first is captured");
         assert!(second_answer.try_recv().is_err(), "the second is not answered yet");
         assert!(captures.is_waiting(), "it waits until the worker is ahead again");
@@ -1594,7 +1599,7 @@ mod tests {
         tx.send(StateRequest { reply: preset, buffer: Vec::with_capacity(synth_state::PRESET_BYTES), until, boost: true, kind: RequestKind::Preset })
             .expect("queued");
         let mut captures = Captures::default();
-        serve(&mut m, &queue, &mut card, false, &mut captures, &mut |_, _| false, &mut |_, _| None);
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut |_, _| false, &mut |_, _| None);
         assert!(captures.is_waiting(), "the capture still waits: not ahead");
         assert!(!captures.take_paused(), "no pause");
         let Ok(Reply::Preset { raw, current_patch, .. }) = preset_answer.try_recv() else {
@@ -1646,7 +1651,7 @@ mod tests {
         let (reply, _answer) = mpsc::sync_channel(1);
         let expired = Instant::now().checked_sub(Duration::from_millis(1)).expect("an instant");
         tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: expired, boost: true, kind: RequestKind::Preset }).expect("queued");
-        serve(&mut m, &queue, &mut card, false, &mut Captures::default(), &mut |_, _| true, &mut |_, _| None);
+        serve(&mut m, &queue, &mut card, false, false, &mut Captures::default(), &mut |_, _| true, &mut |_, _| None);
         assert_eq!(spare_lock(&preset_spare).as_ref().map(Vec::capacity), Some(4321), "kept as a preset buffer");
         assert!(spare_lock(&spare).is_none(), "not in the capture spare");
     }
@@ -1666,7 +1671,7 @@ mod tests {
             drop(gone);
             let until = Instant::now() + Duration::from_secs(5);
             tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until, boost: true, kind: RequestKind::Preset }).expect("queued");
-            serve(&mut m, &queue, &mut card, flow_busy, &mut Captures::default(), &mut |_, _| true, &mut |_, _| None);
+            serve(&mut m, &queue, &mut card, flow_busy, false, &mut Captures::default(), &mut |_, _| true, &mut |_, _| None);
             assert_eq!(spare_lock(&preset_spare).as_ref().map(Vec::capacity), Some(4321), "busy {flow_busy}: kept as a preset buffer");
             assert!(spare_lock(&spare).is_none(), "busy {flow_busy}: not in the capture spare");
         }
@@ -1677,6 +1682,52 @@ mod tests {
     fn patch_part_from_copy_refuses_a_boot_snapshot_too_short_for_the_slots() {
         let raw = vec![0u8; synth_state::PRESET_BYTES];
         assert_eq!(patch_part_from_copy(5, &raw, &vec![0u8; 0x1000]), None);
+    }
+
+    /// While the V-Synth's MIDI task is hung, a capture is answered `Busy` at once and no pause is
+    /// taken, whether it waits for the pre-buffer or not. A preset read is still served.
+    #[test]
+    fn a_capture_is_busy_while_the_midi_task_is_hung_and_a_preset_read_is_not() {
+        for boost in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+            m.board.xt_ram = synth_state::os_ram_selecting(5);
+            let mut card = CardSlot::new(None);
+            let (spare, preset_spare, threads, parked) =
+                (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+            let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+            let (reply, answer) = mpsc::sync_channel(1);
+            let until = Instant::now() + Duration::from_secs(5);
+            tx.send(StateRequest { reply, buffer: Vec::new(), until, boost, kind: RequestKind::Capture }).expect("queued");
+            let mut captures = Captures::default();
+            serve(&mut m, &queue, &mut card, false, true, &mut captures, &mut |_, _| true, &mut |_, _| None);
+            assert!(matches!(answer.try_recv(), Ok(Reply::Busy(_))), "boost {boost}: busy");
+            assert!(!captures.is_waiting() && !captures.take_paused(), "boost {boost}: no capture");
+        }
+        // A capture already waiting for its pre-buffer is refused the same way.
+        let (tx, rx) = mpsc::channel();
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        m.board.xt_ram = synth_state::os_ram_selecting(5);
+        let mut card = CardSlot::new(None);
+        let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let until = Instant::now() + Duration::from_secs(5);
+        let (reply, answer) = mpsc::sync_channel(1);
+        tx.send(StateRequest { reply, buffer: Vec::new(), until, boost: true, kind: RequestKind::Capture }).expect("queued");
+        let mut captures = Captures::default();
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut |_, _| false, &mut |_, _| None);
+        assert!(captures.is_waiting(), "waiting for the pre-buffer");
+        serve(&mut m, &queue, &mut card, false, true, &mut captures, &mut |_, _| true, &mut |_, _| None);
+        assert!(matches!(answer.try_recv(), Ok(Reply::Busy(_))), "the waiting capture is busy");
+        assert!(!captures.is_waiting() && !captures.take_paused(), "no capture");
+        // The preset read is not refused by the hang.
+        let (reply, answer) = mpsc::sync_channel(1);
+        tx.send(StateRequest { reply, buffer: Vec::with_capacity(synth_state::PRESET_BYTES), until, boost: true, kind: RequestKind::Preset }).expect("queued");
+        serve(&mut m, &queue, &mut card, false, true, &mut Captures::default(), &mut |_, _| true, &mut |_, _| None);
+        let Ok(Reply::Preset { current_patch, .. }) = answer.try_recv() else {
+            panic!("the preset read is served while the MIDI task is hung");
+        };
+        assert_eq!(current_patch, Some(5));
     }
 
     /// A worker answering preset reads on a machine whose XT RAM is `xt_ram`, with `flow_busy` as
@@ -1705,7 +1756,7 @@ mod tests {
                 let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, preset_spare: &preset_spare, threads: &threads, parked: &parked };
                 let mut captures = Captures::default();
                 while !stop.load(Ordering::SeqCst) {
-                    serve(&mut m, &queue, &mut card, flow_busy, &mut captures, &mut |_, _| true, &mut |_, _| None);
+                    serve(&mut m, &queue, &mut card, flow_busy, false, &mut captures, &mut |_, _| true, &mut |_, _| None);
                     std::thread::sleep(Duration::from_millis(1));
                 }
             })
@@ -1862,11 +1913,11 @@ mod tests {
         };
         let (reply, _) = mpsc::sync_channel(1);
         tx.send(StateRequest { reply, buffer: Vec::new(), until, boost: false, kind: RequestKind::Capture }).expect("queued");
-        serve(&mut m, &queue, &mut card, false, &mut captures, &mut ahead, &mut |_, _| None);
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut ahead, &mut |_, _| None);
         assert_eq!(*seen.borrow(), vec![(UNBOOSTED_FIRST_PAUSE, false)], "unboosted: 30 ms");
         let (reply, _) = mpsc::sync_channel(1);
         tx.send(StateRequest { reply, buffer: Vec::new(), until, boost: true, kind: RequestKind::Capture }).expect("queued");
-        serve(&mut m, &queue, &mut card, false, &mut captures, &mut ahead, &mut |_, _| None);
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut ahead, &mut |_, _| None);
         assert_eq!(seen.borrow()[1], (FIRST_PAUSE, true), "boosted: the 80 ms default");
     }
 
