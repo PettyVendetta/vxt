@@ -70,6 +70,10 @@ pub const REFRESH_TIMEOUT: Duration = Duration::from_millis(2500);
 /// browse through patches moves it on with each step, so one capture follows the edit instead of
 /// one per step; short enough that a save made a moment after the edit finds it.
 pub const SETTLE: Duration = Duration::from_secs(1);
+/// A preset read is due at most this long after the first change not yet read, however the changes
+/// keep coming: a controller sweep or a run of `SysEx` must not hold the read back until it stops.
+#[allow(dead_code, reason = "the preset read that calls this comes in a later change")]
+pub const PRESET_CAP: Duration = Duration::from_secs(3);
 /// After any note-on (any channel), the synth counts as playing until this much audio has been
 /// processed, even when no note is held: a player or a sequencer pauses between notes, and a
 /// capture in the gap would land on the next one. Two seconds is a bar at 120 bpm.
@@ -414,6 +418,12 @@ pub struct SavedState {
     changes: AtomicU8,
     /// When the last change came, as nanoseconds from the epoch plus one; zero for none.
     last_change: AtomicU64,
+    /// When the first change not yet read by a preset read came, in the same form as
+    /// `last_change`; zero for none. Set only while zero, so it keeps the first change of a run.
+    preset_first: AtomicU64,
+    /// How many patch inputs (a [`Change::Patch`], [`Change::Edit`] or [`Change::SysEx`]) have
+    /// come since the engine started. Counted on the audio thread, read by the preset read.
+    patch_inputs: AtomicU64,
     /// One bit per (channel, note): set while the note is held. 16 channels x 128 notes.
     held: [AtomicU64; 32],
     /// How much audio the host has processed, in nanoseconds at the host's rate: the clock the
@@ -524,7 +534,12 @@ impl SavedState {
     pub fn note_change(&self, change: Change) {
         self.engine_changed.store(true, Ordering::Relaxed);
         self.changes.fetch_or(change.bit(), Ordering::Relaxed);
-        self.last_change.store(ns_since_epoch(Instant::now()).saturating_add(1), Ordering::Relaxed);
+        let stamp = ns_since_epoch(Instant::now()).saturating_add(1);
+        self.last_change.store(stamp, Ordering::Relaxed);
+        if matches!(change, Change::Patch | Change::Edit | Change::SysEx) {
+            self.patch_inputs.fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = self.preset_first.compare_exchange(0, stamp, Ordering::Relaxed, Ordering::Relaxed);
         let run = self.behind_run.load(Ordering::Relaxed);
         if run != 0 && self.change_reset_run.swap(run, Ordering::Relaxed) != run {
             self.forget_behind();
@@ -687,6 +702,40 @@ impl SavedState {
     fn within(stamp: &AtomicU64, now: Instant, window: Duration) -> bool {
         let last = stamp.load(Ordering::Relaxed);
         last != 0 && Duration::from_nanos(ns_since_epoch(now).saturating_sub(last - 1)) < window
+    }
+
+    /// How many patch inputs have come since the engine started (see `patch_inputs`).
+    #[must_use]
+    #[allow(dead_code, reason = "the preset read that calls this comes in a later change")]
+    pub(crate) fn patch_inputs(&self) -> u64 {
+        self.patch_inputs.load(Ordering::Relaxed)
+    }
+
+    /// Whether a preset read is due at `now`: a change not yet read is [`SETTLE`] old with no
+    /// newer one, or [`PRESET_CAP`] old whatever came since. Unlike [`SavedState::refresh_due`] it
+    /// waits for no quiet: notes held, the transport playing and note-ons do not hold it back.
+    #[must_use]
+    #[allow(dead_code, reason = "the preset read that calls this comes in a later change")]
+    pub(crate) fn preset_due(&self, now: Instant) -> bool {
+        let first = self.preset_first.load(Ordering::Relaxed);
+        first != 0
+            && (!Self::within(&self.last_change, now, SETTLE)
+                || !Self::within(&self.preset_first, now, PRESET_CAP))
+    }
+
+    /// Takes the pending preset read: clears the first change not yet read and returns its stamp
+    /// (zero when none was pending). A read that fails puts the stamp back with
+    /// [`SavedState::preset_read_failed`].
+    #[allow(dead_code, reason = "the preset read that calls this comes in a later change")]
+    pub(crate) fn begin_preset_read(&self) -> u64 {
+        self.preset_first.swap(0, Ordering::Relaxed)
+    }
+
+    /// Puts back the stamp a failed preset read took, so it is due again, unless a change has
+    /// since started a new one.
+    #[allow(dead_code, reason = "the preset read that calls this comes in a later change")]
+    pub(crate) fn preset_read_failed(&self, taken: u64) {
+        let _ = self.preset_first.compare_exchange(0, taken, Ordering::Relaxed, Ordering::Relaxed);
     }
 
     /// Whether the state changed since the newest delta was taken: the change log is not empty.
@@ -2168,5 +2217,80 @@ mod tests {
         assert!(saved.text().is_empty());
         saved.store(&[1, 2, 3, 4]);
         assert_eq!(*saved.text(), encode_base64(&[1, 2, 3, 4]));
+    }
+
+    /// The clock stamp [`SavedState::note_change`] writes for `at`.
+    fn stamp(at: Instant) -> u64 {
+        ns_since_epoch(at).saturating_add(1)
+    }
+
+    /// A preset read is due a [`SETTLE`] after the last change, not before.
+    #[test]
+    fn preset_read_due_a_settle_after_the_last_change() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Edit);
+        let t0 = Instant::now();
+        assert!(!saved.preset_due(t0 + Duration::from_millis(900)), "not settled yet");
+        assert!(saved.preset_due(t0 + SETTLE), "due a second after the edit");
+    }
+
+    /// Changes that keep coming do not hold a preset read back past [`PRESET_CAP`] after the first
+    /// change not yet read: the read is due although the last change is 0.1 s old.
+    #[test]
+    fn preset_read_due_after_cap_even_while_changes_continue() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Controller);
+        let t0 = Instant::now();
+        saved.preset_first.store(stamp(t0), Ordering::Relaxed);
+        // A controller every 0.3 s, the last at 2.9 s: 0.1 s old at 3.0 s.
+        for ms in (200..=2900).step_by(300) {
+            saved.last_change.store(stamp(t0 + Duration::from_millis(ms)), Ordering::Relaxed);
+        }
+        assert!(!saved.preset_due(t0 + Duration::from_millis(2950)), "cap not reached yet");
+        assert!(saved.preset_due(t0 + PRESET_CAP), "due at the cap, last change still recent");
+    }
+
+    /// A held note and a playing transport do not hold a preset read back: it is due a settle
+    /// after the change all the same.
+    #[test]
+    fn preset_read_ignores_held_notes_and_the_transport() {
+        let saved = SavedState::default();
+        saved.note_midi(&[0x90, 60, 100]);
+        saved.note_block(true, 64, 48_000.0, Instant::now());
+        saved.note_midi(&[0xC0, 7]);
+        let t0 = Instant::now();
+        assert_eq!(saved.held_notes(), 1);
+        assert!(saved.preset_due(t0 + SETTLE), "playing and a note held do not wait for quiet");
+    }
+
+    /// A preset read that failed is due again: the read took the pending stamp, and putting it
+    /// back makes the read due once settled.
+    #[test]
+    fn a_failed_preset_read_is_due_again() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Patch);
+        let t0 = Instant::now();
+        assert!(!saved.preset_due(t0 + Duration::from_millis(100)));
+        let taken = saved.begin_preset_read();
+        assert_ne!(taken, 0, "the read took the stamp of the first change");
+        assert!(!saved.preset_due(t0 + Duration::from_hours(1)), "taken, so not due");
+        saved.preset_read_failed(taken);
+        assert!(saved.preset_due(t0 + SETTLE), "due again once settled, after the failure");
+    }
+
+    /// Only a patch, an edit and a `SysEx` message count as patch inputs; a controller, the disk
+    /// and anything else do not.
+    #[test]
+    fn only_patch_edit_and_sysex_count_as_patch_inputs() {
+        let saved = SavedState::default();
+        assert_eq!(saved.patch_inputs(), 0);
+        for change in [Change::Controller, Change::Disk, Change::Other] {
+            saved.note_change(change);
+            assert_eq!(saved.patch_inputs(), 0, "{change:?} is not a patch input");
+        }
+        for (change, count) in [(Change::Patch, 1), (Change::Edit, 2), (Change::SysEx, 3)] {
+            saved.note_change(change);
+            assert_eq!(saved.patch_inputs(), count, "{change:?} is a patch input");
+        }
     }
 }
