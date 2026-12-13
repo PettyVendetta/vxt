@@ -1209,9 +1209,8 @@ mod tests {
         let took = at.elapsed();
         assert!(!with_suffix(&dir.file(), ".new").exists(), "an aborted compaction leaves no copy");
         assert!(!with_suffix(&dir.file(), ".new.tmp").exists(), "an aborted compaction leaves no temporary copy");
-        if !cfg!(debug_assertions) {
-            assert!(took < Duration::from_millis(100), "drop took {took:?}");
-        }
+        // Without the abort the drop would wait for the gated copy; the bound leaves room for busy CI runners.
+        assert!(took < Duration::from_secs(2), "drop took {took:?}");
     }
 
     #[test]
@@ -1284,7 +1283,10 @@ mod tests {
 
     #[test]
     fn cranelift_version_matches_the_lock_file() {
-        let lock = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock")).expect("Cargo.lock");
+        // A Windows checkout may turn the lock file's line endings into CRLF.
+        let lock = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
+            .expect("Cargo.lock")
+            .replace("\r\n", "\n");
         let after = lock.split("name = \"cranelift-codegen\"\n").nth(1).expect("cranelift-codegen in Cargo.lock");
         let version =
             after.lines().next().and_then(|l| l.strip_prefix("version = \"")).and_then(|v| v.split('"').next());
