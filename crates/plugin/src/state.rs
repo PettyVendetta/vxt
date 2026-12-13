@@ -442,6 +442,9 @@ pub struct SavedState {
     /// `last_change`; zero for none. Set only while zero, so it keeps the first change of a run.
     /// Only a patch, edit, `SysEx` or disk change sets it: a controller never makes a read due.
     preset_first: AtomicU64,
+    /// When the last patch, edit, `SysEx` or disk change came, in the same form as `last_change`.
+    /// The settle of a preset read waits for these only, so controllers never delay it.
+    preset_last: AtomicU64,
     /// How many patch inputs (a [`Change::Patch`], [`Change::Edit`] or [`Change::SysEx`]) have
     /// come since the plugin was created. Never reset: a preset apply keeps the count it was armed
     /// at and ends when it moves. Counted on the audio thread, read by the preset read.
@@ -574,6 +577,7 @@ impl SavedState {
             self.patch_inputs.fetch_add(1, Ordering::Relaxed);
         }
         if matches!(change, Change::Patch | Change::Edit | Change::SysEx | Change::Disk) {
+            self.preset_last.store(stamp, Ordering::Relaxed);
             let _ = self.preset_first.compare_exchange(0, stamp, Ordering::Relaxed, Ordering::Relaxed);
         }
         let run = self.behind_run.load(Ordering::Relaxed);
@@ -766,7 +770,7 @@ impl SavedState {
     pub(crate) fn preset_due(&self, now: Instant) -> bool {
         let first = self.preset_first.load(Ordering::Relaxed);
         first != 0
-            && (!Self::within(&self.last_change, now, SETTLE)
+            && (!Self::within(&self.preset_last, now, SETTLE)
                 || !Self::within(&self.preset_first, now, PRESET_CAP))
     }
 
@@ -2398,12 +2402,12 @@ mod tests {
     #[test]
     fn preset_read_due_after_cap_even_while_changes_continue() {
         let saved = SavedState::default();
-        saved.note_change(Change::Controller);
+        saved.note_change(Change::Edit);
         let t0 = Instant::now();
         saved.preset_first.store(stamp(t0), Ordering::Relaxed);
-        // A controller every 0.3 s, the last at 2.9 s: 0.1 s old at 3.0 s.
+        // An edit every 0.3 s, the last at 2.9 s: 0.1 s old at 3.0 s.
         for ms in (200..=2900).step_by(300) {
-            saved.last_change.store(stamp(t0 + Duration::from_millis(ms)), Ordering::Relaxed);
+            saved.preset_last.store(stamp(t0 + Duration::from_millis(ms)), Ordering::Relaxed);
         }
         assert!(!saved.preset_due(t0 + Duration::from_millis(2950)), "cap not reached yet");
         assert!(saved.preset_due(t0 + PRESET_CAP), "due at the cap, last change still recent");
@@ -2448,6 +2452,19 @@ mod tests {
         assert!(!saved.preset_due(later), "no preset read for a controller or another change");
         assert_eq!(saved.begin_preset_read(), 0, "no first change is pending for a read");
         assert_ne!(saved.changes() & Change::Controller.bit(), 0, "the full capture still logs it");
+    }
+
+    /// A controller does not delay a preset read past its settle: the settle waits for patch, edit,
+    /// `SysEx` and disk changes only.
+    #[test]
+    fn a_controller_does_not_delay_a_preset_read_past_its_settle() {
+        let saved = SavedState::default();
+        let t0 = Instant::now();
+        saved.preset_first.store(stamp(t0), Ordering::Relaxed);
+        saved.preset_last.store(stamp(t0), Ordering::Relaxed);
+        // A controller 0.1 s before the settle is over.
+        saved.last_change.store(stamp(t0 + Duration::from_millis(900)), Ordering::Relaxed);
+        assert!(saved.preset_due(t0 + SETTLE + Duration::from_millis(50)), "due a settle after the edit");
     }
 
     /// Only a patch, an edit and a `SysEx` message count as patch inputs; a controller, the disk
