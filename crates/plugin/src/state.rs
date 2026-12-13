@@ -1220,6 +1220,17 @@ impl Hub {
             && !self.preset_pending()
     }
 
+    /// Write the MIDI clock guard's lines the worker kept into perf.log, with their wall times
+    /// (profiling builds only; see `StateRequester::take_guard_lines`).
+    #[cfg(feature = "profiling")]
+    fn flush_guard_lines(&self) {
+        if let Some((requester, _)) = self.ready_requester() {
+            for (stamp, line) in requester.take_guard_lines() {
+                crate::perf::note_line(format!("t={stamp:.3} midi-guard {line}"));
+            }
+        }
+    }
+
     /// One refresh: take the change log, take a delta, and record how it went
     /// ([`SavedState::refresh_ended`]).
     #[allow(clippy::cast_precision_loss, reason = "sizes and times for a log line")]
@@ -1240,12 +1251,7 @@ impl Hub {
         self.saved.refresh_ended(outcome, taken, now);
         #[cfg(feature = "profiling")]
         {
-            // The MIDI clock guard's lines, kept by the worker (see `StateRequester::take_guard_lines`).
-            if let Some((requester, _)) = self.ready_requester() {
-                for line in requester.take_guard_lines() {
-                    crate::perf::note_line(format!("t={:.3} midi-guard {line}", wall_secs()));
-                }
-            }
+            self.flush_guard_lines();
             let faults = after.minor_faults.saturating_sub(before.minor_faults);
             let major = after.major_faults.saturating_sub(before.major_faults);
             let rss_grow = after.peak_rss_bytes.saturating_sub(before.peak_rss_bytes);
@@ -1370,7 +1376,10 @@ impl Hub {
                     hub.run_refresh(now);
                 }
                 #[cfg(feature = "profiling")]
-                log.note(&hub, parked, now);
+                {
+                    hub.flush_guard_lines();
+                    log.note(&hub, parked, now);
+                }
             }
         });
     }

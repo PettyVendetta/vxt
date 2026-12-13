@@ -1986,14 +1986,18 @@ impl ClockPark {
     }
 }
 
-/// Keep a line about the MIDI clock guard for perf.log (profiling builds only). Lines past
-/// `GUARD_LINES` are dropped until the next take (`StateRequester::take_guard_lines`).
+/// Keep a line about the MIDI clock guard for perf.log (profiling builds only), stamped with wall
+/// time. Past `GUARD_LINES` the oldest is dropped (`StateRequester::take_guard_lines`).
 #[cfg(feature = "profiling")]
 fn guard_line(shared: &Shared, line: String) {
-    if let Ok(mut lines) = shared.guard_lines.lock()
-        && lines.len() < GUARD_LINES
-    {
-        lines.push(line);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    if let Ok(mut lines) = shared.guard_lines.lock() {
+        if lines.len() == GUARD_LINES {
+            lines.pop_front();
+        }
+        lines.push_back((stamp, line));
     }
 }
 
@@ -3372,10 +3376,11 @@ mod tests {
         assert_eq!(watch.step(&ram, 3 * MIDI_STALL_CYCLES, true), HangStep::None);
     }
 
-    /// Guard lines reach the requester in order, at most `GUARD_LINES` of them, and are taken once.
+    /// Guard lines reach the requester in order, stamped in wall time, at most `GUARD_LINES` of them
+    /// with the newest kept, and are taken once.
     #[cfg(feature = "profiling")]
     #[test]
-    fn guard_lines_keep_the_first_ones_and_are_taken_once() {
+    fn guard_lines_keep_the_newest_ones_stamped_and_are_taken_once() {
         let shared = Arc::new(Shared::new(0, 4096));
         let (tx, _rx) = std::sync::mpsc::channel();
         let requester = crate::state::StateRequester::new(tx, Arc::clone(&shared));
@@ -3384,7 +3389,10 @@ mod tests {
         }
         let taken = requester.take_guard_lines();
         assert_eq!(taken.len(), GUARD_LINES);
-        assert_eq!(taken.first().map(String::as_str), Some("line 0"));
+        assert_eq!(taken.first().map(|(_, line)| line.as_str()), Some("line 5"));
+        assert_eq!(taken.last().map(|(_, line)| line.as_str()), Some(format!("line {}", GUARD_LINES + 4).as_str()));
+        assert!(taken.iter().all(|(stamp, _)| *stamp > 0.0), "each line carries its wall time");
+        assert!(taken.windows(2).all(|w| w[0].0 <= w[1].0), "stamps in order");
         assert!(requester.take_guard_lines().is_empty());
     }
 
