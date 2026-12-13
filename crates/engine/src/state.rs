@@ -138,6 +138,15 @@ impl From<String> for StateError {
     }
 }
 
+/// What a [`StateRequest`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestKind {
+    /// The whole state, taken with a pause (see [`StateRequester::request`]).
+    Capture,
+    /// The patch memory only, copied without a pause (see [`StateRequester::request_preset`]).
+    Preset,
+}
+
 /// A request from a caller to the worker: send back the state at the next chunk boundary.
 pub(crate) struct StateRequest {
     reply: mpsc::Sender<Reply>,
@@ -146,11 +155,16 @@ pub(crate) struct StateRequest {
     /// When the caller stops waiting: a request still queued or waiting then is dropped unanswered,
     /// so the machine never pauses for nobody.
     until: Instant,
+    kind: RequestKind,
 }
 
 /// The worker's answer to a [`StateRequest`].
 enum Reply {
     Captured(Captured),
+    /// The patch memory copied for a preset request (see [`synth_state::copy_patch_memory`]): `raw`
+    /// is the copy (empty when `current_patch` is `None`, which means the V-Synth OS is not
+    /// running), and `snap` the snapshot the copy is compared with.
+    Preset { raw: Vec<u8>, current_patch: Option<u16>, snap: PathBuf, copy: Duration },
     /// A flow is under way (see [`StateError::Busy`]); the request's buffer comes back unused.
     Busy(Vec<u8>),
     /// The capture gave way (see [`StateError::Yielded`]); the buffer comes back.
@@ -164,6 +178,7 @@ impl Reply {
     fn into_buffer(self) -> Vec<u8> {
         match self {
             Self::Captured(state) => state.payload,
+            Self::Preset { raw, .. } => raw,
             Self::Busy(buffer) | Self::Yielded(buffer) | Self::Behind(buffer) => buffer,
         }
     }
@@ -295,6 +310,19 @@ pub struct StateTiming {
     pub work: Duration,
 }
 
+/// The user's patch memory at the moment of a preset read: [`StateRequester::request_preset`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresetRead {
+    /// The selected patch, the edit buffer and every user slot that differs from the boot snapshot.
+    /// Its `samples` are empty and its `project_saved` is `false`: a preset read does not look at
+    /// them.
+    pub part: PatchPart,
+    /// The boot snapshot's body of each slot in `part.slots`, in the same order.
+    pub boot_slots: Vec<(u16, [u8; BODY_LEN])>,
+    /// How long the worker spent copying the patch memory (its only pause-free work).
+    pub copy: Duration,
+}
+
 /// The user's patch work at the moment of a state capture: the patch part of a
 /// [`crate::WorkCopy`], read from the captured state by [`StateRequester::request_work`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -356,6 +384,42 @@ impl PatchPart {
     }
 }
 
+/// Slot numbers with their bodies, as [`PresetRead::boot_slots`] and [`PatchPart::slots`] hold them.
+type SlotBodies = Vec<(u16, [u8; BODY_LEN])>;
+
+/// The patch part of a preset read: `raw` is the worker's copy of the patch memory (the edit buffer,
+/// then the 512 slots: [`synth_state::copy_patch_memory`]), `base_xt_ram` the boot snapshot's
+/// `xt_ram`. Returns the part and the boot snapshot's body of each slot it lists, in the same order.
+/// `None` unless `raw` is a whole copy. The part's samples are not read and `project_saved` is
+/// `false`.
+pub(crate) fn patch_part_from_copy(current_patch: u16, raw: &[u8], base_xt_ram: &[u8]) -> Option<(PatchPart, SlotBodies)> {
+    if raw.len() != synth_state::PRESET_BYTES {
+        return None;
+    }
+    let (edit, slots) = raw.split_at(BODY_LEN);
+    let edit_buffer: [u8; BODY_LEN] = edit.try_into().ok()?;
+    let mut changed = Vec::new();
+    let mut boot = Vec::new();
+    for (slot, body) in slots.chunks_exact(BODY_LEN).enumerate() {
+        let body: [u8; BODY_LEN] = body.try_into().ok()?;
+        let base = synth_state::user_slot(base_xt_ram, slot);
+        if base != Some(body) {
+            let number = u16::try_from(slot).ok()?;
+            changed.push((number, body));
+            boot.push((number, base.unwrap_or([0; BODY_LEN])));
+        }
+    }
+    let part = PatchPart {
+        current_patch,
+        edit_buffer,
+        edited: edit_buffer[0] != 0,
+        project_saved: false,
+        slots: changed,
+        samples: Vec::new(),
+    };
+    Some((part, boot))
+}
+
 /// The worker's end of the state channel, with what a payload is tagged with.
 pub(crate) struct StateQueue<'a> {
     pub rx: &'a mpsc::Receiver<StateRequest>,
@@ -367,6 +431,8 @@ pub(crate) struct StateQueue<'a> {
     /// unanswered, or answered after its caller left, leaves its buffer here, so the next capture
     /// need not grow a new one.
     pub spare: &'a Mutex<Option<Vec<u8>>>,
+    /// The same for preset reads (`Shared::preset_buffer`).
+    pub preset_spare: &'a Mutex<Option<Vec<u8>>>,
     /// Where a buffer not kept is freed (`Shared::delta_threads`): a few hundred MB, too long to
     /// free on the worker.
     pub threads: &'a DeltaThreads,
@@ -445,6 +511,10 @@ pub(crate) fn serve(
         }
     }
     while let Ok(request) = queue.rx.try_recv() {
+        if request.kind == RequestKind::Preset {
+            serve_preset(m, queue, request, flow_busy, now);
+            continue;
+        }
         if request.until <= now {
             keep_spare(queue, request.buffer);
             continue;
@@ -460,6 +530,22 @@ pub(crate) fn serve(
             }
             captures.waiting = Some((request, now + PREBUFFER_WAIT));
         }
+    }
+}
+
+/// Answer a preset request with the patch memory copied now. It never waits for the pre-buffer
+/// and never pauses the machine, so it is answered even while a capture waits.
+fn serve_preset(m: &Machine, queue: &StateQueue<'_>, request: StateRequest, flow_busy: bool, now: Instant) {
+    if request.until <= now {
+        keep_preset_spare(queue, request.buffer);
+    } else if flow_busy {
+        answer(queue, &request.reply, Reply::Busy(request.buffer));
+    } else {
+        let mut raw = request.buffer;
+        let started = Instant::now();
+        let current_patch = synth_state::copy_patch_memory(&m.board.xt_ram, &mut raw);
+        let copy = started.elapsed();
+        answer(queue, &request.reply, Reply::Preset { raw, current_patch, snap: queue.snap.clone(), copy });
     }
 }
 
@@ -523,10 +609,14 @@ fn scaled(d: Duration, k: f64) -> Duration {
     Duration::from_secs_f64((d.as_secs_f64() * k).min(MAX_PAUSE.as_secs_f64()))
 }
 
-/// Send `reply`; when its caller has gone, its buffer is kept (see [`keep_spare`]).
+/// Send `reply`; when its caller has gone, its buffer is kept (see [`keep_spare`], and
+/// [`keep_preset_spare`] for a preset copy).
 fn answer(queue: &StateQueue<'_>, to: &mpsc::Sender<Reply>, reply: Reply) {
     if let Err(mpsc::SendError(reply)) = to.send(reply) {
-        keep_spare(queue, reply.into_buffer());
+        match reply {
+            Reply::Preset { raw, .. } => keep_preset_spare(queue, raw),
+            other => keep_spare(queue, other.into_buffer()),
+        }
     }
 }
 
@@ -550,7 +640,16 @@ fn keep_larger(spare: &Mutex<Option<Vec<u8>>>, buffer: Vec<u8>) -> Option<Vec<u8
 /// (the engine is stopping), it waits in `parked` and goes with the engine. Normally nothing is
 /// kept while a request is out (its requester took the spare), so there is nothing to free.
 fn keep_spare(queue: &StateQueue<'_>, buffer: Vec<u8>) {
-    let Some(loser) = keep_larger(queue.spare, buffer).filter(|b| b.capacity() > 0) else { return };
+    keep_into(queue, queue.spare, buffer);
+}
+
+/// [`keep_spare`] for the buffer of a preset copy (`StateQueue::preset_spare`).
+fn keep_preset_spare(queue: &StateQueue<'_>, buffer: Vec<u8>) {
+    keep_into(queue, queue.preset_spare, buffer);
+}
+
+fn keep_into(queue: &StateQueue<'_>, spare: &Mutex<Option<Vec<u8>>>, buffer: Vec<u8>) {
+    let Some(loser) = keep_larger(spare, buffer).filter(|b| b.capacity() > 0) else { return };
     // Shared with the thread, so the buffer is still here if the thread cannot be started.
     let slot = Arc::new(Mutex::new(Some(loser)));
     let theirs = Arc::clone(&slot);
@@ -673,13 +772,66 @@ impl StateRequester {
         self.capture(timeout, true)
     }
 
+    /// The user's patch memory now, without a pause: the selected patch, the edit buffer and the
+    /// user slots that differ from the boot snapshot ([`PresetRead`]). The worker copies the patch
+    /// memory between two chunks and answers at once, even while a capture waits for its pre-buffer;
+    /// the comparison runs on the calling thread.
+    ///
+    /// `Ok(None)` when the running OS is not the V-Synth OS or its patch layout is not recognised.
+    ///
+    /// # Errors
+    /// [`StateError::Busy`] at once while a flow through the OS's Disk screens is queued or running.
+    /// [`StateError::Failed`] if the engine has stopped, does not reach a chunk boundary within
+    /// `timeout`, or the cached boot snapshot cannot be read.
+    pub fn request_preset(&self, timeout: Duration) -> Result<Option<PresetRead>, StateError> {
+        let (reply, answered) = mpsc::channel();
+        let buffer = spare_lock(&self.shared.preset_buffer)
+            .take()
+            .unwrap_or_else(|| Vec::with_capacity(synth_state::PRESET_BYTES));
+        let deadline = Instant::now() + timeout;
+        self.tx
+            .send(StateRequest { reply, buffer, until: deadline, kind: RequestKind::Preset })
+            .map_err(|_| "the engine has stopped".to_string())?;
+        let reply = answered.recv_timeout(timeout).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => "the engine did not pause in time".to_string(),
+            mpsc::RecvTimeoutError::Disconnected => "the engine stopped".to_string(),
+        })?;
+        let (raw, current_patch, snap, copy) = match reply {
+            Reply::Preset { raw, current_patch, snap, copy } => (raw, current_patch, snap, copy),
+            Reply::Busy(buffer) => {
+                drop(keep_larger(&self.shared.preset_buffer, buffer));
+                return Err(StateError::Busy);
+            }
+            Reply::Captured(_) | Reply::Yielded(_) | Reply::Behind(_) => {
+                return Err(StateError::Failed("the engine answered a preset request with a capture".into()));
+            }
+        };
+        let Some(current_patch) = current_patch else {
+            drop(keep_larger(&self.shared.preset_buffer, raw));
+            return Ok(None);
+        };
+        let read = base_payload(&snap)
+            .map_err(|e| StateError::Failed(format!("reading the cached boot snapshot: {e}")))
+            .and_then(|base| {
+                let boot = delta::payload_rams(&base).map_err(|e| StateError::Failed(format!("saved state: {e}")))?;
+                patch_part_from_copy(current_patch, &raw, boot.xt_ram)
+                    .ok_or_else(|| StateError::Failed("the patch memory copy is damaged".into()))
+            });
+        // The copy goes back for the next preset read, whatever the outcome.
+        drop(keep_larger(&self.shared.preset_buffer, raw));
+        let (part, boot_slots) = read?;
+        Ok(Some(PresetRead { part, boot_slots, copy }))
+    }
+
     /// A capture and its delta, and with `work` its [`PatchPart`].
     fn capture(&self, timeout: Duration, work: bool) -> Result<(Vec<u8>, StateTiming, Option<PatchPart>), StateError> {
         let deadline = std::time::Instant::now() + timeout;
         let (reply, captured) = mpsc::channel();
         let buffer = spare_lock(&self.shared.state_buffer).take().unwrap_or_default();
         let sent = std::time::Instant::now();
-        self.tx.send(StateRequest { reply, buffer, until: deadline }).map_err(|_| "the engine has stopped".to_string())?;
+        self.tx
+            .send(StateRequest { reply, buffer, until: deadline, kind: RequestKind::Capture })
+            .map_err(|_| "the engine has stopped".to_string())?;
         let reply = captured.recv_timeout(timeout).map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => "the engine did not pause in time".to_string(),
             mpsc::RecvTimeoutError::Disconnected => "the engine stopped".to_string(),
@@ -699,6 +851,10 @@ impl StateRequester {
             Reply::Behind(buffer) => {
                 drop(keep_larger(&self.shared.state_buffer, buffer));
                 return Err(StateError::Behind);
+            }
+            Reply::Preset { raw, .. } => {
+                drop(keep_larger(&self.shared.preset_buffer, raw));
+                return Err(StateError::Failed("the engine answered a capture with a preset copy".into()));
             }
         };
         // The card's file gets the changes made before the capture; a write error is the card's
@@ -841,8 +997,8 @@ mod tests {
             std::thread::spawn(move || {
                 let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
                 let mut card = CardSlot::new(None);
-                let (spare, threads, parked) = (Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-                let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked };
+                let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+                let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
                 let mut captures = Captures::default();
                 while !stop.load(Ordering::SeqCst) {
                     let busy = flow_busy.load(Ordering::SeqCst);
@@ -885,8 +1041,8 @@ mod tests {
                 let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
                 let before = m.payload();
                 let mut card = CardSlot::new(None);
-                let (spare, threads, parked) = (Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-                let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked };
+                let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+                let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
                 let mut captures = Captures::default();
                 while !stop.load(Ordering::SeqCst) {
                     let mut waiting = |_| input.load(Ordering::SeqCst).then_some(GiveWay::Music);
@@ -963,10 +1119,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
-        let (spare, threads, parked) = (Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked };
+        let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let (reply, answer) = mpsc::channel();
-        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until }).expect("queued");
+        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until, kind: RequestKind::Capture }).expect("queued");
         serve(&mut m, &queue, &mut card, false, captures, &mut |_| true, give_way);
         (answer.try_recv().ok(), spare.into_inner().unwrap_or_else(PoisonError::into_inner))
     }
@@ -999,10 +1155,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
-        let (spare, threads, parked) = (Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked };
+        let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let (reply, answer) = mpsc::channel();
-        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: Instant::now() + Duration::from_secs(5) }).expect("queued");
+        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: Instant::now() + Duration::from_secs(5), kind: RequestKind::Capture }).expect("queued");
         let mut captures = Captures::default();
         serve(&mut m, &queue, &mut card, false, &mut captures, &mut |_| false, &mut |_| None);
         assert!(captures.is_waiting(), "not ahead: it waits");
@@ -1053,12 +1209,12 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
-        let (spare, threads, parked) = (Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked };
+        let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let (reply, gone) = mpsc::channel();
         drop(gone);
         let until = Instant::now() + Duration::from_secs(5);
-        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until }).expect("queued");
+        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until, kind: RequestKind::Capture }).expect("queued");
         // A flow runs: answered busy at once, to nobody.
         serve(&mut m, &queue, &mut card, true, &mut Captures::default(), &mut |_| true, &mut |_| None);
         let kept = || spare_lock(&spare).as_ref().map(Vec::capacity);
@@ -1093,10 +1249,10 @@ mod tests {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
         let len = m.payload_len();
-        let (spare, threads, parked) = (Mutex::new(Some(Vec::with_capacity(len + 4096))), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked };
+        let (spare, preset_spare, threads, parked) = (Mutex::new(Some(Vec::with_capacity(len + 4096))), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let (reply, answer) = mpsc::channel();
-        tx.send(StateRequest { reply, buffer: Vec::new(), until: Instant::now() + Duration::from_secs(5) }).expect("queued");
+        tx.send(StateRequest { reply, buffer: Vec::new(), until: Instant::now() + Duration::from_secs(5), kind: RequestKind::Capture }).expect("queued");
         serve(&mut m, &queue, &mut card, false, &mut Captures::default(), &mut |_| true, &mut |_| None);
         let Ok(Reply::Captured(state)) = answer.try_recv() else { panic!("captured") };
         assert_eq!(state.payload.capacity(), len + 4096, "encoded into the spare, not grown");
@@ -1110,13 +1266,13 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
-        let (spare, threads, parked) = (Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked };
+        let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let until = Instant::now() + Duration::from_secs(5);
         let (first, first_answer) = mpsc::channel();
         let (second, second_answer) = mpsc::channel();
-        tx.send(StateRequest { reply: first, buffer: Vec::new(), until }).expect("queued");
-        tx.send(StateRequest { reply: second, buffer: Vec::new(), until }).expect("queued");
+        tx.send(StateRequest { reply: first, buffer: Vec::new(), until, kind: RequestKind::Capture }).expect("queued");
+        tx.send(StateRequest { reply: second, buffer: Vec::new(), until, kind: RequestKind::Capture }).expect("queued");
         let mut asked = 0;
         let mut ahead = |_| {
             asked += 1;
@@ -1163,29 +1319,11 @@ mod tests {
         assert_eq!(captures.expected_pause(), Duration::from_millis(25));
     }
 
-    /// An `xt_ram` the V-Synth OS checks accept: every descriptor a plain 7-bit field, Patch
-    /// Name's first two the OS's own (its signature), and patch 17 (bank 0, program 17) selected.
-    fn os_ram() -> Vec<u8> {
-        const DESC_TABLE: usize = 0x017A_167C;
-        const SETUP: usize = 0x0197_9CD0;
-        let mut ram = vec![0u8; synth_state::EDIT_BUFFER + BODY_LEN];
-        for pid in 0..0x0300 {
-            let boff = if pid < 3 { pid as u8 } else { 0 };
-            let at = DESC_TABLE + pid * 12;
-            ram[at..at + 12].copy_from_slice(&[boff, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0x7F, 0]);
-        }
-        let name0 = DESC_TABLE + 0x0103 * 12;
-        ram[name0..name0 + 12].copy_from_slice(&[0x01, 0x00, 0x07, 0x00, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x7F, 0x00]);
-        ram[name0 + 12..name0 + 24].copy_from_slice(&[0x01, 0x00, 0x07, 0x07, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x7F, 0x00]);
-        ram[SETUP + 2] = 17 << 1;
-        ram
-    }
-
     /// The patch part: the selected patch, the slots that differ from the base, the edit buffer and
     /// its mark; saved only with no edit, no written slot and no unsaved sample; none off the OS.
     #[test]
     fn the_patch_part_reads_the_work_and_whether_it_is_saved() {
-        let base = os_ram();
+        let base = synth_state::os_ram_selecting(17);
         assert!(synth_state::is_vsynth_os_in(&base));
         let mut ram = base.clone();
         let part = PatchPart::read(&ram, &[], &base).expect("the OS runs");
@@ -1221,6 +1359,97 @@ mod tests {
         let other = vec![0u8; base.len()];
         assert_eq!(PatchPart::read(&other, &[], &base), None, "another OS");
         assert_eq!(PatchPart::read(&base, &[], &other), None, "a base of another OS");
+    }
+
+    /// The patch part of a preset copy: the edit buffer and the slots that differ from the boot
+    /// snapshot, each with its boot body; nothing else, and a copy of the wrong size is refused.
+    #[test]
+    fn patch_part_from_copy_lists_only_changed_slots_with_their_boot_bodies() {
+        let base = synth_state::os_ram_selecting(5);
+        let mut raw = vec![0u8; synth_state::PRESET_BYTES];
+        raw[0] = 7;
+        let slot2 = BODY_LEN + 2 * BODY_LEN;
+        raw[slot2..slot2 + BODY_LEN].copy_from_slice(&[1; BODY_LEN]);
+        let (part, boot) = patch_part_from_copy(5, &raw, &base).expect("a whole copy");
+        assert_eq!(part.current_patch, 5);
+        assert_eq!((part.edited, part.edit_buffer[0]), (true, 7));
+        assert_eq!(part.slots, vec![(2, [1; BODY_LEN])]);
+        assert_eq!(boot, vec![(2, [0; BODY_LEN])]);
+        assert!(part.samples.is_empty() && !part.project_saved);
+        assert_eq!(patch_part_from_copy(5, &raw[..raw.len() - 1], &base), None, "a short copy");
+    }
+
+    /// A preset read is answered at once while a capture waits for its pre-buffer, and it does not
+    /// touch the waiting capture or pause the machine.
+    #[test]
+    fn a_preset_request_is_answered_at_once_while_a_capture_waits() {
+        let (tx, rx) = mpsc::channel();
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        m.board.xt_ram = synth_state::os_ram_selecting(5);
+        let mut card = CardSlot::new(None);
+        let (spare, preset_spare, threads, parked) =
+            (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, preset_spare: &preset_spare, threads: &threads, parked: &parked };
+        let until = Instant::now() + Duration::from_secs(5);
+        let (capture, _capture_answer) = mpsc::channel();
+        let (preset, preset_answer) = mpsc::channel();
+        tx.send(StateRequest { reply: capture, buffer: Vec::new(), until, kind: RequestKind::Capture }).expect("queued");
+        tx.send(StateRequest { reply: preset, buffer: Vec::with_capacity(synth_state::PRESET_BYTES), until, kind: RequestKind::Preset })
+            .expect("queued");
+        let mut captures = Captures::default();
+        serve(&mut m, &queue, &mut card, false, &mut captures, &mut |_| false, &mut |_| None);
+        assert!(captures.is_waiting(), "the capture still waits: not ahead");
+        assert!(!captures.take_paused(), "no pause");
+        let Ok(Reply::Preset { raw, current_patch, .. }) = preset_answer.try_recv() else {
+            panic!("the preset is answered at once");
+        };
+        assert_eq!(current_patch, Some(5));
+        assert_eq!(raw.len(), synth_state::PRESET_BYTES);
+    }
+
+    /// A preset read while a flow runs is answered `Busy` at once, not as a failure.
+    #[test]
+    fn a_preset_request_is_busy_while_a_flow_runs() {
+        let (requester, stop, worker) = serving_presets(true, Vec::new());
+        let started = Instant::now();
+        assert_eq!(requester.request_preset(Duration::from_secs(5)), Err(StateError::Busy));
+        assert!(started.elapsed() < Duration::from_secs(2), "a busy answer does not wait");
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("worker");
+    }
+
+    /// Off the V-Synth OS a preset read is `Ok(None)`: there is no patch memory to save.
+    #[test]
+    fn a_preset_read_is_none_off_the_vsynth_os() {
+        let (requester, stop, worker) = serving_presets(false, vec![0; 0x1000]);
+        assert_eq!(requester.request_preset(Duration::from_secs(5)), Ok(None));
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("worker");
+    }
+
+    /// A worker answering preset reads on a machine whose XT RAM is `xt_ram`, with `flow_busy` as
+    /// given. Returns the requester, the stop flag and the thread.
+    fn serving_presets(flow_busy: bool, xt_ram: Vec<u8>) -> (StateRequester, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel();
+        let requester = StateRequester::new(tx, Arc::new(Shared::new(0, 4096)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+                m.board.xt_ram = xt_ram;
+                let mut card = CardSlot::new(None);
+                let (spare, preset_spare, threads, parked) =
+                    (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+                let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, preset_spare: &preset_spare, threads: &threads, parked: &parked };
+                let mut captures = Captures::default();
+                while !stop.load(Ordering::SeqCst) {
+                    serve(&mut m, &queue, &mut card, flow_busy, &mut captures, &mut |_| true, &mut |_| None);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        (requester, stop, worker)
     }
 
     /// Finished delta threads are joined by the next request, so a long-running engine keeps no

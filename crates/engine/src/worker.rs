@@ -179,8 +179,15 @@ pub(crate) fn run(
             preroll: config.options.preroll_frames,
             max_target: config.options.max_fill_frames.max(config.options.target_fill_frames),
         };
-        let state_queue =
-            StateQueue { rx: inputs.state, package: hash.clone(), snap: snap.clone(), spare: &shared.state_buffer, threads: &shared.delta_threads, parked: &shared.parked_buffers };
+        let state_queue = StateQueue {
+            rx: inputs.state,
+            package: hash.clone(),
+            snap: snap.clone(),
+            spare: &shared.state_buffer,
+            preset_spare: &shared.preset_buffer,
+            threads: &shared.delta_threads,
+            parked: &shared.parked_buffers,
+        };
         let queues = Queues {
             frames,
             in_frames: &mut *inputs.in_frames,

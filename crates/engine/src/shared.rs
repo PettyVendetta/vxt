@@ -129,6 +129,9 @@ pub(crate) struct Shared {
     /// ready (so its pages are resident), and handed back after every request. Kept here, not in
     /// a requester, because the plugin makes a new requester for each save.
     pub state_buffer: Mutex<Option<Vec<u8>>>,
+    /// The patch-memory copy of a preset read (`StateRequester::request_preset`), handed back after
+    /// every read the same way as `state_buffer`.
+    pub preset_buffer: Mutex<Option<Vec<u8>>>,
     /// Messages handed to `send_midi_raw` that the worker has not yet taken off its channel. Counted
     /// before the send, so it covers messages the worker has not reached yet.
     pub pending_in: AtomicU64,
@@ -217,6 +220,7 @@ impl Shared {
             skipped_frames: AtomicU64::new(0),
             host_pull: AtomicUsize::new(DEFAULT_HOST_PULL),
             state_buffer: Mutex::new(None),
+            preset_buffer: Mutex::new(None),
             delta_threads: DeltaThreads::default(),
             parked_buffers: Mutex::new(Vec::new()),
             card_status: Mutex::new(CardStatus::default()),

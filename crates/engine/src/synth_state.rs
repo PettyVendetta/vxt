@@ -20,6 +20,7 @@ use machine::Machine;
 
 use crate::controllers::PAD_HOLD_PID;
 use crate::p00::BODY_LEN;
+use crate::patch_waves::PatchLayout;
 
 /// Base P1 virtual address of `m.board.xt_ram` (Area 2).
 const XT_RAM_BASE: u32 = 0x8800_0000;
@@ -59,6 +60,8 @@ const MAX_WAVES: usize = 512;
 const SLOT_BASE: usize = 0x0197_9F30;
 /// Number of user patch slots.
 const SLOTS: usize = 512;
+/// Bytes of a preset read ([`copy_patch_memory`]): the temporary patch, then every user slot.
+pub const PRESET_BYTES: usize = BODY_LEN * (1 + SLOTS);
 
 /// Roland V-Synth XT SysEx Manufacturer / Device / Model ID (`41 10 00 53`, command `12` = DT1).
 const SYSEX_HEADER: [u8; 6] = [0xF0, 0x41, 0x10, 0x00, 0x53, 0x12];
@@ -955,6 +958,44 @@ pub fn current_patch(xt_ram: &[u8]) -> Option<u16> {
     Some(((bank as u16) << 7) | program as u16)
 }
 
+/// Copy the patch memory a preset is saved from into `out`: the temporary patch (the edit buffer),
+/// then the 512 user slots, each as a body in RAM layout. Returns the selected patch
+/// ([`current_patch`]) when the V-Synth OS runs in `xt_ram` with a patch layout it recognises;
+/// otherwise `out` is cleared and `None` is returned. Within [`PRESET_BYTES`] of capacity, `out`
+/// never reallocates, so the copy is safe on the audio worker.
+#[must_use]
+pub fn copy_patch_memory(xt_ram: &[u8], out: &mut Vec<u8>) -> Option<u16> {
+    out.clear();
+    if !is_vsynth_os_in(xt_ram) || PatchLayout::from_xt_ram(xt_ram).is_none() {
+        return None;
+    }
+    let patch = current_patch(xt_ram)?;
+    let edit = xt_ram.get(EDIT_BUFFER..EDIT_BUFFER + BODY_LEN)?;
+    let slots = xt_ram.get(SLOT_BASE..SLOT_BASE + SLOTS * BODY_LEN)?;
+    out.extend_from_slice(edit);
+    out.extend_from_slice(slots);
+    Some(patch)
+}
+
+/// An `xt_ram` the V-Synth OS checks accept, with patch `patch` selected: every descriptor a plain
+/// 7-bit field, Patch Name's first two the OS's own (its signature). The slots are all zero.
+#[cfg(test)]
+pub(crate) fn os_ram_selecting(patch: u8) -> Vec<u8> {
+    let mut ram = vec![0u8; EDIT_BUFFER + BODY_LEN];
+    let table = (DESC_TABLE_VA - XT_RAM_BASE) as usize;
+    for pid in 0..0x0300usize {
+        let boff = if pid < 3 { pid as u8 } else { 0 };
+        let at = table + pid * 12;
+        ram[at..at + 12].copy_from_slice(&[boff, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0x7F, 0]);
+    }
+    let name0 = table + 0x0103 * 12;
+    ram[name0..name0 + 12].copy_from_slice(&[0x01, 0x00, 0x07, 0x00, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x7F, 0x00]);
+    ram[name0 + 12..name0 + 24].copy_from_slice(&[0x01, 0x00, 0x07, 0x07, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x7F, 0x00]);
+    // Part 1's program is the setup block's pid 2 (see `current_patch`): a 7-bit field at byte 2.
+    ram[(SETUP_BASE_VA - XT_RAM_BASE) as usize + 2] = patch << 1;
+    ram
+}
+
 /// Offset between a wave number and the id the OS gives a sample it holds in sample RAM.
 const SAMPLE_ID_BASE: u32 = 2999;
 /// Bytes from a sample record's id to its edited flag, and to its NUL-terminated name.
@@ -1671,6 +1712,26 @@ mod tests {
         assert!(!write_user_slot(&mut ram, SLOTS, &[0xAB; BODY_LEN]));
         assert!(!write_user_slot(&mut ram, 3, &[0xAB; BODY_LEN - 1]));
         assert!(ram.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn copy_patch_memory_copies_edit_buffer_then_slots() {
+        let mut ram = os_ram_selecting(5);
+        ram[EDIT_BUFFER] = 1;
+        ram[SLOT_BASE + 3 * BODY_LEN + 7] = 0xAB;
+        let mut out = Vec::with_capacity(PRESET_BYTES);
+        assert_eq!(copy_patch_memory(&ram, &mut out), Some(5));
+        assert_eq!(out.len(), PRESET_BYTES);
+        assert_eq!(out[0], 1);
+        assert_eq!(out[BODY_LEN + 3 * BODY_LEN + 7], 0xAB);
+        assert_eq!(out.capacity(), PRESET_BYTES, "no growth");
+    }
+
+    #[test]
+    fn copy_patch_memory_gives_none_without_the_vsynth_os() {
+        let mut out = vec![9u8; 4];
+        assert_eq!(copy_patch_memory(&test_ram(), &mut out), None);
+        assert!(out.is_empty());
     }
 
     #[test]
