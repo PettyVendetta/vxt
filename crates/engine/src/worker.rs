@@ -1721,6 +1721,9 @@ const MIDI_STALL_CYCLES: u64 = CPU_HZ * 3;
 /// Guest time the MIDI-in ring may hold unread entries without the read position moving before
 /// captures are refused (the hang is not yet judged, see `MIDI_STALL_CYCLES`).
 const MIDI_REFUSE_CYCLES: u64 = CPU_HZ / 4;
+/// Relinks made again after a rescue's first one, while the ring stays at the held read (see
+/// `MidiHangWatch::relink_again`).
+const MAX_RELINKS: u32 = 3;
 /// The longest a `SysEx` being read (its body waiting for the marker) holds off the refusal: past it, a
 /// ring wedged on a truncated `SysEx` is refused too.
 const SYSEX_REFUSE_CYCLES: u64 = CPU_HZ;
@@ -1734,7 +1737,9 @@ const RELINK_RETRY: u64 = CPU_HZ;
 /// After a drained rescue: the controller setup kept for Program Changes is queued again behind any
 /// waiting `SysEx`, and CC 123 (all notes off) goes out on every channel.
 fn resume_after_drain(m: &mut Machine, card: &mut CardSync) {
-    let keep = card.keep.clone();
+    // The clock source is left out: the receiver is relinked with its flag clear, and the clock source
+    // goes out only once the ring moves (see `MidiGuard::watch`).
+    let keep: Vec<Vec<u8>> = card.keep.iter().filter(|k| !is_clock_source_message(k)).cloned().collect();
     card.assign_controllers(m, keep);
     all_notes_off(m, card);
 }
@@ -1765,6 +1770,8 @@ struct MidiHangWatch {
     pending_rescue: Option<u64>,
     /// The trip found the read on a clock-source DT1's entries: its rescue relinks the receiver and nothing else.
     relink_only: bool,
+    /// Relinks made again after the first one, while the ring stays at the held read (see `relink_again`).
+    relinks: u32,
     /// The cycle the last clock-source `DT1` was pushed into the guest, copied from the card each pass.
     clock_dt1_at: Option<u64>,
     /// The guest ring's write position when that `DT1` was pushed, copied from the card each pass.
@@ -1812,7 +1819,7 @@ impl MidiHangWatch {
     /// list's shape; a list that is no longer that shape is retried for `RELINK_RETRY`, then fails.
     fn rescue(&mut self, ram: &mut [u8], now: u64, input_idle: bool) -> RescueStep {
         let Some(since) = self.pending_rescue else {
-            return RescueStep::None;
+            return self.relink_again(ram, now);
         };
         if self.relink_only {
             if synth_state::rescue_midi_list(ram) {
@@ -1836,6 +1843,26 @@ impl MidiHangWatch {
         }
         if waited >= DRAIN_WAIT + RELINK_RETRY {
             return self.fail();
+        }
+        RescueStep::None
+    }
+
+    /// A relink the MIDI task has undone (the list back in the hang's shape) while the ring is still at the held
+    /// read: relinked again, up to `MAX_RELINKS` times. Past that the rescue waits to fail (see
+    /// `HangStep::RescueFailed`).
+    fn relink_again(&mut self, ram: &mut [u8], now: u64) -> RescueStep {
+        let held_still = self.held.is_some_and(|held| {
+            synth_state::midi_ring(ram).is_some_and(|ring| ring.read == held)
+        });
+        if self.tripped
+            && self.rescued_at.is_some()
+            && self.relinks < MAX_RELINKS
+            && held_still
+            && synth_state::midi_list_hang_shape(ram)
+            && synth_state::rescue_midi_list(ram)
+        {
+            self.relinks += 1;
+            return self.rescued(ram, now, RescueStep::Relinked);
         }
         RescueStep::None
     }
@@ -1877,6 +1904,7 @@ impl MidiHangWatch {
         // judged whatever the gate says, so a recovery is seen during a flow too.
         if self.held.is_some_and(|held| held != ring.read) {
             let tripped = std::mem::take(&mut self.tripped);
+            self.relinks = 0;
             self.held = None;
             self.rescued_at = None;
             self.pending_rescue = None;
@@ -1912,6 +1940,7 @@ impl MidiHangWatch {
             self.held = Some(ring.read);
             self.pending_rescue = Some(now);
             self.relink_only = dt1 == Some(ClockDt1::AtRead);
+            self.relinks = 0;
             return HangStep::Trip;
         }
         // The refusal runs whatever the gate says: a SysEx being read waits for its marker in the ring,
@@ -2065,32 +2094,49 @@ impl MidiGuard {
                 if std::mem::take(&mut self.notes_off_at_recovery) {
                     all_notes_off(m, card);
                 }
+                // The relinked receiver is unlinked again, and only then the clock source goes out.
+                if synth_state::unlink_relinked_receiver(&mut m.board.xt_ram) {
+                    card.set_clock_source(m, clock_external);
+                    self.clock_sent = Some(clock_external);
+                } else {
+                    #[cfg(feature = "profiling")]
+                    guard_line(shared, String::from("recovered list not unlinked"));
+                }
                 #[cfg(feature = "profiling")]
                 guard_line(shared, format!("recovered after_ms={}", (m.cycles - self.hang.tripped_at) * 1000 / CPU_HZ));
             }
             // A rescue that did not help leaves the machine hung: no capture, and no second rescue.
             HangStep::RescueFailed => {
                 #[cfg(feature = "profiling")]
-                guard_line(shared, "rescue failed".into());
+                {
+                    let ring = synth_state::midi_ring(&m.board.xt_ram);
+                    guard_line(
+                        shared,
+                        format!(
+                            "rescue failed shape={} relay_head={} subscribed={:?} read={:x} write={:x}",
+                            synth_state::midi_list_hang_shape(&m.board.xt_ram),
+                            synth_state::midi_relay_head(&m.board.xt_ram),
+                            synth_state::clock_rx_subscribed(&m.board.xt_ram),
+                            ring.map_or(0, |r| r.read),
+                            ring.map_or(0, |r| r.write),
+                        ),
+                    );
+                }
             }
             HangStep::None => {}
         }
         match self.hang.rescue(&mut m.board.xt_ram, m.cycles, m.cycles >= card.reply_until) {
             RescueStep::Drained => {
-                card.set_clock_source(m, clock_external);
-                self.clock_sent = Some(clock_external);
+                self.notes_off_at_recovery = false;
                 resume_after_drain(m, card);
                 #[cfg(feature = "profiling")]
                 guard_line(shared, String::from("rescue drained and relinked"));
             }
             RescueStep::Relinked => {
-                // A relink-only trip sends nothing: the notes-off burst is owed only by a drain-less relink
-                // of an unread DT1, and goes out once the ring moves (see `HangStep::Recovered`).
-                if !self.hang.relink_only {
-                    card.set_clock_source(m, clock_external);
-                    self.clock_sent = Some(clock_external);
-                    self.notes_off_at_recovery = true;
-                }
+                // The receiver is linked with its flag clear, so nothing is sent until the ring moves: the
+                // clock source and, for a drain-less relink of an unread DT1, the notes-off burst (see
+                // `HangStep::Recovered`).
+                self.notes_off_at_recovery |= !self.hang.relink_only;
                 #[cfg(feature = "profiling")]
                 guard_line(shared, String::from("rescue relinked without a drain"));
             }
@@ -3954,7 +4000,7 @@ mod tests {
         assert_eq!(watch.rescue(&mut ram, trip, true), RescueStep::Drained);
         let ring = synth_state::midi_ring(&ram).expect("the ring is known");
         assert_eq!(ring.read, ring.write, "the backlog is dropped");
-        assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(true), "the receiver is relinked");
+        assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(false), "the receiver is relinked");
         assert_eq!(watch.held, Some(ring.write), "held at the drained position");
         assert_eq!(watch.rescue(&mut ram, trip + 1, true), RescueStep::None, "nothing is left to do");
     }
@@ -3969,7 +4015,7 @@ mod tests {
         assert_eq!(ram, before, "no drain, no relink");
         assert!(watch.refusing(), "captures stay refused");
         assert_eq!(watch.rescue(&mut ram, trip + 1, true), RescueStep::Drained, "drained once idle");
-        assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(true));
+        assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(false));
     }
 
     /// Still busy after `DRAIN_WAIT`: the receiver is relinked without a drain, the backlog left unread.
@@ -3980,7 +4026,7 @@ mod tests {
         let read_before = synth_state::midi_ring(&ram).expect("the ring is known").read;
         assert_eq!(watch.rescue(&mut ram, trip + DRAIN_WAIT - 1, false), RescueStep::None);
         assert_eq!(watch.rescue(&mut ram, trip + DRAIN_WAIT, false), RescueStep::Relinked);
-        assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(true), "relinked");
+        assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(false), "relinked");
         assert_eq!(synth_state::midi_ring(&ram).expect("the ring is known").read, read_before, "not drained");
     }
 
@@ -4129,6 +4175,101 @@ mod tests {
         assert!(card.keep.is_empty(), "nothing re-queued");
     }
 
+    /// A relink leaves the receiver linked with its flag clear, so no clock-source DT1 goes out until the
+    /// ring moves: the clock source then follows the unlink at the recovery.
+    #[test]
+    fn the_clock_source_waits_for_the_recovery_after_a_relink() {
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        m.board.xt_ram = hung_with_dt1();
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 0, true);
+        let mut card = CardSync::new(CardMode::VSynth);
+        card.clock_dt1_at = Some(0);
+        card.clock_dt1_write = Some(synth_state::MIDI_RING_START_VA);
+        card.reply_until = u64::MAX;
+        let shared = Shared::new(0, 4096);
+        let mut guard = MidiGuard::default();
+        m.cycles = 0;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        m.cycles = MIDI_STALL_CYCLES;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        m.cycles = MIDI_STALL_CYCLES + DRAIN_WAIT;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        assert_eq!(synth_state::clock_rx_subscribed(&m.board.xt_ram), Some(false), "relinked with the flag clear");
+        assert!(!card.outbox.contains(&crate::controllers::clock_source_message(false)), "no clock source yet");
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 1, true);
+        m.cycles += 1;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        assert!(synth_state::midi_list_hang_shape(&m.board.xt_ram), "unlinked again at the recovery");
+        assert!(card.outbox.contains(&crate::controllers::clock_source_message(false)), "the clock source goes out");
+    }
+
+    /// A drain rescue (the input idle) re-queues the kept setup but not the clock source: the receiver is
+    /// relinked with its flag clear, and the clock source goes out only at the recovery.
+    #[test]
+    fn a_drain_leaves_the_clock_source_to_the_recovery() {
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        m.board.xt_ram = hung_with_dt1();
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 0, true);
+        let mut card = CardSync::new(CardMode::VSynth);
+        card.clock_dt1_at = Some(0);
+        card.clock_dt1_write = Some(synth_state::MIDI_RING_START_VA);
+        card.keep = vec![crate::controllers::clock_source_message(false)];
+        card.reply_until = 0;
+        let shared = Shared::new(0, 4096);
+        let mut guard = MidiGuard::default();
+        m.cycles = 0;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        m.cycles = MIDI_STALL_CYCLES;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        assert!(guard.hang.tripped, "tripped");
+        assert_eq!(synth_state::clock_rx_subscribed(&m.board.xt_ram), Some(false), "relinked with the flag clear");
+        assert!(!card.outbox.contains(&crate::controllers::clock_source_message(false)), "no clock source yet");
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 2, true);
+        m.cycles += 1;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        assert!(card.outbox.contains(&crate::controllers::clock_source_message(false)), "the clock source goes out");
+    }
+
+    /// A hang shape that returns after a relink, with the ring still at the held read, is relinked again,
+    /// up to three times; after that the rescue fails.
+    #[test]
+    fn a_relink_undone_while_the_ring_is_held_is_relinked_up_to_three_times() {
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        m.board.xt_ram = hung_with_dt1();
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 0, true);
+        let mut card = CardSync::new(CardMode::VSynth);
+        card.clock_dt1_at = Some(0);
+        card.clock_dt1_write = Some(synth_state::MIDI_RING_START_VA);
+        card.reply_until = u64::MAX;
+        let shared = Shared::new(0, 4096);
+        let mut guard = MidiGuard::default();
+        m.cycles = 0;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        m.cycles = MIDI_STALL_CYCLES;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        let undo = |m: &mut Machine| {
+            m.board.xt_ram = hung_with_dt1();
+            synth_state::set_midi_ring(&mut m.board.xt_ram, 0, true);
+        };
+        let first = MIDI_STALL_CYCLES + DRAIN_WAIT;
+        m.cycles = first;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        assert!(!synth_state::midi_list_hang_shape(&m.board.xt_ram), "relinked");
+        for k in 1..=3 {
+            undo(&mut m);
+            m.cycles = first + k;
+            guard.watch(&mut m, &mut card, &shared, false, true);
+            assert!(!synth_state::midi_list_hang_shape(&m.board.xt_ram), "relinked again, number {k}");
+        }
+        undo(&mut m);
+        m.cycles = first + 4;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        assert!(synth_state::midi_list_hang_shape(&m.board.xt_ram), "not relinked a fourth time");
+        m.cycles = first + 3 + MIDI_STALL_CYCLES;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        assert!(guard.hang.failed, "the rescue fails");
+    }
+
     /// A relink without a drain (the backlog left unread) also sends CC 123 on every channel, so a note
     /// whose note-off was lost when the ring was full cannot stick.
     #[test]
@@ -4149,9 +4290,10 @@ mod tests {
         assert!(guard.hang.tripped, "tripped");
         m.cycles = MIDI_STALL_CYCLES + DRAIN_WAIT;
         guard.watch(&mut m, &mut card, &shared, false, true);
-        assert_eq!(synth_state::clock_rx_subscribed(&m.board.xt_ram), Some(true), "relinked without a drain");
+        assert_eq!(synth_state::clock_rx_subscribed(&m.board.xt_ram), Some(false), "relinked without a drain");
         assert!(!card.outbox.contains(&[0xB0, 123, 0]), "no CC 123 while the ring is still held");
-        // The MIDI task runs again: the notes-off burst goes out behind the backlog.
+        // A backlog is waiting when the MIDI task runs again: the notes-off burst goes out behind it.
+        card.outbox.push(vec![0xF0, 0x7E, 0xF7]);
         synth_state::set_midi_ring(&mut m.board.xt_ram, 1, true);
         m.cycles += 1;
         guard.watch(&mut m, &mut card, &shared, false, true);
@@ -4253,7 +4395,7 @@ mod tests {
         let (mut watch, trip) = tripped_watch(&mut ram);
         synth_state::set_midi_ring_sysex(&mut ram, true);
         assert_eq!(watch.rescue(&mut ram, trip + DRAIN_WAIT, false), RescueStep::Relinked);
-        assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(true), "relinked");
+        assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(false), "relinked");
     }
 
     /// The list breaking while the rescue waits for an idle input leaves the ring untouched: nothing is

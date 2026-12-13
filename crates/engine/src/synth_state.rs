@@ -855,15 +855,15 @@ pub(crate) fn drain_midi_ring(ram: &mut [u8]) -> bool {
     }
 }
 
-/// Relink the clock receiver behind the relay (see [`rescue_midi_hang`]). `None` when a write falls
-/// outside `ram`, which a checked shape never does.
+/// Relink the clock receiver behind the relay (see [`rescue_midi_hang`]). Its subscription flag stays clear:
+/// a clock-source `DT1` sent while the receiver is linked would insert it a second time, and a re-delivered
+/// one would only clear the flag again. `None` when a write falls outside `ram`, which a checked shape never does.
 fn relink_clock_receiver(ram: &mut [u8]) -> Option<()> {
     let (clock, relay) = (CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA);
     set_ram_u32(ram, relay + NODE_NEXT, clock)?;
     set_ram_u32(ram, relay + NODE_PREV, clock)?;
     set_ram_u32(ram, clock + NODE_NEXT, relay)?;
-    set_ram_u32(ram, clock + NODE_PREV, relay)?;
-    set_ram_byte(ram, clock + CLOCK_RX_SUBSCRIBED, 1)
+    set_ram_u32(ram, clock + NODE_PREV, relay)
 }
 
 /// The list part of the hang's shape: the relay alone on the port and the receiver unlinked, pointing
@@ -886,6 +886,29 @@ pub(crate) fn midi_list_hang_shape(ram: &[u8]) -> bool {
 /// says (the rescue at the drain deadline, which drops nothing). Returns whether it relinked.
 pub(crate) fn rescue_midi_list(ram: &mut [u8]) -> bool {
     midi_list_hang_shape(ram) && relink_clock_receiver(ram).is_some()
+}
+
+/// Undo a relink (see [`rescue_midi_list`]) once the ring has moved: the receiver is unlinked again, so the
+/// list is the unsubscribed shape `midi_list_hang_shape` describes. Only a list linked as the relink left it
+/// (receiver behind the relay, flag clear) is changed; a list already in that shape is left as it is. Returns
+/// whether the list is in that shape afterwards.
+pub(crate) fn unlink_relinked_receiver(ram: &mut [u8]) -> bool {
+    if midi_list_hang_shape(ram) {
+        return true;
+    }
+    if !midi_layout_known(ram) {
+        return false;
+    }
+    let (clock, relay) = (CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA);
+    let relinked = ram_u32(ram, MIDI_PORT_VA) == Some(relay)
+        && node_u32(ram, relay, NODE_NEXT) == Some(clock)
+        && node_u32(ram, relay, NODE_PREV) == Some(clock)
+        && node_u32(ram, clock, NODE_NEXT) == Some(relay)
+        && node_u32(ram, clock, NODE_PREV) == Some(relay)
+        && ram_byte(ram, clock + CLOCK_RX_SUBSCRIBED) == Some(0);
+    relinked
+        && set_ram_u32(ram, relay + NODE_NEXT, relay).is_some()
+        && set_ram_u32(ram, relay + NODE_PREV, relay).is_some()
 }
 
 /// End the hang: relink the clock receiver behind the relay, so the stuck broadcast reaches its
@@ -2184,7 +2207,9 @@ mod tests {
     fn rescue_relinks_the_receiver_behind_the_relay() {
         let mut ram = hung_midi_ram();
         assert!(rescue_midi_hang(&mut ram));
-        assert_eq!(ram, midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA]), "the list is the two nodes, relay first");
+        let mut linked = midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA]);
+        set_ram_byte(&mut linked, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, 0).expect("in test RAM");
+        assert_eq!(ram, linked, "the list is the two nodes, relay first, the flag clear");
         assert!(!midi_hang_shape(&ram));
         assert!(!keep_midi_relay_first(&mut ram), "already relay first");
         assert!(!rescue_midi_hang(&mut ram), "a second rescue does nothing");
@@ -2312,5 +2337,36 @@ mod clock_dt1_ring_tests {
     #[test]
     fn an_unknown_layout_is_none() {
         assert_eq!(clock_dt1_state(&vec![0; 0x20000], START), None);
+    }
+}
+
+#[cfg(test)]
+mod relink_tests {
+    use super::*;
+
+    #[test]
+    fn a_relink_leaves_the_subscribed_flag_clear() {
+        let mut ram = hung_midi_ram();
+        assert!(rescue_midi_list(&mut ram));
+        assert!(midi_relay_head(&ram), "the relay heads the list with the receiver behind it");
+        assert_eq!(clock_rx_subscribed(&ram), Some(false), "flag clear");
+    }
+
+    #[test]
+    fn an_unlink_restores_the_unsubscribed_list_from_a_relink() {
+        let mut ram = hung_midi_ram();
+        assert!(rescue_midi_list(&mut ram));
+        assert!(unlink_relinked_receiver(&mut ram), "unlinked");
+        assert!(midi_list_hang_shape(&ram), "the hang's unsubscribed shape again");
+    }
+
+    #[test]
+    fn an_unlink_leaves_a_list_whose_flag_is_set_alone() {
+        let mut ram = hung_midi_ram();
+        assert!(rescue_midi_list(&mut ram));
+        set_ram_byte(&mut ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, 1).expect("in test RAM");
+        let before = ram.clone();
+        assert!(!unlink_relinked_receiver(&mut ram), "not restored");
+        assert_eq!(ram, before, "RAM untouched");
     }
 }
