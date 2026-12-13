@@ -1042,6 +1042,23 @@ impl StateRequester {
 /// snapshot version, the snapshot is unreadable or is not the base the delta was made against, or
 /// the delta is damaged.
 pub(crate) fn restore(delta_bytes: &[u8], package: &str, snap: &Path) -> Result<Machine, String> {
+    check_delta(delta_bytes, package)?;
+    let base = base_payload(snap, package).map_err(|e| format!("reading the cached boot snapshot: {e}"))?;
+    from_base(delta_bytes, package, &base)
+}
+
+/// As [`restore`], on a base payload already in memory: the plain snapshot payload the delta was made
+/// against (see [`cache::snapshot_payload`]), not a file.
+///
+/// # Errors
+/// As [`restore`], except that the snapshot is not read.
+pub(crate) fn restore_on(delta_bytes: &[u8], package: &str, base: &[u8]) -> Result<Machine, String> {
+    check_delta(delta_bytes, package)?;
+    from_base(delta_bytes, package, base)
+}
+
+/// Whether a delta is for `package` and the current snapshot version.
+fn check_delta(delta_bytes: &[u8], package: &str) -> Result<(), String> {
     let info = delta::inspect(delta_bytes).map_err(|e| format!("saved state: {e}"))?;
     if info.package != package {
         return Err("the saved state is for a different package".into());
@@ -1053,8 +1070,12 @@ pub(crate) fn restore(delta_bytes: &[u8], package: &str, snap: &Path) -> Result<
             machine::SNAPSHOT_VERSION
         ));
     }
-    let base = base_payload(snap, package).map_err(|e| format!("reading the cached boot snapshot: {e}"))?;
-    Machine::from_delta(&base, delta_bytes, package).map_err(|e| match e {
+    Ok(())
+}
+
+/// The machine a delta describes, on `base`.
+fn from_base(delta_bytes: &[u8], package: &str, base: &[u8]) -> Result<Machine, String> {
+    Machine::from_delta(base, delta_bytes, package).map_err(|e| match e {
         DeltaError::BaseMismatch => "the saved state was made against a different boot snapshot".to_string(),
         other => format!("saved state: {other}"),
     })

@@ -121,45 +121,52 @@ pub(crate) fn run(
         let snap = cache::snapshot_path_for(&config.cache_dir, &hash, config.card);
         // A saved state is rebuilt on the cached boot snapshot (booted first if the cache has none).
         // When it cannot be used, the engine starts as it would without one, and says why.
+        let mut booted: Option<Machine> = None;
         let restored = match config.restore.as_deref() {
             None => None,
             Some(delta) => {
                 // A snapshot that does not open here (missing, an older build's plain file, or another
-                // computer's) is rebuilt first, so the saved state is not dropped for it. A snapshot that
-                // opens stays read for the restore below.
-                if state::base_payload(&snap, &hash).is_err()
-                    && boot_card(config, shared, stop, &hash, &base_snap, &snap)?.is_none()
-                {
-                    return Ok(());
+                // computer's) is rebuilt first, so the saved state is not dropped for it. The machine this
+                // start boots is kept: it is the fallback when the file it wrote does not open.
+                if state::base_payload(&snap, &hash).is_err() {
+                    match boot_card(config, shared, stop, &hash, &base_snap, &snap)? {
+                        Some(m) => booted = Some(m),
+                        None => return Ok(()),
+                    }
                 }
-                Some(state::restore(delta, &hash, &snap))
+                Some(restore_saved(delta, &hash, &snap, booted.as_ref()))
             }
         };
         let (mut m, from_cache, report) = match restored {
             Some(Ok(m)) => {
                 cache::remove_stale_snapshots(&config.cache_dir, &hash, config.card, &snap);
-                (m, true, RestoreReport::Restored)
+                (m, booted.is_none(), RestoreReport::Restored)
             }
             other => {
                 let report = match other {
                     Some(Err(reason)) => RestoreReport::Fresh(reason),
                     _ => RestoreReport::NotRequested,
                 };
-                let cached = if snap.is_file() {
-                    shared.set_status(Status::LoadingSnapshot);
-                    cache::load_snapshot(&snap, &hash).ok()
+                if let Some(fresh) = booted {
+                    // This start booted, so the machine is as fresh as it gets: no second boot.
+                    (fresh, false, report)
                 } else {
-                    None
-                };
-                match cached {
-                    Some(m) => {
-                        cache::remove_stale_snapshots(&config.cache_dir, &hash, config.card, &snap);
-                        (m, true, report)
+                    let cached = if snap.is_file() {
+                        shared.set_status(Status::LoadingSnapshot);
+                        cache::load_snapshot(&snap, &hash).ok()
+                    } else {
+                        None
+                    };
+                    match cached {
+                        Some(m) => {
+                            cache::remove_stale_snapshots(&config.cache_dir, &hash, config.card, &snap);
+                            (m, true, report)
+                        }
+                        None => match boot_card(config, shared, stop, &hash, &base_snap, &snap)? {
+                            Some(m) => (m, false, report),
+                            None => return Ok(()),
+                        },
                     }
-                    None => match boot_card(config, shared, stop, &hash, &base_snap, &snap)? {
-                        Some(m) => (m, false, report),
-                        None => return Ok(()),
-                    },
                 }
             }
         };
@@ -472,6 +479,22 @@ fn boot_card(
     cache_snapshot(config, &m, hash, config.card, target_snap);
     m.set_block_timing(config.options.jit && config.options.jit_block_timing);
     Ok(Some(m))
+}
+
+/// Rebuild a saved state on the boot snapshot at `snap`. The file is the base when it opens. When it does
+/// not, and this start booted (`booted`), the machine that was booted is the base instead: its snapshot
+/// bytes are the ones the file was written from, so the saved state still restores exactly.
+fn restore_saved(delta: &[u8], hash: &str, snap: &Path, booted: Option<&Machine>) -> Result<Machine, String> {
+    match booted {
+        Some(fresh) if state::base_payload(snap, hash).is_err() => {
+            let base = fresh
+                .snapshot_bytes()
+                .and_then(|bytes| machine::delta::snapshot_payload_from(bytes.as_slice()))
+                .map_err(|e| format!("reading the boot snapshot: {e}"))?;
+            state::restore_on(delta, hash, &base)
+        }
+        _ => state::restore(delta, hash, snap),
+    }
 }
 
 /// Write a machine's boot snapshot to `target` for `hash` and `card`, sealed (see [`cache::save_snapshot`]),
