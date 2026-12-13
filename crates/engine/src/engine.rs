@@ -248,7 +248,8 @@ pub struct Stats {
     /// Engine frames the audio side skipped: the pre-buffer of a state capture, dropped for a note
     /// (see `AudioPort::skip_boost`). Not heard; `consumed` counts them, and they are not underruns.
     pub skipped_frames: u64,
-    /// Skips the audio side took, and skips it refused for loud excess (profiling builds only).
+    /// Skips the audio side took, silent and forced alike (profiling builds only). The forced ones are
+    /// also in `skips_forced`.
     #[cfg(feature = "profiling")]
     pub skips_popped: u64,
     /// See `skips_popped` (profiling builds only).

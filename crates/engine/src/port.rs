@@ -15,7 +15,9 @@ const SKIP_MIN: usize = 88;
 const XFADE: usize = 441;
 
 /// Peak level under which skipped audio counts as silence, about -54 dBFS. A skip drops only audio
-/// this quiet: louder audio (a release tail, a delay, an arpeggio, external input) is not dropped,
+/// this quiet, unless the transport plays or external input is in use (`loud_ok`): then louder excess
+/// of at least [`XFADE`] frames is dropped too, with the crossfade, since a note would wait for it.
+/// Otherwise louder audio (a release tail, a delay, an arpeggio, external input) is not dropped,
 /// because the jump would be heard.
 const SKIP_SILENT: f32 = 0.002;
 
