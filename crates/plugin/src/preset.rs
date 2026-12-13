@@ -940,6 +940,23 @@ mod tests {
         assert_eq!(hub.keep_preset(&patch, epoch, generation), Kept::Changed, "a disk change lifts the freeze");
     }
 
+    /// A controller or any other change after a failed apply does not lift the freeze: a stream of
+    /// controllers while the synth plays must not overwrite the offered preset with the machine.
+    #[test]
+    fn a_controller_or_other_change_after_a_failed_apply_keeps_the_freeze() {
+        let hub = vsynth_hub();
+        let patch = part(7, 4, vec![(16, [5; BODY_LEN])]);
+        hub.arm_preset(preset_from_part(&patch));
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        tend(&hub);
+        hub.plant_flow_answer(Owner::Preset, Err(DiskError::NotVSynth));
+        tend(&hub);
+        let (epoch, generation) = (hub.work.epoch(), hub.generation());
+        hub.saved.note_change(Change::Controller);
+        hub.saved.note_change(Change::Other);
+        assert_eq!(hub.keep_preset(&patch, epoch, generation), Kept::Unchanged, "still frozen");
+    }
+
     /// A read that the apply holds back is not asked, and its change stays due: once the apply is
     /// over, the read takes it.
     #[test]

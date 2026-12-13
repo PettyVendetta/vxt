@@ -424,8 +424,10 @@ pub struct SavedState {
     /// come since the plugin was created. Never reset: a preset apply keeps the count it was armed
     /// at and ends when it moves. Counted on the audio thread, read by the preset read.
     patch_inputs: AtomicU64,
-    /// How many changes of any kind have been logged, since the plugin was created (never reset).
-    /// A failed preset apply keeps the count it ended at, so any change logged after it lifts the
+    /// How many user changes have been logged (a [`Change::Patch`], [`Change::Edit`],
+    /// [`Change::SysEx`] or [`Change::Disk`]), since the plugin was created (never reset). Controllers
+    /// and other changes are not counted: a stream of them must not lift a failed apply's freeze. A
+    /// failed preset apply keeps the count it ended at, so a user change logged after it lifts the
     /// freeze on the stored preset.
     logged: AtomicU64,
     /// One bit per (channel, note): set while the note is held. 16 channels x 128 notes.
@@ -540,7 +542,9 @@ impl SavedState {
         self.changes.fetch_or(change.bit(), Ordering::Relaxed);
         let stamp = ns_since_epoch(Instant::now()).saturating_add(1);
         self.last_change.store(stamp, Ordering::Relaxed);
-        self.logged.fetch_add(1, Ordering::Relaxed);
+        if matches!(change, Change::Patch | Change::Edit | Change::SysEx | Change::Disk) {
+            self.logged.fetch_add(1, Ordering::Relaxed);
+        }
         if matches!(change, Change::Patch | Change::Edit | Change::SysEx) {
             self.patch_inputs.fetch_add(1, Ordering::Relaxed);
         }
@@ -715,7 +719,7 @@ impl SavedState {
         self.patch_inputs.load(Ordering::Relaxed)
     }
 
-    /// How many changes of any kind have been logged (see `logged`).
+    /// How many user changes have been logged (see `logged`).
     #[must_use]
     pub(crate) fn logged_changes(&self) -> u64 {
         self.logged.load(Ordering::Relaxed)
