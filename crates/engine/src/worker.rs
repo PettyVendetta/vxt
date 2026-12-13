@@ -1815,6 +1815,8 @@ struct MidiHangWatch {
     rescued_at: Option<u64>,
     /// A rescue did not get the ring moving: stays hung, no further rescue.
     failed: bool,
+    /// The cycle the gate last opened, while it stays open (see `step`).
+    gate_open_since: Option<u64>,
     /// The cycle of a trip whose rescue waits for an idle input (see [`MidiHangWatch::rescue`]).
     pending_rescue: Option<u64>,
     /// The cycle of the trip, for the recovery's log line (profiling builds only).
@@ -1902,26 +1904,39 @@ impl MidiHangWatch {
             self.last_read = Some((ring.read, now));
             return if tripped { HangStep::Recovered } else { HangStep::None };
         }
+        // The gate's open time: a trip needs the gate open for the whole stall, so a load that just
+        // ended does not trip on the stall it waited through.
         if !gate {
-            // A shut gate restarts the stall timer and nothing else.
-            self.last_read = None;
-            return HangStep::None;
+            self.gate_open_since = None;
+        } else if self.gate_open_since.is_none() {
+            self.gate_open_since = Some(now);
         }
         if self.last_read.is_none_or(|(read, _)| read != ring.read) || ring.write == ring.read {
             self.last_read = Some((ring.read, now));
             return HangStep::None;
         }
         let since = self.last_read.map_or(now, |(_, at)| at);
-        if !self.tripped && now.saturating_sub(since) >= MIDI_STALL_CYCLES && synth_state::midi_hang_shape(ram) {
+        // The trip is judged first, with the gate open for the whole stall.
+        let open_since = self.gate_open_since.unwrap_or(now);
+        if gate
+            && !self.tripped
+            && now.saturating_sub(since) >= MIDI_STALL_CYCLES
+            && now.saturating_sub(open_since) >= MIDI_STALL_CYCLES
+            && synth_state::midi_hang_shape(ram)
+        {
             self.tripped = true;
             self.held = Some(ring.read);
             self.pending_rescue = Some(now);
             return HangStep::Trip;
         }
-        // Refused at once, before any trip: a SysEx being read waits for its marker in the ring: that is no stall.
+        // The refusal runs whatever the gate says: a SysEx being read waits for its marker in the ring,
+        // for a second at most.
         let refuse_after = if ring.sysex { SYSEX_REFUSE_CYCLES } else { MIDI_REFUSE_CYCLES };
         if !self.tripped && self.held.is_none() && now.saturating_sub(since) >= refuse_after {
             self.held = Some(ring.read);
+            return HangStep::None;
+        }
+        if !gate {
             return HangStep::None;
         }
         if self.tripped && !self.failed && let Some(at) = self.rescued_at && now.saturating_sub(at) >= MIDI_STALL_CYCLES {
@@ -3739,5 +3754,17 @@ mod tests {
         assert_eq!(park.edge(look(long + 1, FlowState::Queued, true, false, false)), ParkEdge::Park, "parked again");
         assert!(!park.flow_may_start(look(long + 1, FlowState::Queued, true, false, false)), "waits for the receiver");
         assert!(park.flow_may_start(look(long + 1 + PARK_TIMEOUT_CYCLES, FlowState::Queued, true, false, false)));
+    }
+
+    /// A stall with the gate shut for a load is refused at once, and never tripped while the gate is shut.
+    #[test]
+    fn a_stall_with_the_gate_shut_is_refused_but_not_tripped() {
+        let ram = midi_watch_ram(true, 0, true);
+        let mut watch = MidiHangWatch::default();
+        assert_eq!(watch.step(&ram, 0, false), HangStep::None);
+        assert_eq!(watch.step(&ram, MIDI_REFUSE_CYCLES, false), HangStep::None);
+        assert!(watch.refusing(), "refused while the gate is shut");
+        assert_eq!(watch.step(&ram, 10 * MIDI_STALL_CYCLES, false), HangStep::None);
+        assert!(!watch.tripped, "no trip while the gate is shut");
     }
 }
