@@ -112,6 +112,11 @@ pub(crate) fn run(
             .with_context(|| format!("hashing {}", config.package.display()))?;
         fs::create_dir_all(&config.cache_dir)
             .with_context(|| format!("creating {}", config.cache_dir.display()))?;
+        // An older build's plain snapshot becomes the sealed one before anything reads the cache.
+        cache::adopt_plain_snapshot(&config.cache_dir, &hash, CardMode::VSynth);
+        if config.card != CardMode::VSynth {
+            cache::adopt_plain_snapshot(&config.cache_dir, &hash, config.card);
+        }
         let base_snap = cache::snapshot_path_for(&config.cache_dir, &hash, CardMode::VSynth);
         let snap = cache::snapshot_path_for(&config.cache_dir, &hash, config.card);
         // A saved state is rebuilt on the cached boot snapshot (booted first if the cache has none).

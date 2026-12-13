@@ -179,6 +179,27 @@ pub fn save_snapshot(m: &Machine, path: &Path, hash: &str) -> io::Result<()> {
     write_sealed(path, hash, m.snapshot_bytes()?)
 }
 
+/// Seal an older build's plain snapshot of `hash` and `card` in place of that file, so the first start
+/// after an update keeps the snapshot its saved projects were made against. Does nothing when the sealed
+/// file exists or there is no plain file of the current version. The plain bytes must load as a machine
+/// first, and are sealed exactly as they are (no re-encoding), through the temp file of [`save_snapshot`];
+/// only then is the plain file deleted. Any error leaves both files as they are, and the normal boot path
+/// then makes a sealed file.
+pub fn adopt_plain_snapshot(cache_dir: &Path, hash: &str, card: CardMode) {
+    let sealed_path = snapshot_path_for(cache_dir, hash, card);
+    let plain_path = plain_snapshot_path_for(cache_dir, hash, card);
+    if sealed_path.exists() || !plain_path.is_file() {
+        return;
+    }
+    let Ok(plain) = fs::read(&plain_path) else { return };
+    if machine::snapshot::load_from(plain.as_slice()).is_err() {
+        return;
+    }
+    if write_sealed(&sealed_path, hash, plain).is_ok() {
+        let _ = fs::remove_file(&plain_path);
+    }
+}
+
 /// Load the boot snapshot that [`save_snapshot`] wrote to `path` for `hash`.
 ///
 /// # Errors
@@ -283,6 +304,52 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create test dir");
         dir
+    }
+
+    /// A small machine that has run a little, as the snapshot tests build theirs.
+    fn small_machine() -> Machine {
+        let mut flash = vec![0xFF_u8; 0x1000];
+        let code: [u16; 5] = [0xD202, 0x7101, 0x2212, 0xAFFC, 0x0009];
+        for (i, w) in code.iter().enumerate() {
+            flash[2 * i..2 * i + 2].copy_from_slice(&w.to_le_bytes());
+        }
+        flash[0x0C..0x10].copy_from_slice(&0xAC00_0000_u32.to_le_bytes());
+        let mut m = Machine::new(flash, machine::Model::VSynth, None);
+        m.run(1_000, None);
+        m
+    }
+
+    #[test]
+    fn plain_snapshot_is_adopted_exactly() {
+        let dir = temp_dir("adopt");
+        let hash = "adoptme";
+        let m = small_machine();
+        let plain_path = plain_snapshot_path_for(&dir, hash, CardMode::VSynth);
+        m.save_state(&plain_path).expect("write a plain snapshot");
+        let plain = fs::read(&plain_path).expect("read it back");
+
+        adopt_plain_snapshot(&dir, hash, CardMode::VSynth);
+
+        let sealed_path = snapshot_path_for(&dir, hash, CardMode::VSynth);
+        assert!(!plain_path.exists(), "the plain file is gone once it is sealed");
+        assert_eq!(open_snapshot(&sealed_path, hash).expect("the sealed file opens"), plain, "the bytes are sealed as they were");
+        let loaded = load_snapshot(&sealed_path, hash).expect("the adopted snapshot loads");
+        assert_eq!(loaded.snapshot_bytes().expect("bytes"), m.snapshot_bytes().expect("bytes"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn garbage_plain_snapshot_is_left_alone() {
+        let dir = temp_dir("adopt-garbage");
+        let hash = "adoptjunk";
+        let plain_path = plain_snapshot_path_for(&dir, hash, CardMode::VSynth);
+        fs::write(&plain_path, b"not a snapshot at all").expect("write garbage");
+
+        adopt_plain_snapshot(&dir, hash, CardMode::VSynth);
+
+        assert_eq!(fs::read(&plain_path).expect("still there"), b"not a snapshot at all");
+        assert!(!snapshot_path_for(&dir, hash, CardMode::VSynth).exists(), "no sealed file is made");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
