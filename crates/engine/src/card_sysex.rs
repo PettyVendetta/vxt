@@ -649,6 +649,22 @@ impl SysexOutbox {
         self.queue.extend(messages.into_iter().map(|msg| Queued { msg, file: true }));
     }
 
+    /// Whether the message at the head of the queue matches `pred` (the queue's order is kept: a held head holds
+    /// everything behind it).
+    pub fn head_is(&self, pred: impl Fn(&[u8]) -> bool) -> bool {
+        self.queue.front().is_some_and(|q| pred(&q.msg))
+    }
+
+    /// How many messages equal to `msg` are waiting.
+    #[cfg(test)]
+    #[must_use]
+    pub fn count(&self, msg: &[u8]) -> usize {
+        self.queue
+            .iter()
+            .filter(|q| q.msg.as_slice() == msg)
+            .count()
+    }
+
     /// Drop the waiting messages `drop` matches, except loaded-file messages; the rest keep their order.
     pub fn clear_where(&mut self, drop: impl Fn(&[u8]) -> bool) {
         self.queue.retain(|q| q.file || !drop(&q.msg));

@@ -876,7 +876,7 @@ pub(crate) fn hold_clock_dt1(ram: &mut [u8]) -> usize {
 }
 
 /// Drop the MIDI-in backlog a hang left unread: the read position moves to the write position. Only
-/// when the layout is known and no `SysEx` is being read (its body waits for the marker). Returns
+/// when the layout is known and no `SysEx` is being read (its body waits for its F7). Returns
 /// whether it drained.
 pub(crate) fn drain_midi_ring(ram: &mut [u8]) -> bool {
     match midi_ring(ram) {
@@ -2174,7 +2174,7 @@ mod tests {
         let mut ram = healthy_midi_ram();
         set_midi_ring(&mut ram, 2, true);
         set_midi_ring_sysex(&mut ram, true);
-        assert!(!drain_midi_ring(&mut ram), "a SysEx body waits for its marker");
+        assert!(!drain_midi_ring(&mut ram), "a SysEx body waits for its F7");
         assert_eq!(midi_ring(&ram).map(|r| r.read), Some(MIDI_RING_START_VA + 8));
         set_midi_ring_sysex(&mut ram, false);
         assert!(drain_midi_ring(&mut ram));
@@ -2393,7 +2393,7 @@ mod clock_dt1_ring_tests {
     }
 
     #[test]
-    fn a_read_past_its_marker_is_passed() {
+    fn a_read_past_its_last_body_entry_is_passed() {
         assert_eq!(state(&ring(1, 6, 6)), Some(ClockDt1::Passed));
         assert_eq!(state(&ring(1, 9, 9)), Some(ClockDt1::Passed));
     }
