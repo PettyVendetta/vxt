@@ -39,6 +39,8 @@ const PATCH_SETTLE_CYCLES: u64 = CPU_HZ / 10;
 /// How often a VC card's temporary area is read again while nothing else is queued, so the image
 /// follows patch changes from the host's MIDI and edits made on the firmware's own screen.
 const CARD_REFRESH_CYCLES: u64 = CPU_HZ * 3 / 2;
+/// How long a queued flow waits for the clock source to be parked before it starts anyway.
+const PARK_TIMEOUT_CYCLES: u64 = CPU_HZ * 2;
 /// Sleep when the ring is full.
 const IDLE_SLEEP: Duration = Duration::from_micros(500);
 /// The longest the worker produces audio without a pass of its main loop, which takes the panel's
@@ -962,6 +964,9 @@ fn play(
     let mut os_watch = OsWatch::starting(crate::synth_state::is_vsynth_os_active(m), m.cycles);
     // The clock source last queued for the V-Synth OS, once it has been.
     let mut clock_sent: Option<bool> = None;
+    // The clock source is parked at internal while a queued flow waits (see below), from `park_since`.
+    let mut clock_parked = false;
+    let mut park_since: Option<u64> = None;
     // Disk operations: started once the OS leaves the NAND alone, worked on by a helper thread.
     let mut disk = DiskWorker::new();
     // Flows through the OS's Disk screens: one at a time, never while a disk operation runs.
@@ -979,7 +984,8 @@ fn play(
             }
         }
         let clock_external = shared.clock_external.load(Ordering::Relaxed);
-        match os_watch.step(crate::synth_state::is_vsynth_os_active(m), m.cycles) {
+        let os_active = crate::synth_state::is_vsynth_os_active(m);
+        match os_watch.step(os_active, m.cycles) {
             OsEdge::None => {}
             OsEdge::Assign => {
                 let mut setup = crate::controllers::setup_messages();
@@ -992,9 +998,17 @@ fn play(
                 clock_sent = None;
             }
         }
-        if clock_sent.is_some_and(|sent| sent != clock_external) {
+        if clock_parked && !flows.is_busy() {
+            clock_parked = false;
+            park_since = None;
+        }
+        if !(clock_parked && flows.is_busy()) && clock_sent.is_some_and(|sent| sent != clock_external) {
             card.set_clock_source(m, clock_external);
             clock_sent = Some(clock_external);
+        }
+        if os_active {
+            // A DISK screen may have moved the relay off the head: it goes back first.
+            synth_state::keep_midi_relay_first(&mut m.board.xt_ram);
         }
         let hd_on = shared.hd_enabled.load(Ordering::Relaxed);
         if hd_on != synth_sync.was_hd {
@@ -1067,7 +1081,20 @@ fn play(
                 results.push_back(done.result);
             }
         }
+        // A flow queued while the clock source is MIDI waits until the receiver has left the port (its
+        // DT1 has gone out) or until the park times out, so the OS never removes it mid-broadcast.
+        if flows.is_busy() && !flows.is_running() && clock_sent == Some(true) && !clock_parked {
+            card.set_clock_source(m, false);
+            clock_sent = Some(false);
+            clock_parked = true;
+            park_since = Some(m.cycles);
+        }
+        let park_ready = !clock_parked
+            || flows.is_running()
+            || (card.outbox.is_empty() && synth_state::clock_rx_subscribed(&m.board.xt_ram) == Some(false))
+            || park_since.is_some_and(|since| m.cycles.saturating_sub(since) >= PARK_TIMEOUT_CYCLES);
         if (flow_running || !disk.is_busy())
+            && park_ready
             && let Some(done) = flows.poll(m)
         {
             if let Some(slot) = done.select {
@@ -1502,6 +1529,11 @@ impl CardSync {
         }
         if let Some(msg) = self.outbox.due(m.cycles) {
             self.reply_until = m.cycles + self.outbox.message_cycles(msg.len()) + REPLY_CYCLES;
+            if is_clock_source_message(&msg) {
+                // The relay goes back to the head first, so the receiver's removal cannot strand a
+                // broadcast (see `synth_state::keep_midi_relay_first`).
+                synth_state::keep_midi_relay_first(&mut m.board.xt_ram);
+            }
             m.board.soc.serial_rx_push(1, &msg);
             if msg[0] != 0xF0 {
                 self.after_non_sysex(m, &msg);
@@ -1562,6 +1594,12 @@ impl CardSync {
             self.request_dump(model);
         }
     }
+}
+
+/// Whether `msg` is the clock-source `DT1` (`controllers::clock_source_message`), either value.
+fn is_clock_source_message(msg: &[u8]) -> bool {
+    let off = crate::controllers::clock_source_message(false);
+    msg.len() == off.len() && msg.get(..10) == off.get(..10)
 }
 
 /// Whether the controller CC assignments in `keep` (non-empty only on the V-Synth) have all left
@@ -2894,5 +2932,20 @@ mod tests {
         let (normal, _) = fill(4096, 8192);
         let estimate = crate::state::UNBOOSTED_FIRST_PAUSE;
         assert!(!capture_ahead(&normal, 4096, estimate, pull_for(&shared, false), false), "no unboosted capture");
+    }
+
+    /// Both values of the clock-source `DT1` are recognised. The controller setup messages and a
+    /// truncated clock-source message are not.
+    #[test]
+    fn the_clock_source_message_is_recognised_for_both_values() {
+        use crate::controllers::clock_source_message;
+        assert!(is_clock_source_message(&clock_source_message(true)));
+        assert!(is_clock_source_message(&clock_source_message(false)));
+        for msg in setup_messages() {
+            assert!(!is_clock_source_message(&msg));
+        }
+        let off = clock_source_message(false);
+        assert!(!is_clock_source_message(&off[..off.len() - 1]), "truncated");
+        assert!(!is_clock_source_message(&[]));
     }
 }

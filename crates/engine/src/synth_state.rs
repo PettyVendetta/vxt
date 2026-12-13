@@ -716,7 +716,6 @@ pub(crate) fn midi_layout_known(ram: &[u8]) -> bool {
 /// Keep the relay first on the MIDI-in port: when the clock receiver is the head and the list is
 /// exactly the receiver and the relay (two nodes, consistent links), move the head pointer to the
 /// receiver's next node. Nothing is unlinked. Returns whether the head was moved.
-#[allow(dead_code, reason = "the MIDI clock guard that calls this is added next")]
 pub(crate) fn keep_midi_relay_first(ram: &mut [u8]) -> bool {
     if !midi_layout_known(ram) {
         return false;
@@ -734,7 +733,7 @@ pub(crate) fn keep_midi_relay_first(ram: &mut [u8]) -> bool {
 /// The MIDI-in ring's read and write positions, when the layout is known and both lie inside the
 /// ring on an entry boundary.
 #[must_use]
-#[allow(dead_code, reason = "the MIDI clock guard that calls this is added next")]
+#[allow(dead_code, reason = "the hang guard that calls this is added next")]
 pub(crate) fn midi_ring(ram: &[u8]) -> Option<MidiRing> {
     if !midi_layout_known(ram) {
         return None;
@@ -748,7 +747,7 @@ pub(crate) fn midi_ring(ram: &[u8]) -> Option<MidiRing> {
 
 /// The MIDI-in ring as [`midi_ring`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "the MIDI clock guard that calls this is added next")]
+#[allow(dead_code, reason = "the hang guard that calls this is added next")]
 pub(crate) struct MidiRing {
     pub read: u32,
     pub write: u32,
@@ -756,10 +755,24 @@ pub(crate) struct MidiRing {
     pub sysex: bool,
 }
 
+/// Whether the clock receiver is subscribed to the MIDI-in port: `Some(true)` or `Some(false)` from
+/// its flag, `None` when the layout is unknown or the flag holds neither value.
+#[must_use]
+pub(crate) fn clock_rx_subscribed(ram: &[u8]) -> Option<bool> {
+    if !midi_layout_known(ram) {
+        return None;
+    }
+    match ram_byte(ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED)? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
 /// Whether the listener lists have the exact shape the hang leaves: the relay alone on the port,
 /// and the clock receiver unlinked but still pointing at the relay, with its flag cleared.
 #[must_use]
-#[allow(dead_code, reason = "the MIDI clock guard that calls this is added next")]
+#[allow(dead_code, reason = "the hang guard that calls this is added next")]
 pub(crate) fn midi_hang_shape(ram: &[u8]) -> bool {
     if !midi_layout_known(ram) {
         return false;
@@ -787,7 +800,7 @@ fn relink_clock_receiver(ram: &mut [u8]) -> Option<()> {
 
 /// End the hang: relink the clock receiver behind the relay, so the stuck broadcast reaches its
 /// old head and returns. Only when `midi_hang_shape` holds. Returns whether it relinked.
-#[allow(dead_code, reason = "the MIDI clock guard that calls this is added next")]
+#[allow(dead_code, reason = "the hang guard that calls this is added next")]
 pub(crate) fn rescue_midi_hang(ram: &mut [u8]) -> bool {
     midi_hang_shape(ram) && relink_clock_receiver(ram).is_some()
 }
@@ -2043,6 +2056,16 @@ mod tests {
         assert_eq!(midi_ring(&ram), Some(MidiRing { read: start, write: start, sysex: true }));
         set_ram_u32(&mut ram, MIDI_RING_VA + RING_END, MIDI_RING_END_VA + 8).expect("in test RAM");
         assert_eq!(midi_ring(&ram), None, "unknown bounds");
+    }
+
+    #[test]
+    fn the_clock_receiver_subscription_is_read_from_its_flag() {
+        let mut ram = midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA]);
+        assert_eq!(clock_rx_subscribed(&ram), Some(true));
+        assert_eq!(clock_rx_subscribed(&midi_ram(&[MIDI_RELAY_NODE_VA])), Some(false));
+        set_ram_byte(&mut ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, 2).expect("in test RAM");
+        assert_eq!(clock_rx_subscribed(&ram), None, "a flag holding neither value");
+        assert_eq!(clock_rx_subscribed(&[0u8; 16]), None, "short RAM");
     }
 
     #[test]
