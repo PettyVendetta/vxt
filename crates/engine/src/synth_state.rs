@@ -93,7 +93,7 @@ const RING_READ: u32 = 0x1C;
 const RING_WRITE: u32 = 0x20;
 const RING_SYSEX: u32 = 0x30;
 /// The ring's fixed bounds in OS 2.02 (8 KiB of entries), checked as a layout guard.
-const MIDI_RING_START_VA: u32 = 0x8988_126C;
+pub(crate) const MIDI_RING_START_VA: u32 = 0x8988_126C;
 const MIDI_RING_END_VA: u32 = 0x8988_326C;
 
 pub const OSC_TYPES: &[&str] = &["Analog", "PCM", "Ext In"];
@@ -794,6 +794,57 @@ pub(crate) fn midi_hang_shape(ram: &[u8]) -> bool {
     midi_list_hang_shape(ram) && midi_ring(ram).is_some_and(|ring| !ring.sysex)
 }
 
+/// Where a clock-source `DT1` stands in the MIDI-in ring, judged against the ring's read position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClockDt1 {
+    /// Not written into the ring since the push.
+    Unwritten,
+    /// Written, and the read position is before its first body entry.
+    Unread,
+    /// The read position is on one of its body entries or on its marker.
+    AtRead,
+    /// The read position is past its marker.
+    Passed,
+}
+
+/// Where the clock-source `DT1` pushed when the ring's write position was `written_at` stands in the
+/// MIDI-in ring (see [`ClockDt1`]). `None` when the layout is unknown.
+#[must_use]
+pub(crate) fn clock_dt1_state(ram: &[u8], written_at: u32) -> Option<ClockDt1> {
+    /// Header and clock-source address of the DT1 as the ring holds it, from its first entry.
+    const PREFIX: [u8; 10] = [0xF0, 0x41, 0x10, 0x00, 0x53, 0x12, 0x02, 0x00, 0x00, 0x08];
+    /// Bytes from a DT1's first entry to its marker: four body entries, the marker after them.
+    const TO_MARKER: u32 = 4 * 4;
+    let ring = midi_ring(ram)?;
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    let wrap = |from: u32, by: u32| MIDI_RING_START_VA + (from - MIDI_RING_START_VA + by) % len;
+    // Entries written since the push: from the one after the recorded write to the current write.
+    let written = (ring.write + len - written_at) % len;
+    let mut start = None;
+    for by in (4..=written).step_by(4) {
+        let at = wrap(written_at, by);
+        if PREFIX.iter().enumerate().all(|(i, &b)| ram_byte(ram, wrap(at, i as u32)) == Some(b)) {
+            start = Some(at);
+            break;
+        }
+    }
+    let Some(start) = start else {
+        return Some(ClockDt1::Unwritten);
+    };
+    // The read position's distance past the DT1's first entry, when it is on the DT1 (body or marker).
+    let past = (ring.read + len - start) % len;
+    if past <= TO_MARKER {
+        return Some(ClockDt1::AtRead);
+    }
+    // Ahead of the read and within what is written: not read yet. Otherwise the read is beyond it.
+    let ahead = (start + len - ring.read) % len;
+    if ahead <= (ring.write + len - ring.read) % len {
+        Some(ClockDt1::Unread)
+    } else {
+        Some(ClockDt1::Passed)
+    }
+}
+
 /// Drop the MIDI-in backlog a hang left unread: the read position moves to the write position. Only
 /// when the layout is known and no `SysEx` is being read (its body waits for the marker). Returns
 /// whether it drained.
@@ -1261,6 +1312,20 @@ pub(crate) fn set_midi_ring(ram: &mut [u8], step: u32, pending: bool) {
     let write = if pending { read + 4 } else { read };
     set_ram_u32(ram, MIDI_RING_VA + RING_READ, read).expect("in test RAM");
     set_ram_u32(ram, MIDI_RING_VA + RING_WRITE, write).expect("in test RAM");
+}
+
+/// Write a clock-source `DT1` into the MIDI-in ring from entry `step`: its 13 bytes packed four to an
+/// entry (`f0 41 10 00 | 53 12 02 00 | 00 08 00 76 | f7`), then a type-01 marker entry.
+#[cfg(test)]
+pub(crate) fn put_clock_dt1(ram: &mut [u8], step: u32) {
+    let body = [0xF0, 0x41, 0x10, 0x00, 0x53, 0x12, 0x02, 0x00, 0x00, 0x08, 0x00, 0x76, 0xF7];
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    let first = MIDI_RING_START_VA + 4 * step;
+    let bytes = body.iter().copied().chain([0; 3]).chain([0x01, 0, 0, 0]);
+    for (i, byte) in bytes.enumerate() {
+        let va = MIDI_RING_START_VA + (first - MIDI_RING_START_VA + i as u32) % len;
+        set_ram_byte(ram, va, byte).expect("in test RAM");
+    }
 }
 
 /// Offset between a wave number and the id the OS gives a sample it holds in sample RAM.
@@ -2182,5 +2247,70 @@ mod tests {
             assert!(!keep_midi_relay_first(&mut ram));
             assert!(!rescue_midi_hang(&mut ram));
         }
+    }
+}
+
+#[cfg(test)]
+mod clock_dt1_ring_tests {
+    use super::*;
+
+    const START: u32 = MIDI_RING_START_VA;
+    const ENTRIES: u32 = (MIDI_RING_END_VA - MIDI_RING_START_VA) / 4;
+
+    /// The ring's entry `step` as an address.
+    fn entry(step: u32) -> u32 {
+        START + 4 * (step % ENTRIES)
+    }
+
+    /// A hung layout with a clock-source DT1 from entry `dt1`, the read and write at entries `read` and `write`.
+    fn ring(dt1: u32, read: u32, write: u32) -> Vec<u8> {
+        let mut ram = hung_midi_ram();
+        put_clock_dt1(&mut ram, dt1);
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_READ, entry(read)).expect("in test RAM");
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_WRITE, entry(write)).expect("in test RAM");
+        ram
+    }
+
+    /// The state of a DT1 pushed with the ring's write at its start.
+    fn state(ram: &[u8]) -> Option<ClockDt1> {
+        clock_dt1_state(ram, START)
+    }
+
+    #[test]
+    fn a_dt1_not_yet_written_is_unwritten() {
+        assert_eq!(state(&ring(1, 0, 0)), Some(ClockDt1::Unwritten), "nothing written since the push");
+        assert_eq!(state(&ring(3, 0, 2)), Some(ClockDt1::Unwritten), "written up to entry 2 only");
+    }
+
+    #[test]
+    fn a_dt1_ahead_of_the_read_is_unread() {
+        assert_eq!(state(&ring(1, 0, 5)), Some(ClockDt1::Unread));
+        assert_eq!(state(&ring(1, 0, 1)), Some(ClockDt1::Unread), "its first entry just written");
+    }
+
+    #[test]
+    fn a_read_on_its_body_or_marker_is_at_read() {
+        for read in 1..=5 {
+            assert_eq!(state(&ring(1, read, 5)), Some(ClockDt1::AtRead), "read on entry {read}");
+        }
+    }
+
+    #[test]
+    fn a_read_past_its_marker_is_passed() {
+        assert_eq!(state(&ring(1, 6, 6)), Some(ClockDt1::Passed));
+        assert_eq!(state(&ring(1, 9, 9)), Some(ClockDt1::Passed));
+    }
+
+    #[test]
+    fn a_dt1_across_the_ring_end_is_found_and_judged() {
+        let recorded = entry(ENTRIES - 2);
+        assert_eq!(clock_dt1_state(&ring(ENTRIES - 1, ENTRIES - 1, 2), recorded), Some(ClockDt1::AtRead));
+        assert_eq!(clock_dt1_state(&ring(ENTRIES - 1, 0, 2), recorded), Some(ClockDt1::AtRead));
+        assert_eq!(clock_dt1_state(&ring(ENTRIES - 1, ENTRIES - 2, 2), recorded), Some(ClockDt1::Unread));
+    }
+
+    #[test]
+    fn an_unknown_layout_is_none() {
+        assert_eq!(clock_dt1_state(&vec![0; 0x20000], START), None);
     }
 }
