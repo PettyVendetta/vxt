@@ -490,6 +490,10 @@ pub(crate) fn prepare(m: &Machine, shared: &Shared) {
     *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
 }
 
+/// The least a lost preset buffer is kept out of reach for, past the read's timeout (see
+/// `request_preset`).
+const PRESET_BUFFER_MARGIN: Duration = Duration::from_secs(2);
+
 /// An empty buffer for a preset copy, with its pages touched here rather than by the first copy on
 /// the worker: the copy writes 2.75 MB into it, and a fresh buffer's first touch of every page
 /// would be a stall in the audio.
@@ -883,14 +887,17 @@ impl StateRequester {
         let buffer = if let Some(buffer) = taken {
             buffer
         } else {
-            let until = self.shared.preset_read_until.lock().unwrap_or_else(PoisonError::into_inner);
-            if until.is_some_and(|t| now < t) {
+            let in_flight = self.shared.preset_read_until.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|t| now < t);
+            if in_flight {
                 return Err(StateError::Busy);
             }
             preset_spare_buffer()
         };
         let deadline = now + timeout;
-        *self.shared.preset_read_until.lock().unwrap_or_else(PoisonError::into_inner) = Some(deadline);
+        // The window runs past the read's deadline by a margin: a worker that stalled may still serve
+        // the request, and hold its buffer, after the requester gave up.
+        let window = deadline + timeout.max(PRESET_BUFFER_MARGIN);
+        *self.shared.preset_read_until.lock().unwrap_or_else(PoisonError::into_inner) = Some(window);
         let (reply, answered) = mpsc::sync_channel(1);
         self.tx
             .send(StateRequest { reply, buffer, until: deadline, boost: true, kind: RequestKind::Preset })
@@ -1731,11 +1738,29 @@ mod tests {
         assert!(requester.request_preset(Duration::from_millis(5)).is_err(), "the read times out");
         drop(rx.try_recv().expect("the request is queued"));
         assert!(spare_lock(&shared.preset_buffer).is_none(), "the spare is lost");
-        std::thread::sleep(Duration::from_millis(20));
+        // The window the lost read left is over (its margin included): the next read may make a buffer.
+        *shared.preset_read_until.lock().expect("not poisoned") = Some(Instant::now() - Duration::from_millis(1));
         let (stop, worker) = serve_presets_on(rx, false, vec![0; 0x1000]);
         assert_eq!(requester.request_preset(Duration::from_secs(5)), Ok(None), "a later read still succeeds");
         stop.store(true, Ordering::SeqCst);
         worker.join().expect("worker");
+    }
+
+    /// A retry right after a timed-out read, while a stalled worker may still hold that read's
+    /// buffer, is refused busy: no second request, so no second buffer.
+    #[test]
+    fn a_retry_within_the_margin_after_a_timeout_is_refused_busy() {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new(0, 4096));
+        *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
+        let requester = StateRequester::new(tx, Arc::clone(&shared));
+        assert!(requester.request_preset(Duration::from_millis(5)).is_err(), "the first read times out");
+        let stalled = rx.try_recv().expect("the first request is queued");
+        // The worker stalls past the read's timeout, and the retry comes at once.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(matches!(requester.request_preset(Duration::from_millis(5)), Err(StateError::Busy)), "refused busy");
+        assert!(rx.try_recv().is_err(), "no second request, so no second buffer");
+        drop(stalled);
     }
 
     /// A reply the requester does not take (here one that is not a preset copy) gives its buffer
