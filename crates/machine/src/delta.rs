@@ -113,7 +113,15 @@ pub fn checksum(bytes: &[u8]) -> u32 {
 /// Fails if the file cannot be read, is not a snapshot of the current format version, or its
 /// compressed stream is damaged.
 pub fn snapshot_payload(path: &Path) -> io::Result<Vec<u8>> {
-    let mut input = BufReader::new(File::open(path)?);
+    snapshot_payload_from(BufReader::new(File::open(path)?))
+}
+
+/// [`snapshot_payload`] for bytes already in memory or in another reader, the file's bytes as
+/// [`crate::snapshot::save_to`] wrote them.
+///
+/// # Errors
+/// As [`snapshot_payload`].
+pub fn snapshot_payload_from(mut input: impl Read) -> io::Result<Vec<u8>> {
     let mut header = [0u8; HEADER_LEN];
     input.read_exact(&mut header)?;
     if header[..MAGIC.len()] != MAGIC[..] {

@@ -15,7 +15,7 @@ pub mod nand;
 pub mod panel;
 pub mod pccard;
 pub mod sh7750;
-mod snapshot;
+pub mod snapshot;
 pub mod uart16550;
 pub mod delta;
 pub mod video;
@@ -382,6 +382,17 @@ impl Machine {
     pub fn save_state(&self, path: &std::path::Path) -> std::io::Result<()> {
         self.assert_flushed();
         snapshot::save(self, path)
+    }
+
+    /// The bytes [`Machine::save_state`] writes, in memory.
+    ///
+    /// # Errors
+    /// Fails if the state cannot be encoded.
+    pub fn snapshot_bytes(&self) -> std::io::Result<Vec<u8>> {
+        self.assert_flushed();
+        let mut out = Vec::new();
+        snapshot::save_to(self, &mut out)?;
+        Ok(out)
     }
 
     /// Load a snapshot written by [`Machine::save_state`].
