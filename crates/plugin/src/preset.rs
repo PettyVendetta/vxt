@@ -72,7 +72,8 @@ pub(crate) struct Pending {
     /// The patch inputs ([`SavedState::patch_inputs`](crate::state::SavedState::patch_inputs)) the
     /// apply was armed at: a newer one ends the apply.
     inputs: u64,
-    /// The load mute the apply holds, and when it took it.
+    /// The load mute the apply holds, and when its free-time count last restarted (see
+    /// [`Hub::tend_preset`]).
     hold: Option<(LoadHold, Instant)>,
     /// The engine's generation the `RestorePreset` flow was sent to, once it was.
     running: Option<u64>,
@@ -439,7 +440,8 @@ impl Hub {
     }
 
     /// Take the answer of the preset flow in flight, if it came: its apply (if it still runs) is
-    /// finished with it. An engine replaced since the send answers nothing, so its apply fails.
+    /// finished with it. A lost answer (an engine replaced since the send) is a short failure of
+    /// the apply instead (see `lost_answer`).
     fn collect_preset_answer(&self) {
         let Some(sent) = *lock(&self.preset.flight) else { return };
         // An engine replaced since the send answers nothing: the flow's result is lost.
@@ -500,12 +502,14 @@ impl Hub {
     }
 
     /// Each refresher tick (`now`, and whether the plugin is `parked`): the apply, if one is
-    /// pending. An apply past [`PRESET_DEADLINE`] from its arming ends as cancelled. Its mute ends
-    /// after [`PRESET_MUTE_LIMIT`] of free time (see the constant), parked or not. Otherwise, and
-    /// only when not parked: a pending apply ends when its epoch moved (a clear or a newer load) or a newer
-    /// patch input came before it was sent; the flow's answer is taken; and once the rebuild is
-    /// idle, no host load is starting and the engine is ready, the machine is read and the
-    /// preset written (`RestorePreset`), unless the machine already holds it.
+    /// pending. An apply not yet sent that is past [`PRESET_DEADLINE`] from its arming ends as
+    /// cancelled; a sent one (its flow running) is not cut. Its mute ends after
+    /// [`PRESET_MUTE_LIMIT`] of free time (see the constant), parked or not, and does not count
+    /// while the flow runs. Otherwise, and only when not parked: a pending apply ends when its
+    /// epoch moved (a clear or a newer load) or a newer patch input came before it was sent; the
+    /// flow's answer is taken; and once the rebuild is idle, no host load is starting and the
+    /// engine is ready, the machine is read and the preset written (`RestorePreset`), unless the
+    /// machine already holds it.
     pub(crate) fn tend_preset(&self, now: Instant, parked: bool) {
         // Read before the pending lock: these take other locks, which come first in the order.
         let held_back = self.apply_held_back();
@@ -1420,7 +1424,10 @@ mod tests {
             serialize_field(&encode_base64(&[7u8; 32])).expect("encode the state"),
         );
         fields.insert("preset".to_owned(), serialize_field(&preset_text).expect("encode the preset"));
-        fields.insert("work-copy".to_owned(), serialize_field(&encode_base64(&other.encode())).expect("encode the copy"));
+        fields.insert(
+            "work-copy".to_owned(),
+            serialize_field(&encode_base64(&other.encode())).expect("encode the copy"),
+        );
         params.deserialize_fields(&fields);
 
         assert!(hub.preset_pending(), "the apply is armed and survives the copy set");
