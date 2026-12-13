@@ -62,6 +62,11 @@ pub(crate) const PRESET_TRIES: u8 = 3;
 /// preset the host set, not frozen.
 pub(crate) const PRESET_DEADLINE: Duration = Duration::from_mins(1);
 
+/// How long a running `RestorePreset` flow holds the load mute, counted from its send in wall time.
+/// The flow takes about 12 s of emulated time at most, so this only ends the mute for an engine that
+/// stopped advancing. The apply stays pending until its answer or an engine swap ends it.
+pub(crate) const PRESET_FLOW_MUTE: Duration = Duration::from_secs(30);
+
 /// A preset apply in progress: what it has to write and where it stands.
 pub(crate) struct Pending {
     /// The preset as the host gave it (its samples are not used).
@@ -77,6 +82,8 @@ pub(crate) struct Pending {
     hold: Option<(LoadHold, Instant)>,
     /// The engine's generation the `RestorePreset` flow was sent to, once it was.
     running: Option<u64>,
+    /// When the flow was sent (set with `running`), for [`PRESET_FLOW_MUTE`].
+    flow_at: Option<Instant>,
     /// Tells this apply from a later one, so a result meant for one never ends another.
     serial: u64,
     /// When the apply was armed, and whether the load's `work-copy` set has run for it (see
@@ -325,6 +332,25 @@ impl PersistentField<'_, String> for PresetField {
     }
 }
 
+/// The load mute of a pending apply, on one refresher tick (`now`, with `held_back` as
+/// [`Hub::apply_held_back`] says). A running flow holds the mute for at most [`PRESET_FLOW_MUTE`]
+/// from its send; the apply itself stays pending until the answer or an engine swap. Otherwise the
+/// mute limit counts only while the apply is free to start.
+fn tick_mute(p: &mut Pending, now: Instant, held_back: bool) {
+    let Some((_, at)) = p.hold.as_mut() else { return };
+    if p.running.is_some() {
+        if p.flow_at.is_some_and(|sent| now.saturating_duration_since(sent) >= PRESET_FLOW_MUTE) {
+            p.hold = None;
+        } else {
+            *at = now;
+        }
+    } else if held_back {
+        *at = now;
+    } else if now.saturating_duration_since(*at) >= PRESET_MUTE_LIMIT {
+        p.hold = None;
+    }
+}
+
 impl Hub {
     /// Whether a preset apply is still to write the machine (or wait for the decision).
     pub(crate) fn preset_pending(&self) -> bool {
@@ -342,6 +368,7 @@ impl Hub {
             inputs: self.saved.patch_inputs(),
             hold: Some((self.hold_load_mute(), Instant::now())),
             running: None,
+            flow_at: None,
             serial,
             armed_at: Instant::now(),
             copy_set: false,
@@ -448,7 +475,9 @@ impl Hub {
         let answer = if sent == self.generation() {
             match self.take_flow(Owner::Preset) {
                 Some(answer) => Some(answer),
-                None => return,
+                // Still in flight while the engine can answer; an engine that cannot is lost with it.
+                None if self.engine_answers() => return,
+                None => None,
             }
         } else {
             None
@@ -494,18 +523,25 @@ impl Hub {
     /// Whether a preset apply is held back from starting: a rebuild is pending, a host load is
     /// starting, or no engine is ready to be asked. A test's stand-in answers for a ready engine.
     fn apply_held_back(&self) -> bool {
+        self.rebuild_pending() || self.host_load_starting() || !self.engine_answers()
+    }
+
+    /// Whether the engine can answer a flow or a read: it is ready. A test's stand-in answers for a
+    /// ready engine.
+    fn engine_answers(&self) -> bool {
         #[cfg(test)]
         if lock(&self.preset.stand_in).is_some() {
-            return self.rebuild_pending() || self.host_load_starting();
+            return true;
         }
-        self.rebuild_pending() || self.host_load_starting() || !self.engine_ready()
+        self.engine_ready()
     }
 
     /// Each refresher tick (`now`, and whether the plugin is `parked`): the apply, if one is
     /// pending. An apply not yet sent that is past [`PRESET_DEADLINE`] from its arming ends as
     /// cancelled; a sent one (its flow running) is not cut. Its mute ends after
-    /// [`PRESET_MUTE_LIMIT`] of free time (see the constant), parked or not, and does not count
-    /// while the flow runs. Otherwise, and only when not parked: a pending apply ends when its
+    /// [`PRESET_MUTE_LIMIT`] of free time (see the constant), parked or not. A running flow holds the
+    /// mute for [`PRESET_FLOW_MUTE`] from its send, then the mute ends while the apply stays pending.
+    /// Otherwise, and only when not parked: a pending apply ends when its
     /// epoch moved (a clear or a newer load) or a newer patch input came before it was sent; the
     /// flow's answer is taken; and once the rebuild is idle, no host load is starting and the
     /// engine is ready, the machine is read and the preset written (`RestorePreset`), unless the
@@ -517,19 +553,12 @@ impl Hub {
             let mut pending = lock(&self.preset.pending);
             if let Some(p) = pending.as_mut() {
                 // A flow that runs is not cut: its answer, or an engine swap, ends the apply.
-                let running = p.running.is_some();
-                if !running && now.saturating_duration_since(p.armed_at) >= PRESET_DEADLINE {
+                if p.running.is_none() && now.saturating_duration_since(p.armed_at) >= PRESET_DEADLINE {
                     *pending = None;
                     #[cfg(feature = "profiling")]
                     note_apply("cancelled");
-                } else if let Some((_, at)) = p.hold.as_mut() {
-                    // The mute limit counts only while the apply is free to start, and not while its
-                    // flow runs: the mute is released by the flow's answer.
-                    if held_back || running {
-                        *at = now;
-                    } else if now.saturating_duration_since(*at) >= PRESET_MUTE_LIMIT {
-                        p.hold = None;
-                    }
+                } else {
+                    tick_mute(p, now, held_back);
                 }
             }
         }
@@ -613,6 +642,7 @@ impl Hub {
                 *lock(&self.preset.flight) = Some(g);
                 if let Some(p) = lock(&self.preset.pending).as_mut().filter(|p| p.serial == serial) {
                     p.running = Some(g);
+                    p.flow_at = Some(now);
                 }
                 #[cfg(feature = "profiling")]
                 note_apply("sent");
@@ -1278,6 +1308,41 @@ mod tests {
         hub.tend_preset(armed + PRESET_DEADLINE + Duration::from_secs(2), false);
         assert!(!hub.preset_pending(), "the flow's answer ends the apply");
         assert!(!hub.loading(), "unmuted");
+    }
+
+    /// A running flow releases the load mute once it has run for `PRESET_FLOW_MUTE`, but the apply
+    /// stays pending until the flow's answer or an engine swap ends it.
+    #[test]
+    fn a_running_flow_past_its_mute_limit_releases_the_mute_but_stays_pending() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])])));
+        let armed = lock(&hub.preset.pending).as_ref().map(|p| p.armed_at).expect("armed");
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        let sent_at = armed + LOAD_FIELDS;
+        hub.tend_preset(sent_at, false);
+        assert_eq!(sent(&hub).len(), 1, "the flow is sent");
+        hub.tend_preset(sent_at + Duration::from_secs(29), false);
+        assert!(hub.loading(), "muted while the flow runs within its limit");
+        hub.tend_preset(sent_at + PRESET_FLOW_MUTE, false);
+        assert!(!hub.loading(), "unmuted once the flow has run for its limit");
+        assert!(hub.preset_pending(), "still pending until the flow answers");
+    }
+
+    /// An engine that is no longer ready ends a running apply as a lost answer: its try is counted,
+    /// and the apply waits to be sent again rather than staying in flight.
+    #[test]
+    fn a_not_ready_engine_ends_a_running_apply_as_a_lost_answer() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])])));
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        tend(&hub);
+        assert_eq!(sent(&hub).len(), 1, "the flow is sent");
+        // A test hub's engine never boots: without the stand-in it is not ready.
+        *lock(&hub.preset.stand_in) = None;
+        tend(&hub);
+        assert!(lock(&hub.preset.pending).as_ref().is_some_and(|p| p.running.is_none()), "no longer in flight");
+        assert!(hub.preset_pending(), "pending, its try counted");
+        assert!(lock(&hub.preset.frozen).is_none(), "not frozen");
     }
 
     /// An answer lost to an engine swap is tried again, not frozen: the apply is sent again on the
