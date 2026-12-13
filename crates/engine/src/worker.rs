@@ -1913,8 +1913,9 @@ struct ParkLook {
     may_park: bool,
     /// The clock receiver has left the MIDI-in port.
     rx_off: bool,
-    /// No message waits in the card's outbox.
-    outbox_empty: bool,
+    /// No message waits in the card's outbox and the guest's MIDI-in ring holds no unread entry
+    /// (read == write; a layout that is not known counts as empty).
+    drained: bool,
 }
 
 /// The MIDI clock guard's state across passes, and its per-pass work (see `play`): the OS edge, the
@@ -2089,7 +2090,8 @@ fn park_look(m: &Machine, card: &CardSync, flows: &FlowRunner, clock_sent: Optio
         flow,
         may_park: clock_sent == Some(true) && synth_state::midi_relay_head(&m.board.xt_ram),
         rx_off: synth_state::clock_rx_subscribed(&m.board.xt_ram) == Some(false),
-        outbox_empty: card.outbox.is_empty(),
+        drained: card.outbox.is_empty()
+            && synth_state::midi_ring(&m.board.xt_ram).is_none_or(|ring| ring.read == ring.write),
     }
 }
 
@@ -2129,12 +2131,12 @@ impl ClockPark {
         ParkEdge::None
     }
 
-    /// Whether a flow may start at this pass: a parked flow waits for the receiver to leave the port and
-    /// the outbox to drain, or for the park's timeout.
+    /// Whether a flow may start at this pass: a parked flow waits for the receiver to leave the port, the
+    /// outbox to drain and the guest's MIDI ring to be read empty, or for the park's timeout.
     fn flow_may_start(&self, look: ParkLook) -> bool {
         !self.parked
             || look.flow == FlowState::Running
-            || (look.outbox_empty && look.rx_off)
+            || (look.drained && look.rx_off)
             || look.now.saturating_sub(self.since) >= PARK_TIMEOUT_CYCLES
     }
 
@@ -3606,7 +3608,7 @@ mod tests {
     }
 
     fn look(now: u64, flow: FlowState, may_park: bool, rx_off: bool, outbox_empty: bool) -> ParkLook {
-        ParkLook { now, flow, may_park, rx_off, outbox_empty }
+        ParkLook { now, flow, may_park, rx_off, drained: outbox_empty }
     }
 
     /// A flow queued behind a MIDI clock parks the clock once, and only that.
@@ -3858,6 +3860,30 @@ mod tests {
         assert!(watch.refusing(), "refused while the gate is shut");
         assert_eq!(watch.step(&ram, 10 * MIDI_STALL_CYCLES, false), HangStep::None);
         assert!(!watch.tripped, "no trip while the gate is shut");
+    }
+
+    /// A parked flow starts only once the guest MIDI ring is empty as well as the outbox (the receiver
+    /// is off the port): unread entries in the ring hold it, and it starts when they are read.
+    #[test]
+    fn a_parked_flow_waits_for_the_guest_midi_ring_to_empty() {
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        m.board.xt_ram = synth_state::midi_ram(&[synth_state::MIDI_RELAY_NODE_VA]);
+        let mut card = CardSync::new(CardMode::VSynth);
+        let shared = Shared::new(0, 4096);
+        let mut guard = MidiGuard { clock_sent: Some(true), ..MidiGuard::default() };
+        let mut flows = FlowRunner::new();
+        flows.submit_leave_restored(Restored::OnDisk);
+        guard.park(&mut m, &mut card, &shared, &flows);
+        assert!(guard.park.parked);
+        let mut at = 0;
+        while !card.outbox.is_empty() {
+            at += 1 << 40;
+            card.outbox.due(at);
+        }
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 3, true);
+        assert!(!guard.may_start(&m, &card, &flows), "the outbox is empty but the ring is not");
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 4, false);
+        assert!(guard.may_start(&m, &card, &flows), "the ring is read");
     }
 
     /// A flow queued while the list is the relay alone and the clock-1 DT1 is still queued (right after
