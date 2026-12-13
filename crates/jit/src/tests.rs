@@ -168,14 +168,15 @@ fn run_jit(cpu: &mut Cpu, host: &mut TestHost, jit: &mut Jit, steps: u64) -> Tot
     total
 }
 
-/// `run_jit` with the compile worker: every other dispatch waits for the pending compiles, so both
-/// interpreted and installed code run.
-fn run_jit_async(cpu: &mut Cpu, host: &mut TestHost, jit: &mut Jit, steps: u64) -> Totals {
+/// `run_jit` with the compile worker: every `wait_every`th dispatch waits for the pending compiles, so
+/// both interpreted and installed code run. With 1, which blocks are requested does not depend on how
+/// fast the worker answers.
+fn run_jit_async(cpu: &mut Cpu, host: &mut TestHost, jit: &mut Jit, steps: u64, wait_every: u64) -> Totals {
     let mut total = Totals { cycles: 0, steps: 0 };
     let mut dispatch = 0u64;
     while total.steps < steps {
         dispatch += 1;
-        if dispatch.is_multiple_of(2) {
+        if dispatch.is_multiple_of(wait_every) {
             jit.wait_pending(&mut host.bus);
         }
         let dirty = host.bus.take_dirty_code_pages();
@@ -286,7 +287,7 @@ fn compare_mode(
     }
     let totals_j = match window {
         Some(seed) => run_jit_windowed(&mut cpu_j, &mut host, &mut jit, steps, &mut Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1)),
-        None if asynchronous => run_jit_async(&mut cpu_j, &mut host, &mut jit, steps),
+        None if asynchronous => run_jit_async(&mut cpu_j, &mut host, &mut jit, steps, 2),
         None => run_jit(&mut cpu_j, &mut host, &mut jit, steps),
     };
 
@@ -2571,7 +2572,9 @@ fn run_cached(
     jit.set_hot_after(hot_after);
     jit.profile = profile;
     jit.attach_code_cache(file.open(false));
-    let totals = run_jit_async(&mut cpu, &mut host, &mut jit, steps);
+    // Every dispatch waits, so two runs of one program request the same blocks, however busy the
+    // machine: a run that requested a block the other never compiled would compile it.
+    let totals = run_jit_async(&mut cpu, &mut host, &mut jit, steps, 1);
     jit.wait_pending(&mut host.bus);
     (cpu, host.bus, totals, jit)
 }
@@ -2590,8 +2593,10 @@ fn cached_code_matches_the_interpreter() {
     let program = [(0x1_0000, alu_loop_program())];
     let (_, _, _, first) = run_cached(&program, STEPS, &file, 1, false);
     assert!(first.stats.cache_saved > 0, "the first run saved its blocks");
+    let requested = first.stats.async_requests;
     drop(first);
     let (cpu, bus, totals, second) = run_cached(&program, STEPS, &file, 1, false);
+    assert_eq!(second.stats.async_requests, requested, "the runs requested different blocks");
     let (cpu_i, bus_i, totals_i) = interpret(&program, STEPS);
     assert_eq!(totals, totals_i, "cycles and steps differ");
     assert_eq!(format!("{cpu:?}"), format!("{cpu_i:?}"), "CPU state differs");

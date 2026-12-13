@@ -40,6 +40,10 @@ fn run(slot: &mut CardSlot, m: &mut Machine, command: CardCommand) -> CardFileRe
     result(slot, m)
 }
 
+/// Whether a test can read a card file while a slot holds it. Windows locks are mandatory, so
+/// there a second handle cannot, and the test checks the file after the eject instead.
+const READS_LOCKED_FILES: bool = !cfg!(windows);
+
 #[test]
 fn a_created_card_is_formatted_inserted_and_written_back() {
     let d = dir();
@@ -57,7 +61,7 @@ fn a_created_card_is_formatted_inserted_and_written_back() {
     // The OS writes two sectors: they reach the file within the write-back period.
     assert!(m.write_card(64 * 512, &[0x5A; 1024]));
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    while READS_LOCKED_FILES {
         slot.poll(&mut m);
         let file = std::fs::read(&path).unwrap();
         if file[64 * 512..66 * 512].iter().all(|&b| b == 0x5A) {
@@ -71,7 +75,7 @@ fn a_created_card_is_formatted_inserted_and_written_back() {
     assert!(m.write_card(0x10000, &[0xC3; 512]));
     let flushed = slot.settle_for_save(&mut m).expect("a card is inserted");
     assert_eq!(flushed.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
-    assert!(std::fs::read(&path).unwrap()[0x10000..0x10200].iter().all(|&b| b == 0xC3));
+    assert!(!READS_LOCKED_FILES || std::fs::read(&path).unwrap()[0x10000..0x10200].iter().all(|&b| b == 0xC3));
 
     // Eject: the image in the machine and the file agree, and the file is released.
     let image = m.card().unwrap().image().to_vec();
