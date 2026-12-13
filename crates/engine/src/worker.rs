@@ -119,7 +119,12 @@ pub(crate) fn run(
         let restored = match config.restore.as_deref() {
             None => None,
             Some(delta) => {
-                if !snap.is_file() && boot_card(config, shared, stop, &hash, &base_snap, &snap)?.is_none() {
+                // A snapshot that does not open here (missing, an older build's plain file, or another
+                // computer's) is rebuilt first, so the saved state is not dropped for it. A snapshot that
+                // opens stays read for the restore below.
+                if state::base_payload(&snap, &hash).is_err()
+                    && boot_card(config, shared, stop, &hash, &base_snap, &snap)?.is_none()
+                {
                     return Ok(());
                 }
                 Some(state::restore(delta, &hash, &snap))

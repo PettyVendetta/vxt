@@ -255,13 +255,24 @@ fn saved_state_resumes_exactly_and_the_engine_restores_it() {
     drop(other);
 
     let mut config = Config::new(&zip, &cache);
-    config.restore = Some(engine_delta);
+    config.restore = Some(engine_delta.clone());
     let t_start = Instant::now();
     let mut restored_engine = Engine::start(config).expect("spawn engine");
     let status = restored_engine.wait_ready(Duration::from_hours(1));
     assert!(matches!(status, Status::Ready { from_cache: true, .. }), "restored engine: {status:?}");
     eprintln!("restored engine ready in {:.2} s", t_start.elapsed().as_secs_f64());
     assert_eq!(restored_engine.restore_report(), RestoreReport::Restored);
+    drop(restored_engine);
+
+    // An older build's plain snapshot of the same boot: the engine rebuilds it sealed and the saved
+    // state still restores, instead of starting fresh.
+    vxt_engine::cache::load_snapshot(&snap, &package).expect("load boot snapshot").save_state(&snap).expect("write a plain snapshot");
+    let mut config = Config::new(&zip, &cache);
+    config.restore = Some(engine_delta.clone());
+    let mut restored_engine = Engine::start(config).expect("spawn engine");
+    assert!(matches!(restored_engine.wait_ready(Duration::from_hours(1)), Status::Ready { .. }));
+    assert_eq!(restored_engine.restore_report(), RestoreReport::Restored, "a plain snapshot does not drop the saved state");
+    assert!(vxt_engine::cache::load_snapshot(&snap, &package).is_ok(), "the plain snapshot is replaced by a sealed one");
     let mut port = restored_engine.take_audio().expect("audio port");
     play_paced(&mut port, Duration::from_secs(1));
     let final_stats = restored_engine.stats();
