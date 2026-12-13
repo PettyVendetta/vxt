@@ -1,3 +1,6 @@
+// The IDropTarget methods and their function pointers keep the Windows API parameter names.
+#![allow(non_snake_case)]
+
 use std::ffi::OsString;
 use std::mem::transmute;
 use std::os::windows::prelude::OsStringExt;
@@ -192,7 +195,6 @@ impl DropTarget {
     }
 
     #[allow(non_snake_case)]
-    #[allow(non_snake_case, reason = "the IDropTarget parameter names of the Windows API")]
     unsafe extern "system" fn drag_enter(
         this: *mut IDropTarget, pDataObj: *const IDataObject, grfKeyState: DWORD, pt: POINTL,
         pdwEffect: *mut DWORD,
@@ -219,7 +221,6 @@ impl DropTarget {
     }
 
     #[allow(non_snake_case)]
-    #[allow(non_snake_case, reason = "the IDropTarget parameter names of the Windows API")]
     unsafe extern "system" fn drag_over(
         this: *mut IDropTarget, grfKeyState: DWORD, pt: POINTL, pdwEffect: *mut DWORD,
     ) -> HRESULT {
@@ -250,7 +251,6 @@ impl DropTarget {
     }
 
     #[allow(non_snake_case)]
-    #[allow(non_snake_case, reason = "the IDropTarget parameter names of the Windows API")]
     unsafe extern "system" fn drop(
         this: *mut IDropTarget, pDataObj: *const IDataObject, grfKeyState: DWORD, pt: POINTL,
         pdwEffect: *mut DWORD,
