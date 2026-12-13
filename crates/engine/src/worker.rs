@@ -1051,6 +1051,10 @@ fn play(
                 hang_watch = MidiHangWatch::default();
             }
         }
+        if clock_park.unpark_if_idle(park_look(m, card, &flows, clock_sent)) == ParkEdge::Unpark {
+            #[cfg(feature = "profiling")]
+            guard_line(shared, "unpark".into());
+        }
         if !clock_park.keeps_clock_parked(flows.is_busy()) && clock_sent.is_some_and(|sent| sent != clock_external) {
             card.set_clock_source(m, clock_external);
             clock_sent = Some(clock_external);
@@ -1993,6 +1997,16 @@ impl ClockPark {
             self.since = look.now;
             return ParkEdge::Park;
         }
+        if self.parked && look.flow == FlowState::Idle {
+            self.parked = false;
+            return ParkEdge::Unpark;
+        }
+        ParkEdge::None
+    }
+
+    /// Unpark at the top of a pass when no flow is queued or running any more, before the clock source
+    /// is resynced, so a flow queued later in the pass parks again with a fresh timer (see `edge`).
+    fn unpark_if_idle(&mut self, look: ParkLook) -> ParkEdge {
         if self.parked && look.flow == FlowState::Idle {
             self.parked = false;
             return ParkEdge::Unpark;
@@ -3681,5 +3695,19 @@ mod tests {
         for handle in abandoned {
             let _ = handle.join();
         }
+    }
+
+    /// A flow that ends unparks the clock at the top of the next pass, so a flow queued in that pass
+    /// (or the one after) is parked again with a fresh timer, not started on the stale one.
+    #[test]
+    fn a_flow_queued_after_an_unpark_is_parked_again_with_a_fresh_timer() {
+        let mut park = ClockPark::default();
+        assert_eq!(park.edge(look(0, FlowState::Queued, true, false, false)), ParkEdge::Park);
+        let long = PARK_TIMEOUT_CYCLES * 3;
+        assert_eq!(park.edge(look(long, FlowState::Running, true, false, false)), ParkEdge::None);
+        assert_eq!(park.unpark_if_idle(look(long + 1, FlowState::Idle, true, false, false)), ParkEdge::Unpark);
+        assert_eq!(park.edge(look(long + 1, FlowState::Queued, true, false, false)), ParkEdge::Park, "parked again");
+        assert!(!park.flow_may_start(look(long + 1, FlowState::Queued, true, false, false)), "waits for the receiver");
+        assert!(park.flow_may_start(look(long + 1 + PARK_TIMEOUT_CYCLES, FlowState::Queued, true, false, false)));
     }
 }
