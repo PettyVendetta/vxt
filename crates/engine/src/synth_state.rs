@@ -70,7 +70,7 @@ const SYSEX_HEADER: [u8; 6] = [0xF0, 0x41, 0x10, 0x00, 0x53, 0x12];
 /// listener nodes, or 0 when the list is empty.
 const MIDI_PORT_VA: u32 = 0x8997_685C;
 /// Listener node that relays MIDI-in to the rest of the OS. Always subscribed outside DISK screens.
-const MIDI_RELAY_NODE_VA: u32 = 0x89C1_D51C;
+pub(crate) const MIDI_RELAY_NODE_VA: u32 = 0x89C1_D51C;
 /// The relay node's vtable pointer (at `NODE_VTABLE`), checked before anything is changed.
 const MIDI_RELAY_VTABLE: u32 = 0x8982_FB30;
 /// Listener node of the MIDI clock receiver: subscribed while the System clock source is MIDI.
@@ -753,20 +753,24 @@ pub(crate) struct MidiRing {
     pub sysex: bool,
 }
 
-/// Whether the MIDI-in list is exactly the relay first and the clock receiver behind it, both linked
-/// consistently and the receiver subscribed: the state the clock park needs (see `keep_midi_relay_first`).
+/// Whether the relay heads the MIDI-in list: the relay alone on the port, or the relay with the clock
+/// receiver linked behind it (both links consistent), on a known layout. The receiver's subscription
+/// flag is not read: a receiver still queued to subscribe does not stop a park (see `ClockPark`).
 #[must_use]
-pub(crate) fn midi_relay_first(ram: &[u8]) -> bool {
+pub(crate) fn midi_relay_head(ram: &[u8]) -> bool {
     if !midi_layout_known(ram) {
         return false;
     }
     let (clock, relay) = (CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA);
-    ram_u32(ram, MIDI_PORT_VA) == Some(relay)
-        && node_u32(ram, relay, NODE_NEXT) == Some(clock)
+    if ram_u32(ram, MIDI_PORT_VA) != Some(relay) || node_u32(ram, relay, NODE_PREV) != node_u32(ram, relay, NODE_NEXT) {
+        return false;
+    }
+    let alone = node_u32(ram, relay, NODE_NEXT) == Some(relay);
+    let with_receiver = node_u32(ram, relay, NODE_NEXT) == Some(clock)
         && node_u32(ram, relay, NODE_PREV) == Some(clock)
         && node_u32(ram, clock, NODE_NEXT) == Some(relay)
-        && node_u32(ram, clock, NODE_PREV) == Some(relay)
-        && ram_byte(ram, clock + CLOCK_RX_SUBSCRIBED) == Some(1)
+        && node_u32(ram, clock, NODE_PREV) == Some(relay);
+    alone || with_receiver
 }
 
 /// Whether the clock receiver is subscribed to the MIDI-in port: `Some(true)` or `Some(false)` from
@@ -2126,15 +2130,18 @@ mod tests {
     }
 
     #[test]
-    fn the_relay_is_first_only_on_the_consistent_two_node_list() {
-        assert!(midi_relay_first(&midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA])));
-        assert!(!midi_relay_first(&midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA])), "the receiver at the head");
-        assert!(!midi_relay_first(&hung_midi_ram()), "the receiver unsubscribed");
-        assert!(!midi_relay_first(&midi_ram(&[MIDI_RELAY_NODE_VA])), "the receiver not on the port");
+    fn the_relay_heads_the_list_alone_or_with_the_receiver_behind_it() {
+        assert!(midi_relay_head(&midi_ram(&[MIDI_RELAY_NODE_VA])), "the relay alone");
+        assert!(midi_relay_head(&midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA])), "the receiver behind it");
+        let mut unsubscribed = midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA]);
+        set_ram_byte(&mut unsubscribed, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, 0).expect("in test RAM");
+        assert!(midi_relay_head(&unsubscribed), "the subscription is not needed");
+        assert!(!midi_relay_head(&midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA])), "the receiver at the head");
+        assert!(!midi_relay_head(&midi_ram(&[MIDI_RELAY_NODE_VA, 0x8990_0000, CLOCK_RX_NODE_VA])), "a third node");
         let mut unknown = midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA]);
         set_ram_u32(&mut unknown, MIDI_RELAY_NODE_VA + NODE_VTABLE, 0).expect("in test RAM");
-        assert!(!midi_relay_first(&unknown), "unknown layout");
-        assert!(!midi_relay_first(&[0u8; 16]), "short RAM");
+        assert!(!midi_relay_head(&unknown), "unknown layout");
+        assert!(!midi_relay_head(&[0u8; 16]), "short RAM");
     }
 
     #[test]
