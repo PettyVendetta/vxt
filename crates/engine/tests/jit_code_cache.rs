@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use machine::Machine;
 use machine::dsp::{CPU_HZ, DspEngine};
-use sh4_jit::code_cache::{CodeCache, code_key};
+use sh4_jit::code_cache::{CodeCache, MacKey, code_key};
 use vxt_engine::{AudioPort, Config, Engine, EngineHandle, Stats, Status};
 
 /// The tests share the CPU and time real starts, so they run one at a time.
@@ -281,7 +281,7 @@ fn machine(snap: &Path, cache: Option<&Path>) -> Machine {
         let block_timing = m.block_timing();
         let key = code_key(block_timing).expect("code key");
         let jit = m.jit.as_deref_mut().expect("JIT");
-        jit.attach_code_cache(CodeCache::open(path, key, block_timing));
+        jit.attach_code_cache(CodeCache::open(path, key, block_timing, MacKey([7; 32])));
     }
     m
 }

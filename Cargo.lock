@@ -2031,8 +2031,10 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "hmac",
  "memmap2",
  "sh4",
+ "sha2",
 ]
 
 [[package]]

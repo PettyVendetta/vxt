@@ -497,7 +497,8 @@ fn boot(config: &Config, shared: &Shared, stop: &AtomicBool, snap: &Path) -> Res
 /// unless the option is on and the JIT compiles on its worker. Errors are silent: the JIT then
 /// compiles as it would without a cache. Other code files of this hash and card are removed when the
 /// file can be written, since their keys no longer match this build. The key is bound to this computer
-/// and the firmware, so a copied file is never loaded, and without a machine ID no cache is used.
+/// and the firmware, so a copied file is never loaded, and without a machine ID no cache is used. Entries are
+/// signed with a key bound to this computer and the firmware.
 fn attach_code_cache(m: &mut Machine, config: &Config, hash: &str) {
     if !config.options.jit_code_cache {
         return;
@@ -508,8 +509,9 @@ fn attach_code_cache(m: &mut Machine, config: &Config, hash: &str) {
     }
     let block_timing = jit.block_timing();
     let Some(key) = cache::code_cache_key(block_timing, hash) else { return };
+    let Some(mac) = crate::machine_id::cache_key(crate::machine_id::KeyPurpose::CodeCache, hash) else { return };
     let path = cache::code_cache_path(&config.cache_dir, hash, config.card, key);
-    let code = sh4_jit::code_cache::CodeCache::open(&path, key, block_timing);
+    let code = sh4_jit::code_cache::CodeCache::open(&path, key, block_timing, sh4_jit::code_cache::MacKey(mac));
     if code.is_writable() {
         cache::remove_stale_code_caches(&config.cache_dir, hash, config.card, &path);
     }
@@ -3526,7 +3528,7 @@ mod tests {
         m.set_jit_async(true).unwrap();
         let path = std::env::temp_dir().join(format!("vxt-fork-cache-{}.code", std::process::id()));
         let key = sh4_jit::code_cache::code_key(false).unwrap();
-        let code = sh4_jit::code_cache::CodeCache::open(&path, key, false);
+        let code = sh4_jit::code_cache::CodeCache::open(&path, key, false, sh4_jit::code_cache::MacKey([7; 32]));
         m.jit.as_deref_mut().unwrap().attach_code_cache(code);
         let mut fork = m.fork().unwrap();
         assert!(fork.jit.is_none());
