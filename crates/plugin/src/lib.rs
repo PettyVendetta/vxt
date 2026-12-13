@@ -868,7 +868,7 @@ mod tests {
         let params = &plugin.params;
         assert_eq!(persisted_skin(params), SkinMode::Hd);
         assert_eq!(params.backlight.lock().expect("not poisoned").as_str(), "red");
-        assert_eq!(params.buffer.get(), buffer::Buffer::Normal);
+        assert_eq!(params.buffer.get(), buffer::Buffer::DEFAULT);
         assert_eq!(params.daw_sync.lock().expect("not poisoned").as_str(), "off", "the global value");
         pin_persisted_editor_size(params);
         assert_eq!(params.editor_state.size(), default_editor_size(SkinMode::Hd), "the project's size");

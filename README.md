@@ -56,7 +56,7 @@ The internal disk has 18.7 MB free on a fresh instance, the same figure the synt
 
 ## Good to know
 
-- Latency is set under SETUP → BUFFER: about 93 ms on NORMAL, 46 ms on LOW and 23 ms on LOWEST, plus the resampler. The lower settings can drop out on a busy machine; after a dropout the plugin adds a little margin by itself.
+- Latency is set under SETUP → BUFFER: about 23 ms on LOWEST (the default), 46 ms on LOW and 93 ms on NORMAL, plus the resampler. LOWEST rises with large host buffers (about 31 ms at 512 frames) so a late emulation thread has the same margin as at small buffers. A slow or busy machine may need LOW or NORMAL; after a dropout the plugin adds a little margin by itself.
 - In Logic Pro and GarageBand, reload the plugin after changing BUFFER. The Audio Unit can't tell Logic about the new latency while it runs, so Logic keeps compensating for the old one until then.
 - The emulator has to run faster than real time, so an older machine may struggle.
 - macOS on Apple silicon is where this gets played and tested day to day. The Windows and Linux builds come straight from CI and have had much less use, so bug reports are welcome.

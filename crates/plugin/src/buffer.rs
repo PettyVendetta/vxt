@@ -42,7 +42,7 @@ impl Buffer {
     /// The built-in choice: what a new instance uses when the global settings name none (see
     /// `settings`). A project saved before the setting existed keeps the instance's choice, the
     /// global one.
-    pub const DEFAULT: Self = Self::Normal;
+    pub const DEFAULT: Self = Self::Lowest;
 
     /// Engine frames (44.1 kHz) kept queued.
     #[must_use]
@@ -439,13 +439,14 @@ mod tests {
     fn a_lower_maximum_block_clamps_the_kept_floor() {
         let mut plugin = VxtEmulator::default();
         plugin.sample_rate = 44_100.0;
+        plugin.hub.set_buffer(Buffer::Normal);
         plugin.start_floor(8192);
         plugin.note_block(8192);
         assert_eq!(plugin.hub.fill_frames(), fill_floor(8192, 44_100.0));
         plugin.start_floor(4096);
         assert_eq!(plugin.hub.fill_frames(), fill_floor(4096, 44_100.0));
         plugin.start_floor(256);
-        assert_eq!(plugin.hub.fill_frames(), Buffer::DEFAULT.frames());
+        assert_eq!(plugin.hub.fill_frames(), Buffer::Normal.frames());
         assert_eq!(plugin.largest_block, 256);
     }
 
