@@ -493,8 +493,8 @@ file once at start, after the JIT is set up for play (`engine::worker::attach_co
   list lacks.
   Each entry also stores its steps, and a lookup matches them exactly.
   The engine also binds the key to a hash of this computer's ID and the firmware hash, so a cache
-  copied to another computer or used with other firmware is never loaded, and without a machine ID
-  no cache is used.
+  copied to another computer or used with other firmware is never loaded. Without a readable
+  machine ID the hash of the home folder path stands in for it.
 * **Format.** Code format 2. A 32-byte header: `VXTJITC1`, the code format (`u32`), zeros, the key (`u64`).
   Then entries, each a length (`u32`), a body and a MAC (`u64`): the first 8 bytes of HMAC-SHA256 over
   the body, with a key bound to this computer and the firmware (made by the engine). An entry whose MAC
@@ -520,6 +520,12 @@ file once at start, after the JIT is set up for play (`engine::worker::attach_co
 * **Deleting.** The `.code`, `.lock`, `.new` and `.new.tmp` files of the cache folder are safe to
   delete. The next start compiles again and writes a new file. Delete them when no instance is
   open: on Windows a file that an instance has mapped cannot be deleted until it closes.
+
+**Boot snapshots** (`<hash>[-vc1|-vc2]-v<snapshot version>.snap`) are sealed the same way: each file
+is encrypted with XChaCha20-Poly1305 under a key bound to this computer and the firmware (`engine::sealed`,
+magic `VXTSEAL1`). A copied snapshot fails to open, and the engine boots the package instead. Saved
+projects are unaffected: their deltas are made against the decrypted snapshot, which is the same on
+every computer.
 
 Tests: `cargo test -p sh4-jit code_cache:: saved::` (format, torn tails, compaction, the cap, the
 key and layout list); `cargo test -p vxt-engine --lib cache::` (paths and stale files).
