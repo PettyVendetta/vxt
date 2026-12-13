@@ -1702,6 +1702,9 @@ const SYSEX_REFUSE_CYCLES: u64 = CPU_HZ;
 /// Guest time a rescued MIDI backlog may wait for an idle input and no `SysEx` being read, before it is
 /// left unread.
 const DRAIN_WAIT: u64 = CPU_HZ * 2;
+/// Guest time past `DRAIN_WAIT` a relink that does not fit the hang's list shape is retried, before the
+/// rescue fails.
+const RELINK_RETRY: u64 = CPU_HZ;
 
 /// After a drained rescue: the controller setup kept for Program Changes is queued again behind any
 /// waiting `SysEx`, and CC 123 (all notes off) goes out on every channel.
@@ -1743,6 +1746,8 @@ enum RescueStep {
     Drained,
     /// The receiver was relinked without a drain: the input stayed busy for `DRAIN_WAIT`.
     Relinked,
+    /// The receiver could not be relinked in time: the hang stays refused.
+    Failed,
 }
 
 /// What the watch saw at one check (see [`MidiHangWatch::step`]).
@@ -1765,29 +1770,36 @@ impl MidiHangWatch {
     }
 
     /// The rescue of a trip, judged at each pass: when the MIDI input is idle and no `SysEx` is being
-    /// read, the backlog is dropped and the receiver relinked in the same call; otherwise the rescue
-    /// waits (the hang stays refused) and relinks without a drain once `DRAIN_WAIT` has passed.
+    /// read, the backlog is dropped and the receiver relinked in the same call. Otherwise the rescue
+    /// waits (the hang stays refused) and at `DRAIN_WAIT` relinks without a drain, needing only the
+    /// list's shape; a list that is no longer that shape is retried for `RELINK_RETRY`, then fails.
     fn rescue(&mut self, ram: &mut [u8], now: u64, input_idle: bool) -> RescueStep {
         let Some(since) = self.pending_rescue else {
             return RescueStep::None;
         };
         if input_idle && synth_state::drain_midi_ring(ram) {
-            return self.relink(ram, now, RescueStep::Drained);
+            return if synth_state::rescue_midi_hang(ram) {
+                self.rescued(ram, now, RescueStep::Drained)
+            } else {
+                self.fail()
+            };
         }
-        if now.saturating_sub(since) >= DRAIN_WAIT {
-            return self.relink(ram, now, RescueStep::Relinked);
+        let waited = now.saturating_sub(since);
+        if waited < DRAIN_WAIT {
+            return RescueStep::None;
+        }
+        if synth_state::rescue_midi_list(ram) {
+            return self.rescued(ram, now, RescueStep::Relinked);
+        }
+        if waited >= DRAIN_WAIT + RELINK_RETRY {
+            return self.fail();
         }
         RescueStep::None
     }
 
-    /// Relink the receiver and note the rescue; the watch follows the drained read position when the
-    /// backlog was dropped. A relink that is refused leaves the hang as a failed rescue.
-    fn relink(&mut self, ram: &mut [u8], now: u64, done: RescueStep) -> RescueStep {
+    /// The receiver is relinked: the rescue is noted, and a drained watch follows the drained read position.
+    fn rescued(&mut self, ram: &[u8], now: u64, done: RescueStep) -> RescueStep {
         self.pending_rescue = None;
-        if !synth_state::rescue_midi_hang(ram) {
-            self.failed = true;
-            return RescueStep::None;
-        }
         self.rescued_at = Some(now);
         if done == RescueStep::Drained
             && let (Some(ring), Some(_)) = (synth_state::midi_ring(ram), self.held)
@@ -1795,6 +1807,13 @@ impl MidiHangWatch {
             self.held = Some(ring.read);
         }
         done
+    }
+
+    /// The rescue did not get the receiver relinked: no further rescue, and captures stay refused.
+    fn fail(&mut self) -> RescueStep {
+        self.pending_rescue = None;
+        self.failed = true;
+        RescueStep::Failed
     }
 
     /// One check at guest cycle `now`. `gate` says the conditions of the watch's gate hold (no flow,
@@ -2005,6 +2024,10 @@ impl MidiGuard {
                 self.clock_sent = Some(clock_external);
                 #[cfg(feature = "profiling")]
                 guard_line(shared, String::from("rescue relinked without a drain"));
+            }
+            RescueStep::Failed => {
+                #[cfg(feature = "profiling")]
+                guard_line(shared, String::from("rescue failed"));
             }
             RescueStep::None => {}
         }
@@ -3843,5 +3866,33 @@ mod tests {
         guard.park(&mut m, &mut card, &shared, &flows);
         assert!(guard.park.parked, "parked although the receiver is not yet on the port");
         assert_eq!(guard.clock_sent, Some(false), "the internal clock is queued");
+    }
+
+    /// Past the drain deadline the receiver is relinked even while a SysEx arrives: only the list's shape
+    /// is needed for that.
+    #[test]
+    fn the_deadline_relink_ignores_a_sysex_arriving_at_that_moment() {
+        let mut ram = synth_state::hung_midi_ram();
+        let (mut watch, trip) = tripped_watch(&mut ram);
+        synth_state::set_midi_ring_sysex(&mut ram, true);
+        assert_eq!(watch.rescue(&mut ram, trip + DRAIN_WAIT, false), RescueStep::Relinked);
+        assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(true), "relinked");
+    }
+
+    /// A list that is no longer the hang's shape at the deadline is retried for `RELINK_RETRY`, then the
+    /// rescue fails; captures stay refused throughout.
+    #[test]
+    fn a_broken_list_at_the_deadline_is_retried_then_the_rescue_fails() {
+        let mut ram = synth_state::hung_midi_ram();
+        let (mut watch, trip) = tripped_watch(&mut ram);
+        synth_state::unlink_midi_list(&mut ram);
+        let deadline = trip + DRAIN_WAIT;
+        assert_eq!(watch.rescue(&mut ram, deadline, false), RescueStep::None, "retried");
+        assert_eq!(watch.rescue(&mut ram, deadline + RELINK_RETRY - 1, false), RescueStep::None, "still retried");
+        assert!(watch.refusing(), "captures stay refused");
+        assert_eq!(watch.rescue(&mut ram, deadline + RELINK_RETRY, false), RescueStep::Failed);
+        assert!(watch.failed, "no further rescue");
+        assert!(watch.refusing(), "captures stay refused after the failure");
+        assert_eq!(watch.rescue(&mut ram, deadline + RELINK_RETRY + 1, true), RescueStep::None);
     }
 }

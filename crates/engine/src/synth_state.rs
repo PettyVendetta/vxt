@@ -791,17 +791,7 @@ pub(crate) fn clock_rx_subscribed(ram: &[u8]) -> Option<bool> {
 /// and the clock receiver unlinked but still pointing at the relay, with its flag cleared.
 #[must_use]
 pub(crate) fn midi_hang_shape(ram: &[u8]) -> bool {
-    if !midi_layout_known(ram) {
-        return false;
-    }
-    let (clock, relay) = (CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA);
-    ram_u32(ram, MIDI_PORT_VA) == Some(relay)
-        && node_u32(ram, relay, NODE_PREV) == Some(relay)
-        && node_u32(ram, relay, NODE_NEXT) == Some(relay)
-        && node_u32(ram, clock, NODE_PREV) == Some(relay)
-        && node_u32(ram, clock, NODE_NEXT) == Some(relay)
-        && ram_byte(ram, clock + CLOCK_RX_SUBSCRIBED) == Some(0)
-        && midi_ring(ram).is_some_and(|ring| !ring.sysex)
+    midi_list_hang_shape(ram) && midi_ring(ram).is_some_and(|ring| !ring.sysex)
 }
 
 /// Drop the MIDI-in backlog a hang left unread: the read position moves to the write position. Only
@@ -823,6 +813,28 @@ fn relink_clock_receiver(ram: &mut [u8]) -> Option<()> {
     set_ram_u32(ram, clock + NODE_NEXT, relay)?;
     set_ram_u32(ram, clock + NODE_PREV, relay)?;
     set_ram_byte(ram, clock + CLOCK_RX_SUBSCRIBED, 1)
+}
+
+/// The list part of the hang's shape: the relay alone on the port and the receiver unlinked, pointing
+/// at the relay (see `midi_hang_shape`, which also needs the ring not to be read in a `SysEx`).
+#[must_use]
+pub(crate) fn midi_list_hang_shape(ram: &[u8]) -> bool {
+    if !midi_layout_known(ram) {
+        return false;
+    }
+    let (clock, relay) = (CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA);
+    ram_u32(ram, MIDI_PORT_VA) == Some(relay)
+        && node_u32(ram, relay, NODE_PREV) == Some(relay)
+        && node_u32(ram, relay, NODE_NEXT) == Some(relay)
+        && node_u32(ram, clock, NODE_PREV) == Some(relay)
+        && node_u32(ram, clock, NODE_NEXT) == Some(relay)
+        && ram_byte(ram, clock + CLOCK_RX_SUBSCRIBED) == Some(0)
+}
+
+/// Relink the receiver behind the relay when only the list is the hang's shape, whatever the SysEx byte
+/// says (the rescue at the drain deadline, which drops nothing). Returns whether it relinked.
+pub(crate) fn rescue_midi_list(ram: &mut [u8]) -> bool {
+    midi_list_hang_shape(ram) && relink_clock_receiver(ram).is_some()
 }
 
 /// End the hang: relink the clock receiver behind the relay, so the stuck broadcast reaches its
@@ -1227,6 +1239,12 @@ pub(crate) fn hung_midi_ram() -> Vec<u8> {
     set_ram_u32(&mut ram, MIDI_RELAY_NODE_VA + NODE_NEXT, MIDI_RELAY_NODE_VA).expect("in test RAM");
     set_ram_byte(&mut ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, 0).expect("in test RAM");
     ram
+}
+
+/// Empty the MIDI-in port: the list is no longer the hang's shape.
+#[cfg(test)]
+pub(crate) fn unlink_midi_list(ram: &mut [u8]) {
+    set_ram_u32(ram, MIDI_PORT_VA, 0).expect("in test RAM");
 }
 
 /// Set the MIDI-in ring's SysEx-in-progress byte.
