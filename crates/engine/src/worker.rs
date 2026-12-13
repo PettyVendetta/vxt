@@ -1785,6 +1785,9 @@ const MIDI_STALL_CYCLES: u64 = CPU_HZ * 3;
 /// Guest time the MIDI-in ring may hold unread entries without the read position moving before
 /// captures are refused (the hang is not yet judged, see `MIDI_STALL_CYCLES`).
 const MIDI_REFUSE_CYCLES: u64 = CPU_HZ / 4;
+/// The longest a `SysEx` being read (its body waiting for the marker) holds off the refusal: past it, a
+/// ring wedged on a truncated `SysEx` is refused too.
+const SYSEX_REFUSE_CYCLES: u64 = CPU_HZ;
 /// Guest time a rescued MIDI backlog may wait for an idle input and no `SysEx` being read, before it is
 /// left unread.
 const DRAIN_WAIT: u64 = CPU_HZ * 2;
@@ -1916,7 +1919,8 @@ impl MidiHangWatch {
             return HangStep::Trip;
         }
         // Refused at once, before any trip: a SysEx being read waits for its marker in the ring: that is no stall.
-        if !self.tripped && self.held.is_none() && !ring.sysex && now.saturating_sub(since) >= MIDI_REFUSE_CYCLES {
+        let refuse_after = if ring.sysex { SYSEX_REFUSE_CYCLES } else { MIDI_REFUSE_CYCLES };
+        if !self.tripped && self.held.is_none() && now.saturating_sub(since) >= refuse_after {
             self.held = Some(ring.read);
             return HangStep::None;
         }
@@ -3605,6 +3609,9 @@ mod tests {
         assert_eq!(watch.step(&ram, 0, true), HangStep::None);
         assert_eq!(watch.step(&ram, 2 * MIDI_REFUSE_CYCLES, true), HangStep::None);
         assert!(!watch.refusing());
+        // Past a second the SysEx is no longer waited for: a ring wedged on a truncated SysEx is refused.
+        assert_eq!(watch.step(&ram, SYSEX_REFUSE_CYCLES, true), HangStep::None);
+        assert!(watch.refusing(), "refused once the SysEx has been waited for a second");
     }
 
     /// Tripped on a hang with entries pending, with the given input state at the trip pass.
