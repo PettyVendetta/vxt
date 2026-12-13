@@ -321,8 +321,9 @@ impl VxtEmulator {
     /// XT should take its tempo from them. With DAW SYNC off, or a host that reports no tempo, the
     /// XT keeps its own clock and a running receiver is stopped. Also tells the refresher that a
     /// block of `samples` came at `at` (the processed audio its playing windows count) and whether
-    /// the host plays: a playing transport alone holds no capture back (a host whose transport runs
-    /// all the time still gets its state saved), but the work copy's read-back waits for it.
+    /// the host plays: a playing transport holds no capture back, but a capture then does not raise
+    /// the engine's pre-buffer (see `SavedState::boost_hold`), and the work copy's read-back waits
+    /// for it.
     #[allow(clippy::cast_possible_truncation, reason = "a block is far below 2^32 frames")]
     fn prepare_clock(&mut self, transport: &Transport, samples: usize, at: std::time::Instant) {
         self.hub.saved.note_block(transport.playing, samples, self.sample_rate, at);
@@ -615,10 +616,19 @@ impl Plugin for VxtEmulator {
             && let Some(a) = self.audio.as_mut()
             && let [in_l, in_r] = buffer.as_slice()
         {
+            // The loudest level fed, for a capture's pre-buffer: input in use holds it back (see
+            // `SavedState::boost_hold`). A NaN counts as in use.
+            let mut peak = 0.0f32;
             for i in 0..n {
                 let g = gain::to_gain(self.params.input_gain.smoothed.next());
                 self.in_scratch[i] = [in_l[i] * g, in_r[i] * g];
+                for level in self.in_scratch[i].map(f32::abs) {
+                    if level.is_nan() || level > peak {
+                        peak = level;
+                    }
+                }
             }
+            self.hub.saved.note_input(peak);
             match self.in_resampler.as_mut() {
                 Some(r) => r.push(a, &self.in_scratch[..n]),
                 None => {
@@ -631,6 +641,11 @@ impl Plugin for VxtEmulator {
             for _ in 0..n {
                 self.params.input_gain.smoothed.next();
             }
+        }
+        // The pre-buffer stays back while the transport plays or external input is in use (see
+        // `SavedState::boost_hold`): the engine then raises none for a capture, even one already waiting.
+        if let Some(a) = self.audio.as_ref() {
+            a.set_boost_held(self.hub.saved.boost_hold().is_some());
         }
         // Audio output: silence until the engine reports ready.
         match (ready, self.audio.as_mut()) {

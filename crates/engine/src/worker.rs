@@ -1122,6 +1122,11 @@ fn play(
         fill.step(lacked, prerolled && !warming, held, now);
         // A note the audio side skipped the pre-buffer for (see `AudioPort::skip_boost`) takes the
         // pre-buffer away at once, and a capture still waiting for it gives way.
+        // While the audio side holds the pre-buffer back (see `AudioPort::set_boost_held`), a capture
+        // waiting for one is answered `Behind` now, and none is raised for it.
+        if shared.boost_held.load(Ordering::Relaxed) {
+            state::refuse_waiting(&state, &mut captures);
+        }
         let skips = shared.boost_skips.load(Ordering::Acquire);
         let skipped = skips != shared.boost_skips_done.load(Ordering::Relaxed);
         if skipped {
@@ -1129,7 +1134,11 @@ fn play(
             state::yield_waiting(&state, &mut captures);
         }
         let wanted = capture_prebuffer(&fill, captures.is_waiting(), captures.expected_pause(), pull);
+        #[cfg(feature = "profiling")]
+        let boost_before = fill.boost;
         fill.prebuffer(wanted, now);
+        #[cfg(feature = "profiling")]
+        Shared::add(&shared.capture_boost_raised, fill.boost.saturating_sub(boost_before) as u64);
         shared.fill_live.store(fill.goal(), Ordering::Relaxed);
         shared.fill_boost.store(fill.goal() - fill.target, Ordering::Relaxed);
         if skipped {

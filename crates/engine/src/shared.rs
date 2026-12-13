@@ -112,6 +112,9 @@ pub(crate) struct Shared {
     /// What of `fill_live` is queued ahead for a state capture's pause, not for underruns: zero
     /// but for about a second around a capture that needed it.
     pub fill_boost: AtomicUsize,
+    /// Set by the audio side while it holds the pre-buffer back (see `AudioPort::set_boost_held`):
+    /// no capture waiting for one is answered otherwise, and none is raised.
+    pub boost_held: AtomicBool,
     /// Times the audio side skipped boosted audio (see `AudioPort::skip_boost`), counted up by it.
     pub boost_skips: AtomicU64,
     /// The `boost_skips` value the worker has acted on: stored by the worker once it has published
@@ -121,6 +124,17 @@ pub(crate) struct Shared {
     /// Engine frames the audio side skipped in all, as a statistic. The frames it did hand out are
     /// `consumed` less this.
     pub skipped_frames: AtomicU64,
+    /// Skips the audio side took (profiling builds only): the excess was near-silent and was dropped.
+    #[cfg(feature = "profiling")]
+    pub skips_popped: AtomicU64,
+    /// Skips the audio side refused for loud excess (profiling builds only): the boost was
+    /// acknowledged and the excess left to play out.
+    #[cfg(feature = "profiling")]
+    pub skips_loud: AtomicU64,
+    /// Frames of pre-buffer the worker raised for state captures (profiling builds only): a capture
+    /// that may not boost raises none.
+    #[cfg(feature = "profiling")]
+    pub capture_boost_raised: AtomicU64,
     /// The most engine frames the audio side takes in one host callback (a block, converted, and
     /// what the rate converter pulls ahead), as the plugin knows it. A capture keeps at least this,
     /// and at least the fill target, queued throughout its pause.
@@ -215,9 +229,16 @@ impl Shared {
             fill_setting: AtomicUsize::new(fill),
             fill_live: AtomicUsize::new(fill),
             fill_boost: AtomicUsize::new(0),
+            boost_held: AtomicBool::new(false),
             boost_skips: AtomicU64::new(0),
             boost_skips_done: AtomicU64::new(0),
             skipped_frames: AtomicU64::new(0),
+            #[cfg(feature = "profiling")]
+            skips_popped: AtomicU64::new(0),
+            #[cfg(feature = "profiling")]
+            skips_loud: AtomicU64::new(0),
+            #[cfg(feature = "profiling")]
+            capture_boost_raised: AtomicU64::new(0),
             host_pull: AtomicUsize::new(DEFAULT_HOST_PULL),
             state_buffer: Mutex::new(None),
             preset_buffer: Mutex::new(None),

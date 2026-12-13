@@ -246,6 +246,15 @@ pub struct Stats {
     /// Engine frames the audio side skipped: the pre-buffer of a state capture, dropped for a note
     /// (see `AudioPort::skip_boost`). Not heard; `consumed` counts them, and they are not underruns.
     pub skipped_frames: u64,
+    /// Skips the audio side took, and skips it refused for loud excess (profiling builds only).
+    #[cfg(feature = "profiling")]
+    pub skips_popped: u64,
+    /// See `skips_popped` (profiling builds only).
+    #[cfg(feature = "profiling")]
+    pub skips_loud: u64,
+    /// Frames of pre-buffer raised for state captures (profiling builds only).
+    #[cfg(feature = "profiling")]
+    pub capture_boost_raised: u64,
     /// Stereo frames the worker has produced.
     pub produced_frames: u64,
     /// MIDI sends refused because the queue was full (attempts; the plugin retries them).
@@ -476,6 +485,12 @@ impl EngineHandle {
             underrun_calls: self.shared.underrun_calls.load(Ordering::Relaxed),
             underrun_frames: self.shared.underrun_frames.load(Ordering::Relaxed),
             skipped_frames: self.shared.skipped_frames.load(Ordering::Relaxed),
+            #[cfg(feature = "profiling")]
+            skips_popped: self.shared.skips_popped.load(Ordering::Relaxed),
+            #[cfg(feature = "profiling")]
+            skips_loud: self.shared.skips_loud.load(Ordering::Relaxed),
+            #[cfg(feature = "profiling")]
+            capture_boost_raised: self.shared.capture_boost_raised.load(Ordering::Relaxed),
             produced_frames: self.shared.produced_frames.load(Ordering::Relaxed),
             dropped_midi: self.shared.dropped_midi.load(Ordering::Relaxed),
             dropped_frames: self.shared.dropped_frames.load(Ordering::Relaxed),
