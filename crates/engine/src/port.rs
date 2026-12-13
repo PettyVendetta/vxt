@@ -225,10 +225,9 @@ impl AudioPort {
     /// The frames of the excess, those queued beyond the fill less the boost, up to the boost, are
     /// taken off the front of the ring when they are near-silent (every sample under [`SKIP_SILENT`])
     /// and at least [`SKIP_MIN`] long. Louder excess is taken too when `loud_ok` (the transport plays
-    /// or external input is in use), since a note then waits for the boost to drain otherwise, if it is
-    /// at least [`XFADE`] long. Without
-    /// `loud_ok` it is left in place: it plays out as the worker stops filling the boost, and the note
-    /// is heard late by it. Either way the next frames fade in over the ones before them (an
+    /// or external input is in use): then, if it is at least [`XFADE`] frames long, a note would
+    /// otherwise wait for the boost to drain. Without `loud_ok` it is left in place: it plays out as
+    /// the worker stops filling the boost, and the note is heard late by it. Either way the next frames fade in over the ones before them (an
     /// equal-power crossfade of [`XFADE`] frames), so the audio the host hears has no step. A crossfade
     /// still running is not cut short, but the boost is still acknowledged. With no boost queued this
     /// does nothing.

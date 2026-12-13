@@ -1710,8 +1710,10 @@ impl OsWatch {
 }
 
 /// Guest time the MIDI-in ring may hold unread entries without the read position moving before the MIDI
-/// task counts as hung (with `synth_state::midi_list_hang_shape` and a clock-source DT1 queued since the
-/// ring moved).
+/// task counts as hung. A trip needs three things: the ring unmoved for this long, the gate open for this
+/// long, and a clock-source DT1 pushed no more than `DT1_SLACK_CYCLES` before the last move (or after it)
+/// that has itself stood for this long. The list must also have the hang's shape
+/// (`synth_state::midi_list_hang_shape`).
 const MIDI_STALL_CYCLES: u64 = CPU_HZ * 3;
 /// Guest time the MIDI-in ring may hold unread entries without the read position moving before
 /// captures are refused (the hang is not yet judged, see `MIDI_STALL_CYCLES`).
