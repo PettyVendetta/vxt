@@ -1514,7 +1514,6 @@ name = "esp-dsp"
 version = "0.1.0"
 dependencies = [
  "serde",
- "serde_bytes",
 ]
 
 [[package]]

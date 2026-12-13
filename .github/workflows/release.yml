@@ -13,6 +13,10 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+# Any compiler warning in this repository's code fails the build (dependencies' lints stay capped).
+env:
+  RUSTFLAGS: -D warnings
+
 defaults:
   run:
     shell: bash

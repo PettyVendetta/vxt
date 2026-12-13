@@ -177,6 +177,10 @@ Changes (search for "Patched in by vxt-plugin" or "vxt-plugin" in `vendor/`):
   no longer dropped on whatever context the host has current. If `destroy` never ran, the painter's
   objects are leaked (they are freed with the NSOpenGLContext) rather than deleted in a foreign context.
 - `Cargo.toml`: `[patch]` entries, and `vendor/*` excluded from the workspace.
+- Warnings, since CI builds with `-D warnings` and a patched crate's lints are not capped:
+  `vendor/baseview/Cargo.toml` declares objc's `cfg(feature = "cargo-clippy")`, `src/win/window.rs`
+  names its elided lifetimes, `src/win/drop_target.rs` allows the Windows API parameter names, and
+  `vendor/nih_plug_egui/src/widgets/param_slider.rs` types a float literal.
 
 Not verified in VCV (the user's check): that VCV's interface survives the editor being closed and
 reopened. The standalone opens and runs without errors (`--backend dummy`); a window open and close

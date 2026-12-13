@@ -22,6 +22,8 @@ defaults:
     shell: bash
 
 env:
+  # Any compiler warning in this repository's code fails the build (dependencies' lints stay capped).
+  RUSTFLAGS: -D warnings
   OS_URL: https://static.roland.com/assets/media/zip/VSYNTHXTv202.zip
   OS_SHA256: e994487fb12c5f96bce1eede9a545c9ff1702727d7eb70c0db94aa845baba32c
   # Line tables give the profile function names and lines without changing the optimised code.

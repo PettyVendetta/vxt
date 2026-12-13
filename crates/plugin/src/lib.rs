@@ -710,7 +710,19 @@ impl Vst3Plugin for VxtEmulator {
 }
 
 nih_export_clap!(VxtEmulator);
-nih_export_vst3!(VxtEmulator);
+/// The VST3 entry points. vst3-sys's `vtable!` macro, which `nih_export_vst3!` expands, ends an expression
+/// with a semicolon. A lint attribute on the macro call itself is ignored, so the module carries it. Rust
+/// 1.97 reports it under the first lint, later versions under the second, which 1.97 does not know.
+#[allow(
+    unknown_lints,
+    semicolon_in_expressions_from_macros,
+    semicolon_in_expressions_from_non_local_macros,
+    reason = "the trailing semicolon is in vst3-sys's vtable! macro, not in this crate"
+)]
+mod vst3_entry {
+    use super::VxtEmulator;
+    nih_plug::nih_export_vst3!(VxtEmulator);
+}
 #[cfg(target_os = "macos")]
 clap_wrapper::export_auv2!();
 

@@ -933,7 +933,7 @@ pub(crate) mod tests {
         st.picker = Some(if source { ActivePicker::MatrixSource { slot: 0 } } else { ActivePicker::MatrixDest { slot: 0, second: false } });
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
         let at = Pos2::new(200.0, 300.0);
-        let mut frame = |st: &mut NativeUiState, events: Vec<egui::Event>| {
+        let frame = |st: &mut NativeUiState, events: Vec<egui::Event>| {
             let raw = egui::RawInput { screen_rect: Some(screen), events, predicted_dt: 1.0 / 60.0, ..Default::default() };
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {

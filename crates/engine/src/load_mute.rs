@@ -54,7 +54,11 @@ pub struct LoadHold(LoadMute);
 impl Drop for LoadHold {
     fn drop(&mut self) {
         // Never below zero, whatever happens: a count that wrapped would mute for good.
-        let _ = self.0.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+        let count = &self.0.0;
+        let mut n = count.load(Ordering::Acquire);
+        while let Err(now) = count.compare_exchange_weak(n, n.saturating_sub(1), Ordering::AcqRel, Ordering::Acquire) {
+            n = now;
+        }
     }
 }
 
