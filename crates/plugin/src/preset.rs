@@ -456,7 +456,20 @@ impl Hub {
         let Some(serial) = running else { return };
         match answer {
             Some(answer) => self.finish_preset(serial, &answer),
-            None => self.short_failure(serial, DiskError::Internal),
+            None => self.lost_answer(serial),
+        }
+    }
+
+    /// The answer of the apply `serial` was lost to an engine swap. The apply's own epoch rule comes
+    /// first: a clear or a newer load since it was armed cancels it, and only otherwise is the lost
+    /// answer a try.
+    fn lost_answer(&self, serial: u64) {
+        let epoch = self.work.epoch();
+        let moved = lock(&self.preset.pending).as_ref().filter(|p| p.serial == serial).map(|p| p.epoch != epoch);
+        match moved {
+            Some(true) => self.drop_preset_if(serial),
+            Some(false) => self.short_failure(serial, DiskError::Internal),
+            None => {}
         }
     }
 
@@ -499,13 +512,16 @@ impl Hub {
         {
             let mut pending = lock(&self.preset.pending);
             if let Some(p) = pending.as_mut() {
-                if now.saturating_duration_since(p.armed_at) >= PRESET_DEADLINE {
+                // A flow that runs is not cut: its answer, or an engine swap, ends the apply.
+                let running = p.running.is_some();
+                if !running && now.saturating_duration_since(p.armed_at) >= PRESET_DEADLINE {
                     *pending = None;
                     #[cfg(feature = "profiling")]
                     note_apply("cancelled");
                 } else if let Some((_, at)) = p.hold.as_mut() {
-                    // The mute limit counts only while the apply is free to start.
-                    if held_back {
+                    // The mute limit counts only while the apply is free to start, and not while its
+                    // flow runs: the mute is released by the flow's answer.
+                    if held_back || running {
                         *at = now;
                     } else if now.saturating_duration_since(*at) >= PRESET_MUTE_LIMIT {
                         p.hold = None;
@@ -1233,6 +1249,68 @@ mod tests {
         let other = part(9, 3, Vec::new());
         assert_eq!(hub.keep_preset(&other, epoch, generation), Kept::Changed, "captures allowed, not frozen");
         assert_eq!(stored(&hub).current_patch, 9);
+    }
+
+    /// A `RestorePreset` flow that runs is not cut by the deadline, nor is its mute released: past
+    /// `PRESET_DEADLINE` the apply is still pending and muted, until the flow's own answer ends it.
+    #[test]
+    fn a_running_flow_is_not_cut_by_the_deadline() {
+        let hub = vsynth_hub();
+        let patch = part(7, 4, vec![(16, [5; BODY_LEN])]);
+        hub.work.pin(true);
+        hub.force_started(hub.generation());
+        PresetField::new(Arc::clone(&hub)).set(encode_base64(&preset_from_part(&patch).encode()));
+        let armed = lock(&hub.preset.pending).as_ref().map(|p| p.armed_at).expect("armed");
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        hub.tend_preset(armed + Duration::from_secs(54), false);
+        assert!(hub.loading(), "held while the rebuild holds the apply back");
+        hub.work.pin(false);
+        hub.tend_preset(armed + Duration::from_secs(55), false);
+        assert_eq!(sent(&hub).len(), 1, "the flow is sent at 55 s");
+        hub.tend_preset(armed + PRESET_DEADLINE + Duration::from_secs(1), false);
+        assert!(hub.preset_pending(), "a running flow is not cut by the deadline");
+        assert!(hub.loading(), "still muted while the flow runs");
+        hub.plant_flow_answer(Owner::Preset, Ok(restored()));
+        hub.tend_preset(armed + PRESET_DEADLINE + Duration::from_secs(2), false);
+        assert!(!hub.preset_pending(), "the flow's answer ends the apply");
+        assert!(!hub.loading(), "unmuted");
+    }
+
+    /// An answer lost to an engine swap is tried again, not frozen: the apply is sent again on the
+    /// same tick.
+    #[test]
+    fn a_lost_answer_is_retried_not_frozen() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])])));
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        tend(&hub);
+        assert_eq!(sent(&hub).len(), 1, "sent");
+        *lock(&hub.preset.flight) = Some(hub.generation().wrapping_add(1000));
+        tend(&hub);
+        assert!(lock(&hub.preset.frozen).is_none(), "not frozen");
+        assert!(hub.preset_pending(), "still pending");
+        assert_eq!(sent(&hub).len(), 2, "the apply is sent again");
+    }
+
+    /// A lost answer after the work copy's epoch moved (a clear) cancels the apply, as the epoch
+    /// check does for any other apply, even as the last of its tries: it is not counted, and nothing
+    /// is frozen.
+    #[test]
+    fn a_lost_answer_after_a_clear_cancels_the_apply() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])])));
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        tend(&hub);
+        for _ in 0..PRESET_TRIES - 1 {
+            *lock(&hub.preset.flight) = Some(hub.generation().wrapping_add(1000));
+            tend(&hub);
+        }
+        assert!(hub.preset_pending(), "the earlier lost answers are retried");
+        *lock(&hub.preset.flight) = Some(hub.generation().wrapping_add(1000));
+        hub.clear_work_copy();
+        tend(&hub);
+        assert!(!hub.preset_pending(), "cancelled by the epoch move");
+        assert!(lock(&hub.preset.frozen).is_none(), "not frozen");
     }
 
     #[test]
