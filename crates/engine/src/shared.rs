@@ -106,21 +106,21 @@ pub(crate) struct Shared {
     /// Fill (engine frames) the host asks the worker to keep queued. The worker reads it every
     /// iteration, so a change applies without restarting the machine.
     pub fill_setting: AtomicUsize,
-    /// Fill the worker is keeping now: the setting, or more while it rides out underruns. MIDI is
-    /// stamped this far ahead, because that is how far the machine runs ahead of the audio side.
-    pub fill_live: AtomicUsize,
-    /// What of `fill_live` is queued ahead for a state capture's pause, not for underruns: zero
-    /// but for about a second around a capture that needed it.
-    pub fill_boost: AtomicUsize,
+    /// The fill the worker keeps now and what of it is a boost, published together (see
+    /// [`Shared::publish_fill`]). The fill is the setting, or more while it rides out underruns: MIDI is
+    /// stamped this far ahead, because that is how far the machine runs ahead of the audio side. The boost
+    /// is what of it is queued ahead for a state capture's pause, not for underruns: zero but for about a
+    /// second around a capture that needed it.
+    fill: AtomicU64,
     /// Set by the audio side while it holds the pre-buffer back (see `AudioPort::set_boost_held`).
     /// While set, the worker raises no pre-buffer for a capture and answers a capture waiting for one
     /// `Behind`.
     pub boost_held: AtomicBool,
     /// Times the audio side skipped boosted audio (see `AudioPort::skip_boost`), counted up by it.
     pub boost_skips: AtomicU64,
-    /// The `boost_skips` value the worker has acted on: stored by the worker once it has published
-    /// `fill_live` and `fill_boost` without the boost. Until it matches `boost_skips`, the audio side
-    /// stamps MIDI at the fill that is left after the skip (see `AudioPort::target_fill`).
+    /// The `boost_skips` value the worker has acted on: stored by the worker once it has published the
+    /// fill without the boost (see `publish_fill`). Until it matches `boost_skips`, the audio side stamps
+    /// MIDI at the fill that is left after the skip (see `AudioPort::target_fill`).
     pub boost_skips_done: AtomicU64,
     /// Engine frames the audio side skipped in all, as a statistic. The frames it did hand out are
     /// `consumed` less this.
@@ -250,8 +250,7 @@ impl Shared {
             #[cfg(feature = "profiling")]
             guard_lines: Mutex::new(VecDeque::new()),
             fill_setting: AtomicUsize::new(fill),
-            fill_live: AtomicUsize::new(fill),
-            fill_boost: AtomicUsize::new(0),
+            fill: AtomicU64::new(pack_fill(fill, 0)),
             boost_held: AtomicBool::new(false),
             boost_skips: AtomicU64::new(0),
             boost_skips_done: AtomicU64::new(0),
@@ -300,5 +299,57 @@ impl Shared {
 
     pub fn add(counter: &AtomicU64, by: u64) {
         counter.fetch_add(by, Ordering::Relaxed);
+    }
+
+    /// Publish the fill the worker keeps and its boost together: the audio side reads both with
+    /// [`Shared::load_fill`], so it never pairs a new boost with an old fill. Release, for the
+    /// worker's later `boost_skips_done` store to order after it.
+    pub fn publish_fill(&self, live: usize, boost: usize) {
+        self.fill.store(pack_fill(live, boost), Ordering::Release);
+    }
+
+    /// The fill and the boost last published with [`Shared::publish_fill`], as `(live, boost)`.
+    #[must_use]
+    pub fn load_fill(&self) -> (usize, usize) {
+        unpack_fill(self.fill.load(Ordering::Acquire))
+    }
+}
+
+/// The live fill (low half) and the boost (high half) as one word. A value that does not fit half a word
+/// saturates: no ring is that large.
+fn pack_fill(live: usize, boost: usize) -> u64 {
+    let live = u32::try_from(live).unwrap_or(u32::MAX);
+    let boost = u32::try_from(boost).unwrap_or(u32::MAX);
+    (u64::from(boost) << 32) | u64::from(live)
+}
+
+/// Inverse of [`pack_fill`].
+fn unpack_fill(word: u64) -> (usize, usize) {
+    let live = usize::try_from(word & u64::from(u32::MAX)).unwrap_or(usize::MAX);
+    let boost = usize::try_from(word >> 32).unwrap_or(usize::MAX);
+    (live, boost)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The live fill and the boost come back as they were packed, at the ends of the range too.
+    #[test]
+    fn the_fill_pair_round_trips_through_one_word() {
+        for (live, boost) in [(0, 0), (4096, 0), (0, 600), (1000, 600), (u32::MAX as usize, u32::MAX as usize)] {
+            assert_eq!(unpack_fill(pack_fill(live, boost)), (live, boost), "live {live}, boost {boost}");
+        }
+    }
+
+    /// A published pair is read back whole: the boost is never read with a live fill from another publish.
+    #[test]
+    fn a_published_fill_is_read_back_as_one_pair() {
+        let shared = Shared::new(0, 4096);
+        assert_eq!(shared.load_fill(), (4096, 0));
+        shared.publish_fill(1465, 441);
+        assert_eq!(shared.load_fill(), (1465, 441));
+        shared.publish_fill(1024, 0);
+        assert_eq!(shared.load_fill(), (1024, 0));
     }
 }

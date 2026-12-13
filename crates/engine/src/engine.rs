@@ -294,7 +294,7 @@ pub struct Stats {
     /// Fill the worker keeps now: the setting, or more for a while after underruns. What exceeds
     /// the setting is latency the host is not told about.
     pub fill_live: usize,
-    /// What of `fill_live` is queued ahead for a state capture's pause (see `Shared::fill_boost`).
+    /// What of `fill_live` is queued ahead for a state capture's pause (see `Shared::publish_fill`).
     pub fill_boost: usize,
 }
 
@@ -486,6 +486,7 @@ impl EngineHandle {
     /// Counters since start.
     #[must_use]
     pub fn stats(&self) -> Stats {
+        let (fill_live, fill_boost) = self.shared.load_fill();
         Stats {
             underrun_calls: self.shared.underrun_calls.load(Ordering::Relaxed),
             underrun_frames: self.shared.underrun_frames.load(Ordering::Relaxed),
@@ -515,8 +516,8 @@ impl EngineHandle {
             dsp_compiles: self.shared.dsp_compiles.load(Ordering::Relaxed),
             dsp_failed: self.shared.dsp_failed.load(Ordering::Relaxed),
             fill_setting: self.shared.fill_setting.load(Ordering::Relaxed),
-            fill_live: self.shared.fill_live.load(Ordering::Relaxed),
-            fill_boost: self.shared.fill_boost.load(Ordering::Relaxed),
+            fill_live,
+            fill_boost,
         }
     }
 

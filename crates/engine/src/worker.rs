@@ -1203,8 +1203,7 @@ fn play(
         fill.prebuffer(wanted, now);
         #[cfg(feature = "profiling")]
         Shared::add(&shared.capture_boost_raised, fill.boost.saturating_sub(boost_before) as u64);
-        shared.fill_live.store(fill.goal(), Ordering::Relaxed);
-        shared.fill_boost.store(fill.goal() - fill.target, Ordering::Relaxed);
+        shared.publish_fill(fill.goal(), fill.goal() - fill.target);
         if skipped {
             shared.boost_skips_done.store(skips, Ordering::Release);
         }
