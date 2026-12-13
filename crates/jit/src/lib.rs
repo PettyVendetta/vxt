@@ -549,6 +549,29 @@ impl Jit {
         true
     }
 
+    /// Handle finished requests as [`Jit::wait_pending`] does, until none is in flight or `budget`
+    /// passes, polling the worker in steps of at most 10 ms. Returns [`Jit::pending_jobs`] at the end.
+    /// Returns at once when nothing is in flight or without the worker.
+    #[must_use]
+    pub fn drain_for<B: Bus>(&mut self, bus: &mut B, budget: Duration) -> usize {
+        let deadline = Instant::now() + budget;
+        while self.in_flight > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let poll = (deadline - now).min(Duration::from_millis(10));
+            let received = match self.worker.as_ref() {
+                Some(worker) => worker.recv_timeout(poll),
+                None => break,
+            };
+            if let Some(done) = received {
+                self.accept(bus, done);
+            }
+        }
+        self.pending_jobs()
+    }
+
     /// Generate code for block timing (`on`) or exact timing (off, the default).
     ///
     /// Exact timing stops a run at the last step that ends before its cycle limit, as the

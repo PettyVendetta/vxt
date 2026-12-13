@@ -14,6 +14,7 @@ Each release's notes. The section of a version also goes into its GitHub release
 - SETUP is split into GENERAL, SOUNDS, DISPLAY and ENGINE tabs.
 - New instances start with the window size, skin, backlight, BUFFER and DAW sync you set last.
 - The DAW project keeps a copy of your patches and samples and rebuilds them when its saved synth state can't be used after an emulator or OS package change.
+- The first start after an install or update shows Compiling and stays silent until the compiled code is ready.
 
 ### Changed
 
