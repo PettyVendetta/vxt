@@ -753,6 +753,22 @@ pub(crate) struct MidiRing {
     pub sysex: bool,
 }
 
+/// Whether the MIDI-in list is exactly the relay first and the clock receiver behind it, both linked
+/// consistently and the receiver subscribed: the state the clock park needs (see `keep_midi_relay_first`).
+#[must_use]
+pub(crate) fn midi_relay_first(ram: &[u8]) -> bool {
+    if !midi_layout_known(ram) {
+        return false;
+    }
+    let (clock, relay) = (CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA);
+    ram_u32(ram, MIDI_PORT_VA) == Some(relay)
+        && node_u32(ram, relay, NODE_NEXT) == Some(clock)
+        && node_u32(ram, relay, NODE_PREV) == Some(clock)
+        && node_u32(ram, clock, NODE_NEXT) == Some(relay)
+        && node_u32(ram, clock, NODE_PREV) == Some(relay)
+        && ram_byte(ram, clock + CLOCK_RX_SUBSCRIBED) == Some(1)
+}
+
 /// Whether the clock receiver is subscribed to the MIDI-in port: `Some(true)` or `Some(false)` from
 /// its flag, `None` when the layout is unknown or the flag holds neither value.
 #[must_use]
@@ -2070,6 +2086,18 @@ mod tests {
         assert_eq!(midi_ring(&ram), Some(MidiRing { read: start, write: start, sysex: true }));
         set_ram_u32(&mut ram, MIDI_RING_VA + RING_END, MIDI_RING_END_VA + 8).expect("in test RAM");
         assert_eq!(midi_ring(&ram), None, "unknown bounds");
+    }
+
+    #[test]
+    fn the_relay_is_first_only_on_the_consistent_two_node_list() {
+        assert!(midi_relay_first(&midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA])));
+        assert!(!midi_relay_first(&midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA])), "the receiver at the head");
+        assert!(!midi_relay_first(&hung_midi_ram()), "the receiver unsubscribed");
+        assert!(!midi_relay_first(&midi_ram(&[MIDI_RELAY_NODE_VA])), "the receiver not on the port");
+        let mut unknown = midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA]);
+        set_ram_u32(&mut unknown, MIDI_RELAY_NODE_VA + NODE_VTABLE, 0).expect("in test RAM");
+        assert!(!midi_relay_first(&unknown), "unknown layout");
+        assert!(!midi_relay_first(&[0u8; 16]), "short RAM");
     }
 
     #[test]

@@ -968,9 +968,8 @@ fn play(
     let mut hang_watch = MidiHangWatch::default();
     // The clock source last queued for the V-Synth OS, once it has been.
     let mut clock_sent: Option<bool> = None;
-    // The clock source is parked at internal while a queued flow waits (see below), from `park_since`.
-    let mut clock_parked = false;
-    let mut park_since: Option<u64> = None;
+    // The clock source is parked at internal while a queued flow waits (see below).
+    let mut clock_park = ClockPark::default();
     // Disk operations: started once the OS leaves the NAND alone, worked on by a helper thread.
     let mut disk = DiskWorker::new();
     // Flows through the OS's Disk screens: one at a time, never while a disk operation runs.
@@ -1004,13 +1003,7 @@ fn play(
                 hang_watch = MidiHangWatch::default();
             }
         }
-        if clock_parked && !flows.is_busy() {
-            clock_parked = false;
-            park_since = None;
-            #[cfg(feature = "profiling")]
-            guard_line(shared, "unpark".into());
-        }
-        if !(clock_parked && flows.is_busy()) && clock_sent.is_some_and(|sent| sent != clock_external) {
+        if !clock_park.keeps_clock_parked(flows.is_busy()) && clock_sent.is_some_and(|sent| sent != clock_external) {
             card.set_clock_source(m, clock_external);
             clock_sent = Some(clock_external);
         }
@@ -1141,20 +1134,21 @@ fn play(
         }
         // A flow queued while the clock source is MIDI waits until the receiver has left the port (its
         // DT1 has gone out) or until the park times out, so the OS never removes it mid-broadcast.
-        if flows.is_busy() && !flows.is_running() && clock_sent == Some(true) && !clock_parked {
-            card.set_clock_source(m, false);
-            clock_sent = Some(false);
-            clock_parked = true;
-            park_since = Some(m.cycles);
-            #[cfg(feature = "profiling")]
-            guard_line(shared, "park".into());
+        match clock_park.edge(park_look(m, card, &flows, clock_sent)) {
+            ParkEdge::Park => {
+                card.set_clock_source(m, false);
+                clock_sent = Some(false);
+                #[cfg(feature = "profiling")]
+                guard_line(shared, "park".into());
+            }
+            ParkEdge::Unpark => {
+                #[cfg(feature = "profiling")]
+                guard_line(shared, "unpark".into());
+            }
+            ParkEdge::None => {}
         }
-        let park_ready = !clock_parked
-            || flows.is_running()
-            || (card.outbox.is_empty() && synth_state::clock_rx_subscribed(&m.board.xt_ram) == Some(false))
-            || park_since.is_some_and(|since| m.cycles.saturating_sub(since) >= PARK_TIMEOUT_CYCLES);
         if (flow_running || !disk.is_busy())
-            && park_ready
+            && clock_park.flow_may_start(park_look(m, card, &flows, clock_sent))
             && let Some(done) = flows.poll(m)
         {
             if let Some(slot) = done.select {
@@ -1800,6 +1794,96 @@ impl MidiHangWatch {
             return HangStep::RescueFailed;
         }
         HangStep::None
+    }
+}
+
+/// The clock source is parked at internal while a queued flow waits, so the OS never removes the clock
+/// receiver from the MIDI-in list mid-broadcast (see `play`).
+#[derive(Default)]
+struct ClockPark {
+    /// Parked: the internal clock is queued for a flow.
+    parked: bool,
+    /// The cycle the park began: the wait for the receiver to leave the port times out from it.
+    since: u64,
+}
+
+/// Whether a flow is queued or running, as the clock park sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlowState {
+    Idle,
+    /// Queued, not started.
+    Queued,
+    Running,
+}
+
+/// What the worker sees at one pass, for the clock park.
+#[derive(Clone, Copy)]
+struct ParkLook {
+    now: u64,
+    flow: FlowState,
+    /// The clock source sent to the OS is MIDI and the MIDI-in list is the relay first with the receiver
+    /// behind it (`synth_state::midi_relay_first`): the layout is known and can be parked.
+    may_park: bool,
+    /// The clock receiver has left the MIDI-in port.
+    rx_off: bool,
+    /// No message waits in the card's outbox.
+    outbox_empty: bool,
+}
+
+/// The clock park's look at the machine now.
+fn park_look(m: &Machine, card: &CardSync, flows: &FlowRunner, clock_sent: Option<bool>) -> ParkLook {
+    let flow = match (flows.is_running(), flows.is_busy()) {
+        (true, _) => FlowState::Running,
+        (false, true) => FlowState::Queued,
+        (false, false) => FlowState::Idle,
+    };
+    ParkLook {
+        now: m.cycles,
+        flow,
+        may_park: clock_sent == Some(true) && synth_state::midi_relay_first(&m.board.xt_ram),
+        rx_off: synth_state::clock_rx_subscribed(&m.board.xt_ram) == Some(false),
+        outbox_empty: card.outbox.is_empty(),
+    }
+}
+
+/// What the clock park does at one pass.
+#[derive(Debug, PartialEq, Eq)]
+enum ParkEdge {
+    None,
+    /// The internal clock is queued for a flow that waits.
+    Park,
+    /// The queue is empty again: the host's clock source may be sent.
+    Unpark,
+}
+
+impl ClockPark {
+    /// Park or unpark at this pass. Parks only a flow that waits (not started) on a MIDI clock with the
+    /// relay first; an unknown layout is never parked.
+    fn edge(&mut self, look: ParkLook) -> ParkEdge {
+        if !self.parked && look.flow == FlowState::Queued && look.may_park {
+            self.parked = true;
+            self.since = look.now;
+            return ParkEdge::Park;
+        }
+        if self.parked && look.flow == FlowState::Idle {
+            self.parked = false;
+            return ParkEdge::Unpark;
+        }
+        ParkEdge::None
+    }
+
+    /// Whether a flow may start at this pass: a parked flow waits for the receiver to leave the port and
+    /// the outbox to drain, or for the park's timeout.
+    fn flow_may_start(&self, look: ParkLook) -> bool {
+        !self.parked
+            || look.flow == FlowState::Running
+            || (look.outbox_empty && look.rx_off)
+            || look.now.saturating_sub(self.since) >= PARK_TIMEOUT_CYCLES
+    }
+
+    /// Whether the clock source is held at internal, so the host's clock is not resent, at this pass.
+    fn keeps_clock_parked(&self, busy: bool) -> bool {
+        self.parked && busy
     }
 }
 
@@ -3254,5 +3338,61 @@ mod tests {
         assert_eq!(watch.step(&stalled, MIDI_STALL_CYCLES, true), HangStep::Trip);
         watch = MidiHangWatch::default();
         assert!(!watch.refusing());
+    }
+
+    fn look(now: u64, flow: FlowState, may_park: bool, rx_off: bool, outbox_empty: bool) -> ParkLook {
+        ParkLook { now, flow, may_park, rx_off, outbox_empty }
+    }
+
+    /// A flow queued behind a MIDI clock parks the clock once, and only that.
+    #[test]
+    fn a_queued_flow_on_a_midi_clock_parks_once() {
+        let mut park = ClockPark::default();
+        let queued = look(10, FlowState::Queued, true, false, false);
+        assert_eq!(park.edge(queued), ParkEdge::Park);
+        assert!(park.keeps_clock_parked(true));
+        assert_eq!(park.edge(queued), ParkEdge::None, "already parked");
+    }
+
+    /// With an unknown layout (the relay not first) nothing is parked: the flow runs as before.
+    #[test]
+    fn an_unknown_layout_is_never_parked() {
+        let mut park = ClockPark::default();
+        assert_eq!(park.edge(look(10, FlowState::Queued, false, false, false)), ParkEdge::None);
+        assert!(!park.keeps_clock_parked(true));
+    }
+
+    /// A running flow, an idle queue or an internal clock parks nothing.
+    #[test]
+    fn a_running_flow_an_empty_queue_or_an_internal_clock_parks_nothing() {
+        let mut park = ClockPark::default();
+        assert_eq!(park.edge(look(10, FlowState::Running, true, false, false)), ParkEdge::None, "running");
+        assert_eq!(park.edge(look(10, FlowState::Idle, true, false, false)), ParkEdge::None, "no flow");
+        assert_eq!(park.edge(look(10, FlowState::Queued, false, false, false)), ParkEdge::None, "internal clock");
+        assert!(!park.parked);
+    }
+
+    /// A parked flow starts once the receiver is off the port and the outbox has drained, or at the timeout.
+    #[test]
+    fn a_parked_flow_waits_for_the_receiver_and_the_outbox_or_the_timeout() {
+        let mut park = ClockPark::default();
+        assert_eq!(park.edge(look(0, FlowState::Queued, true, false, false)), ParkEdge::Park);
+        assert!(!park.flow_may_start(look(1, FlowState::Queued, true, false, true)), "receiver still on the port");
+        assert!(!park.flow_may_start(look(1, FlowState::Queued, true, true, false)), "outbox not drained");
+        assert!(park.flow_may_start(look(1, FlowState::Queued, true, true, true)), "receiver off and drained");
+        assert!(park.flow_may_start(look(PARK_TIMEOUT_CYCLES, FlowState::Queued, true, false, false)), "timeout");
+        assert!(park.flow_may_start(look(1, FlowState::Running, true, false, false)), "running: never held");
+    }
+
+    /// The park ends when the queue empties, whether the flow finished or failed (both leave nothing queued).
+    #[test]
+    fn the_park_ends_when_the_queue_empties() {
+        let mut park = ClockPark::default();
+        assert_eq!(park.edge(look(0, FlowState::Queued, true, false, false)), ParkEdge::Park);
+        assert_eq!(park.edge(look(5, FlowState::Running, true, false, false)), ParkEdge::None, "the flow runs");
+        assert!(park.keeps_clock_parked(true), "held while the flow runs");
+        assert_eq!(park.edge(look(9, FlowState::Idle, true, true, true)), ParkEdge::Unpark, "the queue emptied");
+        assert!(!park.keeps_clock_parked(false));
+        assert_eq!(park.edge(look(10, FlowState::Idle, true, true, true)), ParkEdge::None);
     }
 }
