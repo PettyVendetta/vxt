@@ -234,12 +234,16 @@ const PEEK_GIVE_UP: Duration = Duration::from_secs(10);
 
 /// Take the look's answer once it is in, or once it has run out of time (see [`RestorePeek::poll_at`]).
 /// A look given up keeps its thread in `abandoned`, joined when the worker exits, never here.
-fn settle_peek(peek: &mut Option<RestorePeek>, now: Instant, abandoned: &mut Vec<JoinHandle<()>>) -> Option<Restored> {
+fn settle_peek(
+    peek: &mut Option<RestorePeek>,
+    now: Instant,
+    abandoned: &mut Vec<(Duration, JoinHandle<()>)>,
+) -> Option<Restored> {
     let answer = peek.as_mut()?.poll_at(now)?;
     if let Some(mut look) = peek.take()
         && let Some(handle) = look.handle.take()
     {
-        abandoned.push(handle);
+        abandoned.push((look.gave_up_after.unwrap_or_default(), handle));
     }
     Some(answer)
 }
@@ -981,7 +985,7 @@ fn play(
 ) {
     let Queues { frames, in_frames, midi, panel, state } = queues;
     // Looks given up, whose threads are joined when the worker exits (see `settle_peek`).
-    let mut abandoned_looks: Vec<JoinHandle<()>> = Vec::new();
+    let mut abandoned_looks: Vec<(Duration, JoinHandle<()>)> = Vec::new();
     #[cfg(feature = "profiling")]
     let mut abandoned_logged = 0usize;
     let opts = &config.options;
@@ -1022,7 +1026,9 @@ fn play(
             #[cfg(feature = "profiling")]
             if abandoned_looks.len() > abandoned_logged {
                 abandoned_logged = abandoned_looks.len();
-                guard_line(shared, format!("peek gave up after_ms={}", PEEK_GIVE_UP.as_millis()));
+                if let Some((after, _)) = abandoned_looks.last() {
+                    guard_line(shared, format!("peek gave up after_ms={}", after.as_millis()));
+                }
             }
             if restored != Restored::Elsewhere {
                 flows.submit_leave_restored(restored);
@@ -1326,7 +1332,7 @@ fn play(
     if let Some(l) = learner {
         l.finish(m);
     }
-    for handle in abandoned_looks {
+    for (_, handle) in abandoned_looks {
         let _ = handle.join();
     }
 }
@@ -1819,6 +1825,13 @@ impl MidiHangWatch {
     /// One check at guest cycle `now`. `gate` says the conditions of the watch's gate hold (no flow,
     /// no load, the setup sent): while it does not, the stall timer restarts when it opens again.
     fn step(&mut self, ram: &[u8], now: u64, gate: bool) -> HangStep {
+        // The gate's open time: a trip needs the gate open for the whole stall, so a load that just
+        // ended does not trip on the stall it waited through.
+        if !gate {
+            self.gate_open_since = None;
+        } else if self.gate_open_since.is_none() {
+            self.gate_open_since = Some(now);
+        }
         let Some(ring) = synth_state::midi_ring(ram) else {
             self.last_read = None;
             return HangStep::None;
@@ -1833,13 +1846,6 @@ impl MidiHangWatch {
             self.failed = false;
             self.last_read = Some((ring.read, now));
             return if tripped { HangStep::Recovered } else { HangStep::None };
-        }
-        // The gate's open time: a trip needs the gate open for the whole stall, so a load that just
-        // ended does not trip on the stall it waited through.
-        if !gate {
-            self.gate_open_since = None;
-        } else if self.gate_open_since.is_none() {
-            self.gate_open_since = Some(now);
         }
         if self.last_read.is_none_or(|(read, _)| read != ring.read) || ring.write == ring.read {
             self.last_read = Some((ring.read, now));
@@ -3820,8 +3826,9 @@ mod tests {
         assert!(peek.is_none(), "the look is gone");
         assert!(!flow_or_peek_busy(false, peek.as_ref()), "captures and preset reads are answered again");
         assert_eq!(abandoned.len(), 1, "its thread is kept for the worker's exit");
+        assert_eq!(abandoned[0].0, Duration::from_secs(10), "the measured time it ran");
         release.send(()).ok();
-        for handle in abandoned {
+        for (_, handle) in abandoned {
             let _ = handle.join();
         }
     }
@@ -3894,5 +3901,17 @@ mod tests {
         assert!(watch.failed, "no further rescue");
         assert!(watch.refusing(), "captures stay refused after the failure");
         assert_eq!(watch.rescue(&mut ram, deadline + RELINK_RETRY + 1, true), RescueStep::None);
+    }
+
+    /// A shut gate clears the open time on every pass, even one that returns early (no ring to read).
+    #[test]
+    fn a_shut_gate_clears_the_open_time_even_on_a_pass_without_a_ring() {
+        let mut watch = MidiHangWatch::default();
+        let open = midi_watch_ram(false, 0, true);
+        assert_eq!(watch.step(&open, 0, true), HangStep::None);
+        assert_eq!(watch.gate_open_since, Some(0));
+        let no_ring = vec![0u8; 0x20000];
+        assert_eq!(watch.step(&no_ring, 1, false), HangStep::None);
+        assert_eq!(watch.gate_open_since, None, "the gate shut: no open time survives");
     }
 }
