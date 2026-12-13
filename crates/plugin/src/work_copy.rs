@@ -441,6 +441,12 @@ impl WorkCopyState {
         self.same_load.store(same, Ordering::Release);
     }
 
+    /// Whether the `machine-state` set before was the running state set again (see
+    /// [`WorkCopyState::note_same_load`]); the `work-copy` set that follows passes it over.
+    pub(crate) fn is_same_load(&self) -> bool {
+        self.same_load.load(Ordering::Acquire)
+    }
+
     /// Whether the host load being set has no machine state.
     pub(crate) fn note_load_empty(&self, empty: bool) {
         self.last_load_empty.store(empty, Ordering::Release);
@@ -744,6 +750,12 @@ impl Hub {
             (Phase::Loaded | Phase::Started(_) | Phase::Running { .. }, Start::Host) => Phase::Started(generation),
             _ => Phase::Idle,
         };
+        drop(rebuild);
+        // Only a host load's start applies a saved preset: a card, a package or a reset never does
+        // (they bring their own patches).
+        if why != Start::Host {
+            self.cancel_preset();
+        }
     }
 
     /// The host loaded a work copy: its samples become the sample store, and it is kept for the
@@ -922,6 +934,9 @@ impl Hub {
                     })
                     .collect();
                 self.with_sample_store(|store| store.renumber(&moves));
+                // The preset's slots and edit buffer follow the same numbers (see `preset`).
+                let preset_moves = done.restored.iter().filter(|r| r.number != r.saved).map(|r| (r.saved, r.number)).collect();
+                self.note_rebuild_moves(preset_moves);
                 if done.failed.is_empty() {
                     self.work.pin(false);
                     self.saved.note_change(crate::state::Change::Other);
@@ -998,7 +1013,8 @@ impl Hub {
         let mut turn = self.work.load_turn();
         if turn.is_some_and(|set| now.saturating_duration_since(set) >= LOAD_FIELDS) {
             *turn = None;
-            self.load_machine_state(Ok(Vec::new()), true);
+            self.load_machine_state_keeping_preset(Ok(Vec::new()), true);
+            self.restamp_pending_preset();
         }
     }
 
@@ -1191,16 +1207,18 @@ impl PersistentField<'_, String> for WorkCopyField {
             {
                 return;
             }
-            self.hub.load_machine_state(Ok(Vec::new()), true);
+            self.hub.load_machine_state_keeping_preset(Ok(Vec::new()), true);
         }
         let Some(decoded) = decoded else {
             self.hub.clear_work_copy();
+            self.hub.restamp_pending_preset();
             return;
         };
         // The project brings a copy (an unreadable one is kept as it is).
         self.hub.work.note_copy_missing(false);
         match decoded {
             Ok(copy) => {
+                self.hub.preset_matches_copy(&copy);
                 self.hub.offer_work_copy(copy);
                 self.hub.work.keep_text(text);
             }
@@ -1211,6 +1229,8 @@ impl PersistentField<'_, String> for WorkCopyField {
                 self.hub.work.keep_unreadable(text, &error, later);
             }
         }
+        // The copy's set moved the epoch after the preset was armed, in the same load.
+        self.hub.restamp_pending_preset();
     }
 
     fn map<F, R>(&self, f: F) -> R

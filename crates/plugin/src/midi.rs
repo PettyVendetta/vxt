@@ -110,6 +110,14 @@ impl Relay {
         }
     }
 
+    /// Whether a queued message is a note-on with a velocity above zero (a note-on at velocity zero
+    /// is a note-off). The engine then drops a state capture's pre-buffer, so the note is heard on
+    /// time (see `AudioPort::skip_boost`).
+    #[must_use]
+    pub fn has_note_on(&self) -> bool {
+        self.queue.iter().any(|m| m.len == 3 && m.bytes[0] & 0xF0 == 0x90 && m.bytes[2] > 0)
+    }
+
     /// Messages not yet accepted by the engine.
     #[must_use]
     #[cfg_attr(not(test), allow(dead_code, reason = "read by the tests; the editor does not show it yet"))]
@@ -210,6 +218,22 @@ fn pitch_bend_14bit(v: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a note-on with a velocity above zero counts for a capture to give way to: not a
+    /// note-off, a note-on at velocity zero, a controller, or an empty queue.
+    #[test]
+    fn a_note_on_with_velocity_is_what_yields_to_a_capture() {
+        let one = |bytes: [u8; 3], len: usize| {
+            let mut relay = Relay::new();
+            relay.push(0, bytes, len);
+            relay.has_note_on()
+        };
+        assert!(one([0x93, 60, 1], 3));
+        assert!(!one([0x93, 60, 0], 3), "velocity zero is a note-off");
+        assert!(!one([0x83, 60, 64], 3), "note-off");
+        assert!(!one([0xB0, 7, 100], 3), "controller");
+        assert!(!Relay::new().has_note_on(), "empty queue");
+    }
 
     /// A choke ends its note for the held-note count, as a note-off does; nothing else is one. A
     /// wildcard channel or key (CLAP's -1, 255 here) ends the notes on every channel or key.

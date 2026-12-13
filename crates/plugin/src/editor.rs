@@ -163,6 +163,7 @@ impl State {
         adc[ADC_BOOT_CHANNEL] = 0;
         let Saved { backlight, skin, card } = Saved::read(&params, &hub);
         hub.set_hd_wanted(skin == SkinMode::Hd);
+        hub.forget_analog_sent();
         Self {
             hub,
             params,
@@ -1612,6 +1613,7 @@ mod tests {
             pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
+            preset: crate::preset::PresetField::new(Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
             settings: crate::settings::Global::default(),
         };
@@ -1745,6 +1747,7 @@ mod tests {
             pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(size.0, size.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
+            preset: crate::preset::PresetField::new(Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
             settings: crate::settings::Global::default(),
         });
@@ -1795,6 +1798,23 @@ mod tests {
         assert_eq!(image.pixels[0], Color32::WHITE);
         assert_eq!(image.pixels[1], Color32::BLACK);
         assert_eq!(image.pixels.len(), LCD_WIDTH * LCD_HEIGHT);
+    }
+
+    /// An editor that opens again starts its panel at the power-on values and resends them to the
+    /// engine: each channel's first value is its position, not a move, so the resend logs no edit.
+    #[test]
+    fn a_reopened_editor_resend_is_not_an_edit() {
+        let first = state();
+        let hub = Arc::clone(&first.hub);
+        let params = Arc::clone(&first.params);
+        hub.panel_input(vxt_engine::PanelInput::Analog { ch: 3, value: ADC_RESET });
+        hub.panel_input(vxt_engine::PanelInput::Analog { ch: 3, value: 600 });
+        let mut second = State::new(Arc::clone(&hub), params);
+        // The resend runs for a new engine generation.
+        second.adc_generation = hub.generation().wrapping_add(1);
+        let before = hub.saved.patch_inputs();
+        resend_panel_state(&mut second);
+        assert_eq!(hub.saved.patch_inputs(), before, "the resend of a reopened editor is not an edit");
     }
 
     #[test]
@@ -1852,6 +1872,7 @@ mod tests {
             pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
+            preset: crate::preset::PresetField::new(Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
             settings: crate::settings::Global::default(),
         };

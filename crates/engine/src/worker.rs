@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -39,6 +40,11 @@ const PATCH_SETTLE_CYCLES: u64 = CPU_HZ / 10;
 /// How often a VC card's temporary area is read again while nothing else is queued, so the image
 /// follows patch changes from the host's MIDI and edits made on the firmware's own screen.
 const CARD_REFRESH_CYCLES: u64 = CPU_HZ * 3 / 2;
+/// How long a queued flow waits for the clock source to be parked before it starts anyway.
+const PARK_TIMEOUT_CYCLES: u64 = CPU_HZ * 2;
+/// Most guard lines kept between two takes (profiling builds only).
+#[cfg(feature = "profiling")]
+const GUARD_LINES: usize = 32;
 /// Sleep when the ring is full.
 const IDLE_SLEEP: Duration = Duration::from_micros(500);
 /// The longest the worker produces audio without a pass of its main loop, which takes the panel's
@@ -179,8 +185,15 @@ pub(crate) fn run(
             preroll: config.options.preroll_frames,
             max_target: config.options.max_fill_frames.max(config.options.target_fill_frames),
         };
-        let state_queue =
-            StateQueue { rx: inputs.state, package: hash.clone(), snap: snap.clone(), spare: &shared.state_buffer, threads: &shared.delta_threads, parked: &shared.parked_buffers };
+        let state_queue = StateQueue {
+            rx: inputs.state,
+            package: hash.clone(),
+            snap: Arc::from(snap.as_path()),
+            spare: &shared.state_buffer,
+            preset_spare: &shared.preset_buffer,
+            threads: &shared.delta_threads,
+            parked: &shared.parked_buffers,
+        };
         let queues = Queues {
             frames,
             in_frames: &mut *inputs.in_frames,
@@ -208,6 +221,49 @@ struct RestorePeek {
     rx: mpsc::Receiver<Restored>,
     cancel: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// When the look started (wall time), for the give-up.
+    started: Instant,
+    /// Set once the look was dropped unanswered: how long it ran.
+    gave_up_after: Option<Duration>,
+}
+
+/// Wall time a restore look may run before it is dropped, and the state left as it is. A state saved
+/// on a DISK screen then stays on that screen (silent, and deaf to MIDI) until EXIT is pressed on the
+/// panel.
+const PEEK_GIVE_UP: Duration = Duration::from_secs(10);
+
+/// The threads of looks given up, joined when the guard drops: at the worker's exit, and as `play`
+/// unwinds. A look is never joined where it is given up (see [`settle_peek`]).
+#[derive(Default)]
+struct AbandonedLooks(Vec<(Duration, JoinHandle<()>)>);
+
+impl Drop for AbandonedLooks {
+    fn drop(&mut self) {
+        for (_, handle) in self.0.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Take the look's answer once it is in, or once it has run out of time (see [`RestorePeek::poll_at`]).
+/// A look given up keeps its thread in `abandoned`, joined when the worker exits, never here.
+fn settle_peek(
+    peek: &mut Option<RestorePeek>,
+    now: Instant,
+    abandoned: &mut Vec<(Duration, JoinHandle<()>)>,
+) -> Option<Restored> {
+    let answer = peek.as_mut()?.poll_at(now)?;
+    if let Some(mut look) = peek.take()
+        && let Some(handle) = look.handle.take()
+    {
+        abandoned.push((look.gave_up_after.unwrap_or_default(), handle));
+    }
+    Some(answer)
+}
+
+/// Whether captures and preset reads are held busy: a flow runs, or a restore look is in progress.
+fn flow_or_peek_busy(flow_busy: bool, peek: Option<&RestorePeek>) -> bool {
+    flow_busy || peek.is_some()
 }
 
 impl RestorePeek {
@@ -231,21 +287,30 @@ impl RestorePeek {
                 let _gone = tx.send(peek_copy(&delta, &hash, &snap, &options, &stop));
             })
             .ok()?;
-        Some(Self { rx, cancel, handle: Some(handle) })
+        Some(Self { rx, cancel, handle: Some(handle), started: Instant::now(), gave_up_after: None })
     }
 
-    /// Where the OS was found, once the look has ended.
-    fn poll(&mut self) -> Option<Restored> {
+    /// Where the OS was found, once the look has ended. A look still unanswered after `PEEK_GIVE_UP`
+    /// is cancelled and counts as `Elsewhere`.
+    fn poll_at(&mut self, now: Instant) -> Option<Restored> {
         let restored = match self.rx.try_recv() {
             Ok(restored) => restored,
+            Err(mpsc::TryRecvError::Empty) if now.saturating_duration_since(self.started) >= PEEK_GIVE_UP => {
+                // Not joined here: the thread may be starved, and the worker must not wait for it.
+                self.cancel.store(true, Ordering::Relaxed);
+                self.gave_up_after = Some(now.saturating_duration_since(self.started));
+                return Some(Restored::Elsewhere);
+            }
             Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => Restored::Elsewhere,
         };
+        // The answer is sent last, so the thread is at its end: the join is quick.
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
         Some(restored)
     }
+
 }
 
 impl Drop for RestorePeek {
@@ -260,7 +325,10 @@ impl Drop for RestorePeek {
 /// Restore `delta` again on a machine of its own and look where its OS is.
 fn peek_copy(delta: &[u8], hash: &str, snap: &Path, options: &Options, cancel: &AtomicBool) -> Restored {
     let Ok(mut copy) = state::restore(delta, hash, snap) else { return Restored::Elsewhere };
-    if state::resume(&mut copy, options).is_err() {
+    if cancel.load(Ordering::Relaxed) {
+        return Restored::Elsewhere;
+    }
+    if state::resume(&mut copy, options).is_err() || cancel.load(Ordering::Relaxed) {
         return Restored::Elsewhere;
     }
     // Its audio is never heard: none is kept.
@@ -609,6 +677,13 @@ impl FillControl {
         self.paused = Pause::Short;
     }
 
+    /// The audio side skipped the pre-buffer (see `AudioPort::skip_boost`): it is dropped at once,
+    /// not taken back over the usual steps, so the notes played meanwhile are on time.
+    fn drop_boost(&mut self, now: Instant) {
+        self.boost = 0;
+        self.last_boost_step = now;
+    }
+
     /// The fill the worker keeps now: the target and the pre-buffer, within the ring.
     fn goal(&self) -> usize {
         (self.target + self.boost).min(self.max)
@@ -620,9 +695,8 @@ impl FillControl {
     /// is at most that late) and the ring. Saturates: any pause and pull give an answer.
     fn capture_boost(&self, pause: Duration, pull: usize) -> usize {
         // `as` saturates a float too large for the type.
-        let pause = (pause.as_secs_f64() * crate::ENGINE_RATE).ceil() as usize;
-        capture_floor(pull, self.target)
-            .saturating_add(pause)
+        capture_floor(pull, self.target, 0, true)
+            .saturating_add(pause_frames(pause))
             .saturating_add(CAPTURE_SLACK)
             .saturating_sub(self.target)
             .min(crate::state::PREBUFFER)
@@ -630,6 +704,11 @@ impl FillControl {
     }
 
     /// The fill a capture waits for before it pauses the machine (see `capture_boost`).
+    /// How far the fill grew above its base: the margin the machine added after underruns.
+    fn margin(&self) -> usize {
+        self.target.saturating_sub(self.base)
+    }
+
     fn capture_goal(&self, pause: Duration, pull: usize) -> usize {
         self.target + self.capture_boost(pause, pull)
     }
@@ -918,6 +997,10 @@ fn play(
     mut peek: Option<RestorePeek>,
 ) {
     let Queues { frames, in_frames, midi, panel, state } = queues;
+    // Looks given up, whose threads are joined when the worker exits (see `settle_peek`).
+    let mut abandoned_looks = AbandonedLooks::default();
+    #[cfg(feature = "profiling")]
+    let mut abandoned_logged = 0usize;
     let opts = &config.options;
     let mut pending: VecDeque<Scheduled> = VecDeque::new();
     let mut last_fb: Option<Instant> = None;
@@ -942,8 +1025,8 @@ fn play(
     let ext_keep = (opts.chunk_cycles * SAMPLE_RATE / CPU_HZ) as usize + EXT_INPUT_MARGIN_FRAMES;
     card.start(m);
     let mut os_watch = OsWatch::starting(crate::synth_state::is_vsynth_os_active(m), m.cycles);
-    // The clock source last queued for the V-Synth OS, once it has been.
-    let mut clock_sent: Option<bool> = None;
+    // The MIDI clock guard: the hang watch, the clock park and the clock source last queued.
+    let mut guard = MidiGuard::default();
     // Disk operations: started once the OS leaves the NAND alone, worked on by a helper thread.
     let mut disk = DiskWorker::new();
     // Flows through the OS's Disk screens: one at a time, never while a disk operation runs.
@@ -952,8 +1035,14 @@ fn play(
     let mut patches_pending = false;
     while !stop.load(Ordering::Relaxed) {
         // A state saved on a DISK screen: back to PATCH PLAY first, under the load mute.
-        if let Some(restored) = peek.as_mut().and_then(RestorePeek::poll) {
-            peek = None;
+        if let Some(restored) = settle_peek(&mut peek, Instant::now(), &mut abandoned_looks.0) {
+            #[cfg(feature = "profiling")]
+            if abandoned_looks.0.len() > abandoned_logged {
+                abandoned_logged = abandoned_looks.0.len();
+                if let Some((after, _)) = abandoned_looks.0.last() {
+                    guard_line(shared, format!("peek gave up after_ms={}", after.as_millis()));
+                }
+            }
             if restored != Restored::Elsewhere {
                 flows.submit_leave_restored(restored);
                 holds.begin(Load::Flow);
@@ -961,23 +1050,21 @@ fn play(
             }
         }
         let clock_external = shared.clock_external.load(Ordering::Relaxed);
-        match os_watch.step(crate::synth_state::is_vsynth_os_active(m), m.cycles) {
-            OsEdge::None => {}
-            OsEdge::Assign => {
-                let mut setup = crate::controllers::setup_messages();
-                setup.push(crate::controllers::clock_source_message(clock_external));
-                card.assign_controllers(m, setup);
-                clock_sent = Some(clock_external);
-            }
-            OsEdge::Clear => {
-                card.clear_controllers(shared);
-                clock_sent = None;
-            }
-        }
-        if clock_sent.is_some_and(|sent| sent != clock_external) {
-            card.set_clock_source(m, clock_external);
-            clock_sent = Some(clock_external);
-        }
+        let os_active = crate::synth_state::is_vsynth_os_active(m);
+        guard.os_edge(m, card, &flows, shared, clock_external, &os_watch.step(os_active, m.cycles));
+        guard.settle(m, card, &flows, shared, clock_external, os_active);
+        // The MIDI clock hang watch, judged only while the OS is settled and no flow, load or card work
+        // runs (the busy conditions of `note_loads`, plus the setup sent and no restore peek).
+        let gate = os_active
+            && os_watch.is_assigned()
+            && !flows.is_busy()
+            && peek.is_none()
+            && !patches_pending
+            && !card.file_loading
+            && shared.file_pending_in.load(Ordering::Acquire) == 0
+            && !card_slot.is_busy()
+            && shared.card_pending_in.load(Ordering::Acquire) == 0;
+        guard.watch(m, card, shared, clock_external, gate);
         let hd_on = shared.hd_enabled.load(Ordering::Relaxed);
         if hd_on != synth_sync.was_hd {
             synth_sync.was_hd = hd_on;
@@ -1049,7 +1136,9 @@ fn play(
                 results.push_back(done.result);
             }
         }
+        guard.park(m, card, shared, &flows);
         if (flow_running || !disk.is_busy())
+            && guard.may_start(m, card, &flows)
             && let Some(done) = flows.poll(m)
         {
             if let Some(slot) = done.select {
@@ -1076,15 +1165,16 @@ fn play(
         card.pump(m, shared);
         // A capture waits until the ring holds what its pause needs, and gives way at `floor`.
         let pull = shared.host_pull.load(Ordering::Relaxed);
-        let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target);
+        let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target, fill.margin());
         state::serve(
             m,
             &state,
             card_slot,
-            flows.is_busy() || peek.is_some(),
+            flow_or_peek_busy(flows.is_busy(), peek.as_ref()),
+            shared.midi_hung.load(Ordering::Acquire),
             &mut captures,
-            &mut |pause| capture_ahead(&fill, ring.capacity - frames.slots(), pause, shared.host_pull.load(Ordering::Relaxed)),
-            &mut |start| look.give_way(start, midi, &pending, shared, ring.capacity - frames.slots()),
+            &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
+            &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
         );
         // The patches' Program Change has gone out once the outbox is empty.
         patches_pending &= !card.outbox.is_empty();
@@ -1106,10 +1196,30 @@ fn play(
             fill.capture_paused();
         }
         fill.step(lacked, prerolled && !warming, held, now);
-        let wanted = capture_prebuffer(&fill, captures.is_waiting(), captures.expected_pause(), pull);
+        // A note the audio side skipped the pre-buffer for (see `AudioPort::skip_boost`) takes the
+        // pre-buffer away at once, and a capture still waiting for it gives way.
+        // While the audio side holds the pre-buffer back (see `AudioPort::set_boost_held`), a capture
+        // waiting for one is answered `Behind` now, and none is raised for it.
+        let held = shared.boost_held.load(Ordering::Relaxed);
+        if held {
+            state::refuse_waiting(&state, &mut captures);
+        }
+        let skips = shared.boost_skips.load(Ordering::Acquire);
+        let skipped = skips != shared.boost_skips_done.load(Ordering::Relaxed);
+        if skipped {
+            fill.drop_boost(now);
+            state::yield_waiting(&state, &mut captures);
+        }
+        let wanted = capture_prebuffer(&fill, captures.is_waiting(), held, captures.expected_pause(), pull);
+        #[cfg(feature = "profiling")]
+        let boost_before = fill.boost;
         fill.prebuffer(wanted, now);
-        shared.fill_live.store(fill.goal(), Ordering::Relaxed);
-        shared.fill_boost.store(fill.goal() - fill.target, Ordering::Relaxed);
+        #[cfg(feature = "profiling")]
+        Shared::add(&shared.capture_boost_raised, fill.boost.saturating_sub(boost_before) as u64);
+        shared.publish_fill(fill.goal(), fill.goal() - fill.target);
+        if skipped {
+            shared.boost_skips_done.store(skips, Ordering::Release);
+        }
         let target = fill.goal();
         let goal = if prerolled { target } else { ring.preroll.max(target) };
         if ring.capacity - frames.slots() >= goal {
@@ -1139,15 +1249,16 @@ fn play(
                 origin += m.cycles - start;
                 card_slot.poll(m);
                 card_slot.publish(&shared.card_status, &shared.card_results);
-                let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target);
+                let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target, fill.margin());
                 state::serve(
                     m,
                     &state,
                     card_slot,
-                    flows.is_busy() || peek.is_some(),
+                    flow_or_peek_busy(flows.is_busy(), peek.as_ref()),
+                    shared.midi_hung.load(Ordering::Acquire),
                     &mut captures,
-                    &mut |pause| capture_ahead(&fill, ring.capacity - frames.slots(), pause, shared.host_pull.load(Ordering::Relaxed)),
-                    &mut |start| look.give_way(start, midi, &pending, shared, ring.capacity - frames.slots()),
+                    &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
+                    &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
                 );
                 card.pump(m, shared);
                 shared.cycles.store(m.cycles, Ordering::Relaxed);
@@ -1179,15 +1290,16 @@ fn play(
             Shared::add(&shared.busy_nanos, busy.elapsed().as_nanos() as u64);
             card_slot.poll(m);
             card_slot.publish(&shared.card_status, &shared.card_results);
-            let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target);
+            let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target, fill.margin());
             state::serve(
                 m,
                 &state,
                 card_slot,
-                flows.is_busy() || peek.is_some(),
+                flow_or_peek_busy(flows.is_busy(), peek.as_ref()),
+                shared.midi_hung.load(Ordering::Acquire),
                 &mut captures,
-                &mut |pause| capture_ahead(&fill, ring.capacity - frames.slots(), pause, shared.host_pull.load(Ordering::Relaxed)),
-                &mut |start| look.give_way(start, midi, &pending, shared, ring.capacity - frames.slots()),
+                &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
+                &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
             );
             card.pump(m, shared);
             let mut produced = 0u64;
@@ -1325,6 +1437,8 @@ struct CardSync {
     file_loading: bool,
     /// The machine cycle at which the V-Synth catalog is read again after a file load.
     catalog_at: Option<u64>,
+    /// The machine cycle the last clock-source `DT1` was pushed into the guest.
+    clock_dt1_at: Option<u64>,
 }
 
 struct Readback {
@@ -1353,6 +1467,7 @@ impl CardSync {
             keep: Vec::new(),
             file_loading: false,
             catalog_at: None,
+            clock_dt1_at: None,
         }
     }
 
@@ -1463,6 +1578,17 @@ impl CardSync {
         }
         if let Some(msg) = self.outbox.due(m.cycles) {
             self.reply_until = m.cycles + self.outbox.message_cycles(msg.len()) + REPLY_CYCLES;
+            if is_clock_source_message(&msg) {
+                self.clock_dt1_at = Some(m.cycles);
+                // The relay goes back to the head first, so the receiver's removal cannot strand a
+                // broadcast (see `synth_state::keep_midi_relay_first`).
+                #[cfg(feature = "profiling")]
+                if synth_state::keep_midi_relay_first(&mut m.board.xt_ram) {
+                    guard_line(shared, "rotate at=pump".into());
+                }
+                #[cfg(not(feature = "profiling"))]
+                synth_state::keep_midi_relay_first(&mut m.board.xt_ram);
+            }
             m.board.soc.serial_rx_push(1, &msg);
             if msg[0] != 0xF0 {
                 self.after_non_sysex(m, &msg);
@@ -1525,6 +1651,12 @@ impl CardSync {
     }
 }
 
+/// Whether `msg` is the clock-source `DT1` (`controllers::clock_source_message`), either value.
+fn is_clock_source_message(msg: &[u8]) -> bool {
+    let off = crate::controllers::clock_source_message(false);
+    msg.len() == off.len() && msg.get(..10) == off.get(..10)
+}
+
 /// Whether the controller CC assignments in `keep` (non-empty only on the V-Synth) have all left
 /// `outbox`. Once they have, a CC the host sends reaches the firmware after them.
 fn assignments_sent(outbox: &SysexOutbox, keep: &[Vec<u8>]) -> bool {
@@ -1552,6 +1684,11 @@ struct OsWatch {
 }
 
 impl OsWatch {
+    /// Whether the controller setup was queued for the current activity.
+    fn is_assigned(&self) -> bool {
+        self.assigned
+    }
+
     /// A watch for a machine that starts at cycle `now`. An OS already running then (a snapshot or a
     /// finished boot) has long finished starting up, so it counts as settled.
     fn starting(active: bool, now: u64) -> Self {
@@ -1569,6 +1706,513 @@ impl OsWatch {
             return OsEdge::Assign;
         }
         OsEdge::None
+    }
+}
+
+/// Guest time the MIDI-in ring may hold unread entries without the read position moving before the MIDI
+/// task counts as hung. A trip needs three things: the ring unmoved for this long, the gate open for this
+/// long, and a clock-source DT1 pushed no more than `DT1_SLACK_CYCLES` before the last move (or after it)
+/// that has itself stood for this long. The list must also have the hang's shape
+/// (`synth_state::midi_list_hang_shape`).
+const MIDI_STALL_CYCLES: u64 = CPU_HZ * 3;
+/// Guest time the MIDI-in ring may hold unread entries without the read position moving before
+/// captures are refused (the hang is not yet judged, see `MIDI_STALL_CYCLES`).
+const MIDI_REFUSE_CYCLES: u64 = CPU_HZ / 4;
+/// How long before the ring's last move a clock-source `DT1` may have been pushed and still count: the
+/// `DT1`'s own read can move the ring just before its broadcast hangs, within about 100 ms.
+const DT1_SLACK_CYCLES: u64 = CPU_HZ / 10;
+/// The longest a `SysEx` being read (its body waiting for the marker) holds off the refusal: past it, a
+/// ring wedged on a truncated `SysEx` is refused too.
+const SYSEX_REFUSE_CYCLES: u64 = CPU_HZ;
+/// Guest time a rescued MIDI backlog may wait for an idle input and no `SysEx` being read, before it is
+/// left unread.
+const DRAIN_WAIT: u64 = CPU_HZ * 2;
+/// Guest time past `DRAIN_WAIT` a relink that does not fit the hang's list shape is retried, before the
+/// rescue fails.
+const RELINK_RETRY: u64 = CPU_HZ;
+
+/// After a drained rescue: the controller setup kept for Program Changes is queued again behind any
+/// waiting `SysEx`, and CC 123 (all notes off) goes out on every channel.
+fn resume_after_drain(m: &mut Machine, card: &mut CardSync) {
+    let keep = card.keep.clone();
+    card.assign_controllers(m, keep);
+    all_notes_off(m, card);
+}
+
+/// CC 123 (all notes off) on every channel, queued behind any backlog.
+fn all_notes_off(m: &mut Machine, card: &mut CardSync) {
+    for ch in 0..16u8 {
+        card.midi_raw(m, vec![0xB0 | ch, 123, 0]);
+    }
+}
+
+/// Watches the OS's MIDI-in ring for the clock-source hang (see `MidiHangWatch::step`).
+#[derive(Default)]
+struct MidiHangWatch {
+    /// The read position last seen, and the cycle it was first seen at.
+    last_read: Option<(u32, u64)>,
+    /// Tripped and not yet recovered.
+    tripped: bool,
+    /// The read position the hang was seen at: captures are refused until it moves away from here.
+    held: Option<u32>,
+    /// The cycle of the rescue, while its effect is awaited.
+    rescued_at: Option<u64>,
+    /// A rescue did not get the ring moving: stays hung, no further rescue.
+    failed: bool,
+    /// The cycle the gate last opened, while it stays open (see `step`).
+    gate_open_since: Option<u64>,
+    /// The cycle of a trip whose rescue waits for an idle input (see [`MidiHangWatch::rescue`]).
+    pending_rescue: Option<u64>,
+    /// The cycle the last clock-source `DT1` was pushed into the guest, copied from the card each pass.
+    clock_dt1_at: Option<u64>,
+    /// The read position last seen, and the cycle it was first seen at or last moved.
+    read_moved: Option<(u32, u64)>,
+    /// The cycle of the trip, for the recovery's log line (profiling builds only).
+    #[cfg(feature = "profiling")]
+    tripped_at: u64,
+}
+
+/// What a rescue attempt did (see [`MidiHangWatch::rescue`]).
+#[derive(Debug, PartialEq, Eq)]
+enum RescueStep {
+    None,
+    /// The backlog was dropped and the receiver relinked, in the same call.
+    Drained,
+    /// The receiver was relinked without a drain: the input stayed busy for `DRAIN_WAIT`.
+    Relinked,
+    /// The receiver could not be relinked in time: the hang stays refused.
+    Failed,
+}
+
+/// What the watch saw at one check (see [`MidiHangWatch::step`]).
+#[derive(Debug, PartialEq, Eq)]
+enum HangStep {
+    None,
+    /// The MIDI task is hung: the caller refuses captures and rescues the listener list.
+    Trip,
+    /// The ring moved again after a trip.
+    Recovered,
+    /// The rescue did not get the ring moving.
+    RescueFailed,
+}
+
+impl MidiHangWatch {
+    /// Whether captures are refused: the MIDI task is held as hung, until its read position moves
+    /// away from the one the hang was seen at.
+    fn refusing(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// The rescue of a trip, judged at each pass: when the MIDI input is idle and no `SysEx` is being
+    /// read and the list still has the hang's shape, the backlog is dropped and the receiver relinked in the
+    /// same call (never a drain without the relink). Otherwise the rescue
+    /// waits (the hang stays refused) and at `DRAIN_WAIT` relinks without a drain, needing only the
+    /// list's shape; a list that is no longer that shape is retried for `RELINK_RETRY`, then fails.
+    fn rescue(&mut self, ram: &mut [u8], now: u64, input_idle: bool) -> RescueStep {
+        let Some(since) = self.pending_rescue else {
+            return RescueStep::None;
+        };
+        if input_idle && synth_state::midi_hang_shape(ram) && synth_state::drain_midi_ring(ram) {
+            return if synth_state::rescue_midi_hang(ram) {
+                self.rescued(ram, now, RescueStep::Drained)
+            } else {
+                self.fail()
+            };
+        }
+        let waited = now.saturating_sub(since);
+        if waited < DRAIN_WAIT {
+            return RescueStep::None;
+        }
+        if synth_state::rescue_midi_list(ram) {
+            return self.rescued(ram, now, RescueStep::Relinked);
+        }
+        if waited >= DRAIN_WAIT + RELINK_RETRY {
+            return self.fail();
+        }
+        RescueStep::None
+    }
+
+    /// The receiver is relinked: the rescue is noted, and a drained watch follows the drained read position.
+    fn rescued(&mut self, ram: &[u8], now: u64, done: RescueStep) -> RescueStep {
+        self.pending_rescue = None;
+        self.rescued_at = Some(now);
+        if done == RescueStep::Drained
+            && let (Some(ring), Some(_)) = (synth_state::midi_ring(ram), self.held)
+        {
+            self.held = Some(ring.read);
+        }
+        done
+    }
+
+    /// The rescue did not get the receiver relinked: no further rescue, and captures stay refused.
+    fn fail(&mut self) -> RescueStep {
+        self.pending_rescue = None;
+        self.failed = true;
+        RescueStep::Failed
+    }
+
+    /// One check at guest cycle `now`. `gate` says the conditions of the watch's gate hold (no flow,
+    /// no load, the setup sent): while it does not, the stall timer restarts when it opens again.
+    fn step(&mut self, ram: &[u8], now: u64, gate: bool) -> HangStep {
+        // The gate's open time: a trip needs the gate open for the whole stall, so a load that just
+        // ended does not trip on the stall it waited through.
+        if !gate {
+            self.gate_open_since = None;
+        } else if self.gate_open_since.is_none() {
+            self.gate_open_since = Some(now);
+        }
+        let Some(ring) = synth_state::midi_ring(ram) else {
+            self.last_read = None;
+            return HangStep::None;
+        };
+        // The cycle the read position last moved (or was first seen at).
+        let moved_at = match self.read_moved {
+            Some((read, at)) if read == ring.read => at,
+            _ => {
+                self.read_moved = Some((ring.read, now));
+                now
+            }
+        };
+        // A move away from the read position the hang was seen at: the MIDI task runs again. This is
+        // judged whatever the gate says, so a recovery is seen during a flow too.
+        if self.held.is_some_and(|held| held != ring.read) {
+            let tripped = std::mem::take(&mut self.tripped);
+            self.held = None;
+            self.rescued_at = None;
+            self.pending_rescue = None;
+            self.failed = false;
+            self.last_read = Some((ring.read, now));
+            return if tripped { HangStep::Recovered } else { HangStep::None };
+        }
+        if self.last_read.is_none_or(|(read, _)| read != ring.read) || ring.write == ring.read {
+            self.last_read = Some((ring.read, now));
+            return HangStep::None;
+        }
+        let since = self.last_read.map_or(now, |(_, at)| at);
+        // The trip is judged first, with the gate open for the whole stall. It needs all three: the ring
+        // unmoved for the stall time, a clock-source DT1 pushed no more than `DT1_SLACK_CYCLES` before the
+        // last move or after it, and that DT1 unread for the stall time too. Without such a DT1 the same
+        // list is a healthy synth on its internal clock, so nothing trips. The list's shape alone decides
+        // (a SysEx byte left set by the hang does not hold a trip back).
+        let open_since = self.gate_open_since.unwrap_or(now);
+        let dt1_queued = self
+            .clock_dt1_at
+            .is_some_and(|at| {
+                at.saturating_add(DT1_SLACK_CYCLES) >= moved_at && now.saturating_sub(at) >= MIDI_STALL_CYCLES
+            });
+        if gate
+            && !self.tripped
+            && now.saturating_sub(since) >= MIDI_STALL_CYCLES
+            && now.saturating_sub(open_since) >= MIDI_STALL_CYCLES
+            && dt1_queued
+            && synth_state::midi_list_hang_shape(ram)
+        {
+            self.tripped = true;
+            self.held = Some(ring.read);
+            self.pending_rescue = Some(now);
+            return HangStep::Trip;
+        }
+        // The refusal runs whatever the gate says: a SysEx being read waits for its marker in the ring,
+        // for a second at most.
+        let refuse_after = if ring.sysex { SYSEX_REFUSE_CYCLES } else { MIDI_REFUSE_CYCLES };
+        if !self.tripped && self.held.is_none() && now.saturating_sub(since) >= refuse_after {
+            self.held = Some(ring.read);
+            return HangStep::None;
+        }
+        if !gate {
+            return HangStep::None;
+        }
+        if self.tripped && !self.failed && let Some(at) = self.rescued_at && now.saturating_sub(at) >= MIDI_STALL_CYCLES {
+            self.failed = true;
+            return HangStep::RescueFailed;
+        }
+        HangStep::None
+    }
+}
+
+/// The clock source is parked at internal while a queued flow waits, so the OS never removes the clock
+/// receiver from the MIDI-in list mid-broadcast (see `play`).
+#[derive(Default)]
+struct ClockPark {
+    /// Parked: the internal clock is queued for a flow.
+    parked: bool,
+    /// The cycle the park began: the wait for the receiver to leave the port times out from it.
+    since: u64,
+}
+
+/// Whether a flow is queued or running, as the clock park sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlowState {
+    Idle,
+    /// Queued, not started.
+    Queued,
+    Running,
+}
+
+/// What the worker sees at one pass, for the clock park.
+#[derive(Clone, Copy)]
+struct ParkLook {
+    now: u64,
+    flow: FlowState,
+    /// The clock source sent to the OS is MIDI and the MIDI-in list is the relay first with the receiver
+    /// behind it (`synth_state::midi_relay_head`): the layout is known and can be parked.
+    may_park: bool,
+    /// The clock receiver has left the MIDI-in port.
+    rx_off: bool,
+    /// No message waits in the card's outbox and the guest's MIDI-in ring holds no unread entry
+    /// (read == write; a layout that is not known counts as empty).
+    drained: bool,
+}
+
+/// The MIDI clock guard's state across passes, and its per-pass work (see `play`): the OS edge, the
+/// settle before the inputs, the hang watch with its rescue, and the clock park around the flows.
+#[derive(Default)]
+struct MidiGuard {
+    hang: MidiHangWatch,
+    park: ClockPark,
+    /// The clock source last queued for the V-Synth OS, once it has been.
+    clock_sent: Option<bool>,
+}
+
+impl MidiGuard {
+    /// The OS's edge at this pass. Assigned: the controller setup and the clock source go out. Cleared:
+    /// the OS is gone or restarting, so its controllers and any hang in its RAM go with it.
+    fn os_edge(
+        &mut self,
+        m: &mut Machine,
+        card: &mut CardSync,
+        flows: &FlowRunner,
+        shared: &Shared,
+        clock_external: bool,
+        edge: &OsEdge,
+    ) {
+        match edge {
+            OsEdge::None => {}
+            OsEdge::Assign => {
+                let clock = burst_clock(clock_external, &self.park, flows.is_busy());
+                let mut setup = crate::controllers::setup_messages();
+                setup.push(crate::controllers::clock_source_message(clock));
+                card.assign_controllers(m, setup);
+                self.clock_sent = Some(clock);
+            }
+            OsEdge::Clear => {
+                card.clear_controllers(shared);
+                self.clock_sent = None;
+                self.hang = MidiHangWatch::default();
+            }
+        }
+    }
+
+    /// Before the panel and card inputs: a clock parked for a flow that has ended is released, the host's
+    /// clock source is sent again when the park allows it, and the relay goes back to the head while the
+    /// OS runs and the guest's MIDI ring reads empty.
+    fn settle(
+        &mut self,
+        m: &mut Machine,
+        card: &mut CardSync,
+        flows: &FlowRunner,
+        shared: &Shared,
+        clock_external: bool,
+        os_active: bool,
+    ) {
+        #[cfg(not(feature = "profiling"))]
+        let _ = shared;
+        if self.park.unpark_if_idle(self.look(m, card, flows)) == ParkEdge::Unpark {
+            #[cfg(feature = "profiling")]
+            guard_line(shared, "unpark".into());
+        }
+        if !self.park.keeps_clock_parked(flows.is_busy()) && self.clock_sent.is_some_and(|sent| sent != clock_external) {
+            card.set_clock_source(m, clock_external);
+            self.clock_sent = Some(clock_external);
+        }
+        // A DISK screen may have moved the relay off the head: it goes back first, but only once the
+        // guest's MIDI ring is read empty, so a broadcast still reading its entries is not cut short.
+        if os_active && guest_ring_empty(&m.board.xt_ram) {
+            #[cfg(feature = "profiling")]
+            if synth_state::keep_midi_relay_first(&mut m.board.xt_ram) {
+                guard_line(shared, "rotate at=loop".into());
+            }
+            #[cfg(not(feature = "profiling"))]
+            synth_state::keep_midi_relay_first(&mut m.board.xt_ram);
+        }
+    }
+
+    /// The hang watch's pass: the trip and the recovery, then the rescue, which relinks the receiver
+    /// (with the drain, when the input is idle) and sends the clock source again.
+    fn watch(&mut self, m: &mut Machine, card: &mut CardSync, shared: &Shared, clock_external: bool, gate: bool) {
+        self.hang.clock_dt1_at = card.clock_dt1_at;
+        let hang_step = self.hang.step(&m.board.xt_ram, m.cycles, gate);
+        shared.midi_hung.store(self.hang.refusing(), Ordering::Release);
+        match hang_step {
+            HangStep::Trip => {
+                // Captures are refused from here on. The relay is the head once the list is relinked
+                // behind it, so the receiver's removal by the clock DT1 below is safe.
+                #[cfg(feature = "profiling")]
+                {
+                    self.hang.tripped_at = m.cycles;
+                    let since = self.hang.last_read.map_or(m.cycles, |(_, at)| at);
+                    let (read, write) = synth_state::midi_ring(&m.board.xt_ram).map_or((0, 0), |r| (r.read, r.write));
+                    let stall_ms = (m.cycles - since) * 1000 / CPU_HZ;
+                    guard_line(shared, format!("trip stall_ms={stall_ms} read={read:x} write={write:x}"));
+                }
+            }
+            HangStep::Recovered => {
+                #[cfg(feature = "profiling")]
+                guard_line(shared, format!("recovered after_ms={}", (m.cycles - self.hang.tripped_at) * 1000 / CPU_HZ));
+            }
+            // A rescue that did not help leaves the machine hung: no capture, and no second rescue.
+            HangStep::RescueFailed => {
+                #[cfg(feature = "profiling")]
+                guard_line(shared, "rescue failed".into());
+            }
+            HangStep::None => {}
+        }
+        match self.hang.rescue(&mut m.board.xt_ram, m.cycles, m.cycles >= card.reply_until) {
+            RescueStep::Drained => {
+                card.set_clock_source(m, clock_external);
+                self.clock_sent = Some(clock_external);
+                resume_after_drain(m, card);
+                #[cfg(feature = "profiling")]
+                guard_line(shared, String::from("rescue drained and relinked"));
+            }
+            RescueStep::Relinked => {
+                card.set_clock_source(m, clock_external);
+                self.clock_sent = Some(clock_external);
+                all_notes_off(m, card);
+                #[cfg(feature = "profiling")]
+                guard_line(shared, String::from("rescue relinked without a drain"));
+            }
+            RescueStep::Failed => {
+                #[cfg(feature = "profiling")]
+                guard_line(shared, String::from("rescue failed"));
+            }
+            RescueStep::None => {}
+        }
+    }
+
+    /// After the panel inputs: a flow queued in this pass parks the clock, so the OS never removes the
+    /// receiver mid-broadcast (see `ClockPark::edge`).
+    fn park(&mut self, m: &mut Machine, card: &mut CardSync, shared: &Shared, flows: &FlowRunner) {
+        #[cfg(not(feature = "profiling"))]
+        let _ = shared;
+        match self.park.edge(self.look(m, card, flows)) {
+            ParkEdge::Park => {
+                card.set_clock_source(m, false);
+                self.clock_sent = Some(false);
+                #[cfg(feature = "profiling")]
+                guard_line(shared, "park".into());
+            }
+            ParkEdge::Unpark => {
+                #[cfg(feature = "profiling")]
+                guard_line(shared, "unpark".into());
+            }
+            ParkEdge::None => {}
+        }
+    }
+
+    /// Whether a flow may start at this pass (see `ClockPark::flow_may_start`).
+    fn may_start(&self, m: &Machine, card: &CardSync, flows: &FlowRunner) -> bool {
+        self.park.flow_may_start(self.look(m, card, flows))
+    }
+
+    /// The park's look at this pass.
+    fn look(&self, m: &Machine, card: &CardSync, flows: &FlowRunner) -> ParkLook {
+        park_look(m, card, flows, self.clock_sent)
+    }
+}
+
+/// Whether the guest's MIDI-in ring holds no unread entry (read == write). A layout that is not known
+/// counts as empty.
+fn guest_ring_empty(ram: &[u8]) -> bool {
+    synth_state::midi_ring(ram).is_none_or(|ring| ring.read == ring.write)
+}
+
+/// The clock source a setup burst sends: the host's, unless a flow has the clock parked, then internal
+/// until the park ends (the resync then sends the host's).
+fn burst_clock(external: bool, park: &ClockPark, flow_busy: bool) -> bool {
+    external && !park.keeps_clock_parked(flow_busy)
+}
+
+/// The clock park's look at the machine now.
+fn park_look(m: &Machine, card: &CardSync, flows: &FlowRunner, clock_sent: Option<bool>) -> ParkLook {
+    let flow = match (flows.is_running(), flows.is_busy()) {
+        (true, _) => FlowState::Running,
+        (false, true) => FlowState::Queued,
+        (false, false) => FlowState::Idle,
+    };
+    ParkLook {
+        now: m.cycles,
+        flow,
+        may_park: clock_sent == Some(true) && synth_state::midi_relay_head(&m.board.xt_ram),
+        rx_off: synth_state::clock_rx_subscribed(&m.board.xt_ram) == Some(false),
+        drained: card.outbox.is_empty()
+            && guest_ring_empty(&m.board.xt_ram),
+    }
+}
+
+/// What the clock park does at one pass.
+#[derive(Debug, PartialEq, Eq)]
+enum ParkEdge {
+    None,
+    /// The internal clock is queued for a flow that waits.
+    Park,
+    /// The queue is empty again: the host's clock source may be sent.
+    Unpark,
+}
+
+impl ClockPark {
+    /// Park or unpark at this pass. Parks only a flow that waits (not started) on a MIDI clock with the
+    /// relay first; an unknown layout is never parked.
+    fn edge(&mut self, look: ParkLook) -> ParkEdge {
+        if !self.parked && look.flow == FlowState::Queued && look.may_park {
+            self.parked = true;
+            self.since = look.now;
+            return ParkEdge::Park;
+        }
+        if self.parked && look.flow == FlowState::Idle {
+            self.parked = false;
+            return ParkEdge::Unpark;
+        }
+        ParkEdge::None
+    }
+
+    /// Unpark at the top of a pass when no flow is queued or running any more, before the clock source
+    /// is resynced, so a flow queued later in the pass parks again with a fresh timer (see `edge`).
+    fn unpark_if_idle(&mut self, look: ParkLook) -> ParkEdge {
+        if self.parked && look.flow == FlowState::Idle {
+            self.parked = false;
+            return ParkEdge::Unpark;
+        }
+        ParkEdge::None
+    }
+
+    /// Whether a flow may start at this pass: a parked flow waits for the receiver to leave the port, the
+    /// outbox to drain and the guest's MIDI ring to be read empty, or for the park's timeout.
+    fn flow_may_start(&self, look: ParkLook) -> bool {
+        !self.parked
+            || look.flow == FlowState::Running
+            || (look.drained && look.rx_off)
+            || look.now.saturating_sub(self.since) >= PARK_TIMEOUT_CYCLES
+    }
+
+    /// Whether the clock source is held at internal, so the host's clock is not resent, at this pass.
+    fn keeps_clock_parked(&self, busy: bool) -> bool {
+        self.parked && busy
+    }
+}
+
+/// Keep a line about the MIDI clock guard for perf.log (profiling builds only), stamped with wall
+/// time. Past `GUARD_LINES` the oldest is dropped (`StateRequester::take_guard_lines`).
+#[cfg(feature = "profiling")]
+fn guard_line(shared: &Shared, line: String) {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    if let Ok(mut lines) = shared.guard_lines.lock() {
+        if lines.len() == GUARD_LINES {
+            lines.pop_front();
+        }
+        lines.push_back((stamp, line));
     }
 }
 
@@ -1597,21 +2241,23 @@ struct CaptureLook {
     first: Option<usize>,
     /// The fill the worker keeps without a capture (its chronic growth included).
     target: usize,
+    /// How far the fill grew above its base, which an unboosted capture keeps (see `capture_floor`).
+    margin: usize,
 }
 
 impl CaptureLook {
     /// For captures at machine cycle `now`, expected to pause the machine for `pause`.
-    fn new(now: u64, pause: Duration, target: usize) -> Self {
+    fn new(now: u64, pause: Duration, target: usize, margin: usize) -> Self {
         let pause = u64::try_from(pause.as_nanos().saturating_mul(u128::from(CPU_HZ)) / 1_000_000_000).unwrap_or(u64::MAX);
-        Self { due_by: now.saturating_add(pause), first: None, target }
+        Self { due_by: now.saturating_add(pause), first: None, target, margin }
     }
 
     /// Whether the capture must give way now, with `queued` frames of audio queued (see
     /// [`give_way`]); `start` for a capture's first look.
     ///
-    /// The floor (`capture_floor`) is at least the fill target, so a block larger than any before,
-    /// sent mid-capture, finds at least what it would have found without the capture: it plays if
-    /// it would have played anyway. The host's pull in it is read at every look, so a pull above
+    /// Boosted, the floor (`capture_floor`) is at least the fill target, so a block larger than any
+    /// before, sent mid-capture, finds at least what it would have found without the capture: it plays
+    /// if it would have played anyway. Unboosted, it is the pull plus the fill's margin. The host's pull in it is read at every look, so a pull above
     /// the target (a host's first blocks, before the fill follows them) ends the capture at the
     /// next look.
     ///
@@ -1624,6 +2270,7 @@ impl CaptureLook {
     fn give_way(
         &mut self,
         start: bool,
+        boost: bool,
         midi: &mut rtrb::Consumer<TimedMidi>,
         pending: &VecDeque<Scheduled>,
         shared: &Shared,
@@ -1633,7 +2280,7 @@ impl CaptureLook {
             self.first = None;
         }
         let pulled = queued < *self.first.get_or_insert(queued);
-        let floor = capture_floor(shared.host_pull.load(Ordering::Relaxed), self.target);
+        let floor = capture_floor(pull_for(shared, boost), self.target, self.margin, boost);
         give_way(midi, pending, shared, queued, floor, pulled.then_some(self.due_by))
     }
 }
@@ -1641,8 +2288,43 @@ impl CaptureLook {
 /// What the worker queues beyond its target for a capture: the boost a request `waiting` needs for
 /// its `pause` (see `FillControl::capture_boost`). None while none waits, and none for a capture
 /// that cannot start however much is queued (see `capture_possible`).
-fn capture_prebuffer(fill: &FillControl, waiting: bool, pause: Duration, pull: usize) -> Option<usize> {
-    (waiting && capture_possible(fill, pause, pull)).then(|| fill.capture_boost(pause, pull))
+fn capture_prebuffer(fill: &FillControl, waiting: bool, held: bool, pause: Duration, pull: usize) -> Option<usize> {
+    (waiting && !held && capture_possible(fill, pause, pull, true)).then(|| fill.capture_boost(pause, pull))
+}
+
+/// The pull a capture keeps queued (see `capture_floor`): the host's for a boosted one; for an
+/// unboosted one, at least the least fill the plugin keeps (`fill_floor`), so the margin the plugin
+/// adds for a late engine thread is kept too. Zero while either is not known: an unboosted capture
+/// is then refused (see `capture_possible`) until the plugin has pushed its floor.
+fn pull_for(shared: &Shared, boost: bool) -> usize {
+    let host = shared.host_pull.load(Ordering::Relaxed);
+    let least = shared.fill_floor.load(Ordering::Relaxed);
+    if boost {
+        host
+    } else if host == 0 || least == 0 {
+        0
+    } else {
+        host.max(least)
+    }
+}
+
+/// `pause` in engine frames, rounded up.
+fn pause_frames(pause: Duration) -> usize {
+    // `as` saturates a float too large for the type.
+    (pause.as_secs_f64() * crate::ENGINE_RATE).ceil() as usize
+}
+
+/// The queue a capture needs before it may run (see `capture_ahead`): its boosted goal
+/// (`FillControl::capture_goal`), or, unboosted, what covers one host callback's `pull` past the
+/// floor (`capture_floor`) and the pause with its slack, with no pre-buffer raised for it.
+fn capture_need(fill: &FillControl, pause: Duration, pull: usize, boost: bool) -> usize {
+    if boost {
+        fill.capture_goal(pause, pull)
+    } else {
+        capture_floor(pull, fill.target, fill.margin(), false)
+            .saturating_add(pause_frames(pause))
+            .saturating_add(CAPTURE_SLACK)
+    }
 }
 
 /// Whether a capture expected to pause the machine for `pause` can start at all with the host
@@ -1652,29 +2334,38 @@ fn capture_prebuffer(fill: &FillControl, waiting: bool, pause: Duration, pull: u
 /// at once. Such a capture (a host pull far above what the fill and `PREBUFFER` can queue) is
 /// answered `Behind` after the wait, without pausing the machine and without queueing ahead for
 /// it.
-fn capture_possible(fill: &FillControl, pause: Duration, pull: usize) -> bool {
-    pull > 0 && fill.capture_goal(pause, pull) >= capture_floor(pull, fill.target).saturating_add(CAPTURE_SLACK)
+/// Unboosted (`boost` false), `pull` must be known, the fill not chronic, and the need (`capture_need`)
+/// within `max`; no pre-buffer is raised for it.
+fn capture_possible(fill: &FillControl, pause: Duration, pull: usize, boost: bool) -> bool {
+    if boost {
+        pull > 0 && fill.capture_goal(pause, pull) >= capture_floor(pull, fill.target, 0, true).saturating_add(CAPTURE_SLACK)
+    } else {
+        pull > 0 && !fill.chronic && capture_need(fill, pause, pull, false) <= fill.max
+    }
 }
 
 /// Whether a capture expected to pause the machine for `pause` may start with `queued` frames
 /// queued and the host pulling up to `pull` frames a callback: once it can at all
-/// (`capture_possible`) and `queued` reaches its goal (see `FillControl::capture_goal`).
-fn capture_ahead(fill: &FillControl, queued: usize, pause: Duration, pull: usize) -> bool {
-    capture_possible(fill, pause, pull) && queued >= fill.capture_goal(pause, pull)
+/// (`capture_possible`) and `queued` reaches its goal (see `FillControl::capture_goal`), or, unboosted,
+/// its need (`capture_need`).
+fn capture_ahead(fill: &FillControl, queued: usize, pause: Duration, pull: usize, boost: bool) -> bool {
+    capture_possible(fill, pause, pull, boost) && queued >= capture_need(fill, pause, pull, boost)
 }
 
-/// The audio a capture never lets the queue fall below: what the worker keeps without a capture
-/// (the fill `target`, its growth after underruns included) or one host callback's `pull` if that
-/// is more, and `CAPTURE_FLOOR`. A capture thus never leaves the host less than it would have had
-/// without one: any block that would have played without a capture plays with one, a larger block
-/// than any before included.
-fn capture_floor(pull: usize, target: usize) -> usize {
-    pull.max(target).saturating_add(CAPTURE_FLOOR)
+/// The audio a capture never lets the queue fall below, with `CAPTURE_FLOOR` on top. Boosted: the
+/// fill `target` (its growth after underruns included) or one host callback's `pull` if that is
+/// more. A capture then never leaves the host less than it would have had without one: any block
+/// that would have played without a capture plays with one, a larger block than any before included.
+/// Unboosted: `pull` plus the margin the fill grew above its base (`margin`), which the capture keeps.
+/// That guarantees one callback's pull and the margin, not the boosted headroom, and it is why an
+/// unboosted capture runs only where the fill is not chronic (see `capture_possible`).
+fn capture_floor(pull: usize, target: usize, margin: usize, boost: bool) -> usize {
+    if boost { pull.max(target) } else { pull.saturating_add(margin) }.saturating_add(CAPTURE_FLOOR)
 }
 
 /// Whether a capture must give way now (see `state::serve`): the audio `queued` has fallen below
-/// `floor` (see `capture_floor`; the capture ends there, so the host never has less queued than it
-/// would have had without the capture), or a message for the synth waits: from the host, queued,
+/// `floor` (see `capture_floor`; the capture ends there: boosted, the host never has less queued than it would
+/// have had without the capture), or a message for the synth waits: from the host, queued,
 /// or (with `due_by`) taken into `pending` for a cycle up to `due_by` but not yet played, or from
 /// the panel.
 fn give_way(
@@ -2240,6 +2931,19 @@ mod tests {
         assert_eq!(small.goal(), 4096);
     }
 
+    /// A skip of the pre-buffer (`AudioPort::skip_boost`) drops it at once: the goal is the target,
+    /// with no step back to it.
+    #[test]
+    fn dropping_the_boost_takes_the_goal_to_the_target_at_once() {
+        let t0 = Instant::now();
+        let mut f = FillControl::new(1024, 22_050, t0);
+        f.prebuffer(Some(4000), t0);
+        assert_eq!(f.goal(), 1024 + 4000);
+        f.drop_boost(t0 + Duration::from_millis(1));
+        assert_eq!(f.goal(), f.target, "no boost left");
+        assert_eq!(f.boost, 0);
+    }
+
     /// A capture's pre-buffer is sized to its pause: the expected pause, one host callback and the
     /// slack, less the fill; nothing at a large setting, at most `PREBUFFER` and the ring.
     #[test]
@@ -2274,9 +2978,9 @@ mod tests {
         let pause = Duration::from_millis(25);
         shared.host_pull.store(pull, Ordering::Relaxed);
         let mut queued = f.capture_goal(pause, pull);
-        let mut look = CaptureLook::new(0, pause, f.target);
+        let mut look = CaptureLook::new(0, pause, f.target, 0);
         let mut start = true;
-        while look.give_way(std::mem::take(&mut start), &mut rx, &none, &shared, queued).is_none() {
+        while look.give_way(std::mem::take(&mut start), true, &mut rx, &none, &shared, queued).is_none() {
             assert!(queued >= larger, "a {larger}-frame block now would find {queued} queued: the host would run dry");
             queued -= block;
         }
@@ -2290,7 +2994,7 @@ mod tests {
     fn a_larger_block_than_ever_mid_capture_at_normal_does_not_run_dry() {
         let (normal, _) = fill(4096, 22_050);
         let left = run_capture(&normal, 512 + 256 + 64, 512, 2048);
-        assert!(left + 512 >= capture_floor(832, normal.target), "gave way within a block of its floor ({left})");
+        assert!(left + 512 >= capture_floor(832, normal.target, 0, true), "gave way within a block of its floor ({left})");
     }
 
     /// Tiny first blocks (64 frames; the pull without the plugin's 512-frame minimum), then a
@@ -2316,13 +3020,13 @@ mod tests {
             let (mut f, t0) = fill(target, 22_050);
             let goal = f.capture_goal(FIRST_PAUSE, pull);
             assert_eq!(goal, about, "{target}");
-            assert!(goal >= capture_floor(pull, target) + pause, "{target}: goal {goal} covers the floor and the pause");
+            assert!(goal >= capture_floor(pull, target, 0, true) + pause, "{target}: goal {goal} covers the floor and the pause");
             assert!(goal - target < PREBUFFER, "{target}: within the cover");
             f.prebuffer(Some(f.capture_boost(FIRST_PAUSE, pull)), t0);
             assert_eq!(f.goal(), goal, "{target}: the worker queues up to it");
-            assert!(!capture_ahead(&f, goal - 1, FIRST_PAUSE, pull), "{target}");
-            assert!(capture_ahead(&f, goal, FIRST_PAUSE, pull), "{target}");
-            assert!(!capture_ahead(&f, 22_050, FIRST_PAUSE, 0), "{target}: no block processed yet");
+            assert!(!capture_ahead(&f, goal - 1, FIRST_PAUSE, pull, true), "{target}");
+            assert!(capture_ahead(&f, goal, FIRST_PAUSE, pull, true), "{target}");
+            assert!(!capture_ahead(&f, 22_050, FIRST_PAUSE, 0, true), "{target}: no block processed yet");
         }
     }
 
@@ -2336,9 +3040,9 @@ mod tests {
         let sent = 512 + 256 + 64;
         for target in [4096, 1024] {
             let (f, _) = fill(target, 22_050);
-            assert!(!capture_ahead(&f, 22_050, FIRST_PAUSE, huge), "{target}: would give way at once");
-            assert!(!capture_ahead(&f, 22_050, Duration::from_millis(1), huge), "{target}: even a short pause");
-            assert!(capture_ahead(&f, f.capture_goal(FIRST_PAUSE, sent), FIRST_PAUSE, sent), "{target}: its blocks");
+            assert!(!capture_ahead(&f, 22_050, FIRST_PAUSE, huge, true), "{target}: would give way at once");
+            assert!(!capture_ahead(&f, 22_050, Duration::from_millis(1), huge, true), "{target}: even a short pause");
+            assert!(capture_ahead(&f, f.capture_goal(FIRST_PAUSE, sent), FIRST_PAUSE, sent, true), "{target}: its blocks");
         }
     }
 
@@ -2348,10 +3052,11 @@ mod tests {
     fn no_prebuffer_for_a_capture_that_cannot_start() {
         use crate::state::FIRST_PAUSE;
         let (f, _) = fill(1024, 22_050);
-        assert_eq!(capture_prebuffer(&f, true, FIRST_PAUSE, 0), None, "the pull is not known");
-        assert_eq!(capture_prebuffer(&f, true, FIRST_PAUSE, 8192 + 320), None, "beyond the cover");
-        assert_eq!(capture_prebuffer(&f, false, FIRST_PAUSE, 832), None, "none waits");
-        assert_eq!(capture_prebuffer(&f, true, FIRST_PAUSE, 832), Some(f.capture_boost(FIRST_PAUSE, 832)));
+        assert_eq!(capture_prebuffer(&f, true, false, FIRST_PAUSE, 0), None, "the pull is not known");
+        assert_eq!(capture_prebuffer(&f, true, false, FIRST_PAUSE, 8192 + 320), None, "beyond the cover");
+        assert_eq!(capture_prebuffer(&f, false, false, FIRST_PAUSE, 832), None, "none waits");
+        assert_eq!(capture_prebuffer(&f, true, false, FIRST_PAUSE, 832), Some(f.capture_boost(FIRST_PAUSE, 832)));
+        assert_eq!(capture_prebuffer(&f, true, true, FIRST_PAUSE, 832), None, "held back by the audio side: none raised");
     }
 
     /// A capture gives way when the audio queued falls below the floor, and to a message for the
@@ -2397,21 +3102,21 @@ mod tests {
         let after = VecDeque::from([Scheduled { cycle: at + CPU_HZ / 20, msg: note }]);
         // The floor: 812 + CAPTURE_FLOOR = 900.
         shared.host_pull.store(900 - CAPTURE_FLOOR, Ordering::Relaxed);
-        let mut look = CaptureLook::new(at, pause, 1024);
-        assert_eq!(look.give_way(true, &mut rx, &within, &shared, 3000), None, "a capture starts");
+        let mut look = CaptureLook::new(at, pause, 1024, 0);
+        assert_eq!(look.give_way(true, true, &mut rx, &within, &shared, 3000), None, "a capture starts");
         for _ in 0..100 {
-            assert_eq!(look.give_way(false, &mut rx, &within, &shared, 3000), None, "the host stopped");
+            assert_eq!(look.give_way(false, true, &mut rx, &within, &shared, 3000), None, "the host stopped");
         }
-        assert_eq!(look.give_way(false, &mut rx, &within, &shared, 2900), Some(GiveWay::Music), "pulled: due in the pause");
+        assert_eq!(look.give_way(false, true, &mut rx, &within, &shared, 2900), Some(GiveWay::Music), "pulled: due in the pause");
         // The next capture looks afresh: what the last one saw pulled is not a pull for it.
-        assert_eq!(look.give_way(true, &mut rx, &within, &shared, 2900), None, "the next capture starts");
-        assert_eq!(look.give_way(false, &mut rx, &within, &shared, 2900), None, "nothing pulled since");
-        let mut look = CaptureLook::new(at, pause, 1024);
-        assert_eq!(look.give_way(true, &mut rx, &after, &shared, 3000), None);
-        assert_eq!(look.give_way(false, &mut rx, &after, &shared, 2900), None, "pulled: due after the pause");
-        assert_eq!(look.give_way(false, &mut rx, &after, &shared, 899), Some(GiveWay::Behind));
-        let mut far = CaptureLook::new(u64::MAX - 5, Duration::MAX, 1024);
-        assert_eq!(far.give_way(true, &mut rx, &after, &shared, 3000), None, "no overflow");
+        assert_eq!(look.give_way(true, true, &mut rx, &within, &shared, 2900), None, "the next capture starts");
+        assert_eq!(look.give_way(false, true, &mut rx, &within, &shared, 2900), None, "nothing pulled since");
+        let mut look = CaptureLook::new(at, pause, 1024, 0);
+        assert_eq!(look.give_way(true, true, &mut rx, &after, &shared, 3000), None);
+        assert_eq!(look.give_way(false, true, &mut rx, &after, &shared, 2900), None, "pulled: due after the pause");
+        assert_eq!(look.give_way(false, true, &mut rx, &after, &shared, 899), Some(GiveWay::Behind));
+        let mut far = CaptureLook::new(u64::MAX - 5, Duration::MAX, 1024, 0);
+        assert_eq!(far.give_way(true, true, &mut rx, &after, &shared, 3000), None, "no overflow");
     }
 
     /// The floor follows the host's pull at every look: a larger block than any before, sent
@@ -2423,11 +3128,11 @@ mod tests {
         let (_tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
         let none = VecDeque::new();
         shared.host_pull.store(512 + 256 + 64, Ordering::Relaxed);
-        let mut look = CaptureLook::new(0, Duration::from_millis(25), 1024);
-        assert_eq!(look.give_way(true, &mut rx, &none, &shared, 3000), None);
-        assert_eq!(look.give_way(false, &mut rx, &none, &shared, 2500), None, "a 512-frame block pulled");
+        let mut look = CaptureLook::new(0, Duration::from_millis(25), 1024, 0);
+        assert_eq!(look.give_way(true, true, &mut rx, &none, &shared, 3000), None);
+        assert_eq!(look.give_way(false, true, &mut rx, &none, &shared, 2500), None, "a 512-frame block pulled");
         shared.host_pull.store(4096 + 256 + 64, Ordering::Relaxed);
-        assert_eq!(look.give_way(false, &mut rx, &none, &shared, 2500), Some(GiveWay::Behind), "a 4096-frame block comes");
+        assert_eq!(look.give_way(false, true, &mut rx, &none, &shared, 2500), Some(GiveWay::Behind), "a 4096-frame block comes");
     }
 
     /// Notes sent while the pre-buffer goes back keep their spacing: off by at most the chunk the
@@ -2664,5 +3369,838 @@ mod tests {
         let mut lock = path.into_os_string();
         lock.push(".lock");
         let _ = std::fs::remove_file(PathBuf::from(lock));
+    }
+
+    /// An unboosted capture runs where the queue already covers its pause, one host callback and the
+    /// floor: nothing is raised for it. A steady queue at a roomy setting (about 4,096 frames)
+    /// covers a 30 ms pause; at the lowest setting (about 1,024) it never does. A boosted capture still
+    /// needs its whole goal.
+    #[test]
+    fn an_unboosted_capture_runs_only_where_the_queue_already_covers_its_pause() {
+        let pause = Duration::from_millis(30);
+        let pull = 832;
+        let (roomy, _) = fill(4096, 8192);
+        let (lowest, _) = fill(1024, 8192);
+        assert!(capture_ahead(&roomy, 4133, pause, pull, false), "roomy: the steady queue covers the pause");
+        assert!(!capture_ahead(&lowest, 1061, pause, pull, false), "lowest: a steady queue of about 1,061 never does");
+        assert!(!capture_ahead(&roomy, 4133, pause, pull, true), "boosted: the whole goal is still needed");
+        assert!(!capture_ahead(&roomy, 0, pause, pull, false), "an empty queue");
+        assert!(!capture_ahead(&roomy, 4133, pause, 0, false), "the pull is not known");
+    }
+
+    /// An unboosted capture gives way only below the host's pull and the floor, not below the fill
+    /// target: the queue dips under the target during the pause, as the host pulls it down.
+    #[test]
+    fn an_unboosted_capture_gives_way_only_to_the_pull_floor() {
+        let shared = Shared::new(0, 4096);
+        let (_tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
+        let pending = VecDeque::new();
+        let pause = Duration::from_millis(30);
+        shared.host_pull.store(832, Ordering::Relaxed);
+        shared.fill_floor.store(832, Ordering::Relaxed);
+        let mut look = CaptureLook::new(0, pause, 4096, 0);
+        assert_eq!(look.give_way(true, false, &mut rx, &pending, &shared, 3000), None, "unboosted: above pull + floor");
+        let mut look = CaptureLook::new(0, pause, 4096, 0);
+        assert_eq!(look.give_way(true, true, &mut rx, &pending, &shared, 3000), Some(crate::state::GiveWay::Behind), "boosted: below the target's floor");
+        let mut look = CaptureLook::new(0, pause, 4096, 0);
+        assert_eq!(look.give_way(true, false, &mut rx, &pending, &shared, 800), Some(crate::state::GiveWay::Behind), "unboosted: below pull + floor");
+    }
+
+    /// The audio side holding the pre-buffer back (`held`) raises none for a capture waiting for one.
+    #[test]
+    fn a_held_back_pre_buffer_is_never_raised_for_a_waiting_capture() {
+        let (f, _) = fill(1024, 8192);
+        assert!(capture_prebuffer(&f, true, false, crate::state::FIRST_PAUSE, 832).is_some());
+        assert_eq!(capture_prebuffer(&f, true, true, crate::state::FIRST_PAUSE, 832), None);
+    }
+
+    /// An unboosted capture keeps the margin the fill grew above its base: its floor is the pull, that
+    /// margin and `CAPTURE_FLOOR`, so a queue that underran at the grown fill is not taken below it.
+    #[test]
+    fn an_unboosted_capture_keeps_the_fill_margin_above_the_pull() {
+        let shared = Shared::new(0, 4096);
+        let (_tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
+        let pending = VecDeque::new();
+        let pause = Duration::from_millis(30);
+        shared.host_pull.store(832, Ordering::Relaxed);
+        shared.fill_floor.store(832, Ordering::Relaxed);
+        // target 2048 grown from base 1024: the margin is 1024, the floor 832 + 1024 + 88 = 1944.
+        let mut look = CaptureLook::new(0, pause, 2048, 1024);
+        assert_eq!(look.give_way(true, false, &mut rx, &pending, &shared, 1900), Some(crate::state::GiveWay::Behind), "below the floor");
+        let mut look = CaptureLook::new(0, pause, 2048, 1024);
+        assert_eq!(look.give_way(true, false, &mut rx, &pending, &shared, 2000), None, "above the floor");
+    }
+
+    /// No unboosted capture while the fill is chronic: its underruns already need the margin.
+    #[test]
+    fn a_chronic_fill_takes_no_unboosted_capture() {
+        let (mut f, _) = fill(4096, 8192);
+        let pause = Duration::from_millis(30);
+        assert!(capture_ahead(&f, 4096, pause, 832, false), "not chronic: it runs");
+        f.chronic = true;
+        assert!(!capture_ahead(&f, 10_000, pause, 832, false), "chronic: no unboosted capture, however much is queued");
+        assert!(capture_ahead(&f, f.capture_goal(pause, 832), pause, 832, true), "boosted: unchanged");
+    }
+
+    /// A fresh control at Normal, with the 30 ms first estimate for an unboosted capture, runs on a
+    /// steady queue; the 80 ms default would not (its need is above the steady queue).
+    #[test]
+    fn a_fresh_unboosted_capture_runs_at_normal_with_a_steady_queue() {
+        let (normal, _) = fill(4096, 8192);
+        let estimate = crate::state::UNBOOSTED_FIRST_PAUSE;
+        assert!(capture_ahead(&normal, 4096, estimate, 832, false), "Normal: the first unboosted capture runs");
+        assert!(!capture_ahead(&normal, 4096, crate::state::FIRST_PAUSE, 832, false), "with the 80 ms default it would not");
+        let (lowest, _) = fill(1024, 8192);
+        assert!(!capture_ahead(&lowest, 1061, estimate, 832, false), "Lowest: Behind");
+    }
+
+    /// An unboosted capture keeps at least the plugin's least fill (its BUFFER floor with the stall
+    /// margin, `fill_floor`) and the fill's margin, plus `CAPTURE_FLOOR`; a boosted one keeps the host's
+    /// pull as before. A host pull of zero (not known) stays zero.
+    #[test]
+    fn an_unboosted_floor_is_the_least_fill_plus_the_margin_and_the_capture_floor() {
+        let shared = Shared::new(0, 4096);
+        shared.host_pull.store(832, Ordering::Relaxed);
+        shared.fill_floor.store(1377, Ordering::Relaxed);
+        assert_eq!(pull_for(&shared, false), 1377, "unboosted: the least fill");
+        assert_eq!(pull_for(&shared, true), 832, "boosted: the host's pull");
+        shared.host_pull.store(0, Ordering::Relaxed);
+        assert_eq!(pull_for(&shared, false), 0, "not known: zero");
+        // The floor with a margin of 0: 1377 + 88 = 1465.
+        shared.host_pull.store(832, Ordering::Relaxed);
+        let (_tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
+        let pending = VecDeque::new();
+        let pause = Duration::from_millis(30);
+        let mut look = CaptureLook::new(0, pause, 4096, 0);
+        assert_eq!(look.give_way(true, false, &mut rx, &pending, &shared, 1400), Some(crate::state::GiveWay::Behind), "below the least fill's floor");
+        let mut look = CaptureLook::new(0, pause, 4096, 0);
+        assert_eq!(look.give_way(true, false, &mut rx, &pending, &shared, 1500), None, "above it");
+    }
+
+    /// The 30 ms first estimate admits an unboosted capture at Normal with a small host block (its
+    /// least fill about 1,377 frames at 512-frame blocks), and not with a host block of about 2,048
+    /// frames (least fill about 2,970), which needs more than a Normal queue holds.
+    #[test]
+    fn a_30_ms_first_pause_admits_at_normal_with_a_small_host_block_only() {
+        let (normal, _) = fill(4096, 8192);
+        let estimate = crate::state::UNBOOSTED_FIRST_PAUSE;
+        assert!(capture_ahead(&normal, 4096, estimate, 1377, false), "512-frame blocks: it runs");
+        assert!(!capture_ahead(&normal, 4096, estimate, 2970, false), "about 2,048-frame blocks: Behind");
+    }
+
+    /// Until the plugin has pushed its least fill, no unboosted capture is admitted: its pull is zero
+    /// (so `capture_possible` refuses it), while a boosted one keeps the host's pull as before.
+    #[test]
+    fn an_unknown_least_fill_admits_no_unboosted_capture() {
+        let shared = Shared::new(0, 4096);
+        shared.host_pull.store(832, Ordering::Relaxed);
+        assert_eq!(pull_for(&shared, false), 0, "unboosted, the least fill not known: refused");
+        assert_eq!(pull_for(&shared, true), 832, "boosted: the host's pull");
+        let (normal, _) = fill(4096, 8192);
+        let estimate = crate::state::UNBOOSTED_FIRST_PAUSE;
+        assert!(!capture_ahead(&normal, 4096, estimate, pull_for(&shared, false), false), "no unboosted capture");
+    }
+
+    /// Both values of the clock-source `DT1` are recognised. The controller setup messages and a
+    /// truncated clock-source message are not.
+    #[test]
+    fn the_clock_source_message_is_recognised_for_both_values() {
+        use crate::controllers::clock_source_message;
+        assert!(is_clock_source_message(&clock_source_message(true)));
+        assert!(is_clock_source_message(&clock_source_message(false)));
+        for msg in setup_messages() {
+            assert!(!is_clock_source_message(&msg));
+        }
+        let off = clock_source_message(false);
+        assert!(!is_clock_source_message(&off[..off.len() - 1]), "truncated");
+        assert!(!is_clock_source_message(&[]));
+    }
+
+    /// A worker's MIDI watch: the ring read at `step` with `pending` entries, the listener shape a
+    /// hang leaves (`hung`) or the healthy list.
+    fn midi_watch_ram(hung: bool, step: u32, pending: bool) -> Vec<u8> {
+        let mut ram = if hung { crate::synth_state::hung_midi_ram() } else { crate::synth_state::healthy_midi_ram() };
+        crate::synth_state::set_midi_ring(&mut ram, step, pending);
+        ram
+    }
+
+    /// A hang with entries pending trips once the ring has stood still for the stall time, and not
+    /// before. It trips once.
+    #[test]
+    fn watch_trips_after_the_stall_on_the_hang_shape() {
+        let ram = midi_watch_ram(true, 0, true);
+        let mut watch = watch_after_a_dt1();
+        assert_eq!(watch.step(&ram, 0, true), HangStep::None);
+        assert_eq!(watch.step(&ram, MIDI_STALL_CYCLES - 1, true), HangStep::None);
+        assert_eq!(watch.step(&ram, MIDI_STALL_CYCLES, true), HangStep::Trip);
+        assert_eq!(watch.step(&ram, MIDI_STALL_CYCLES + 10, true), HangStep::None, "once");
+    }
+
+    /// A ring whose read position moves on every check is never a stall.
+    #[test]
+    fn watch_never_trips_on_a_moving_ring() {
+        let mut watch = watch_after_a_dt1();
+        for i in 0..10u32 {
+            let ram = midi_watch_ram(true, i, true);
+            assert_ne!(watch.step(&ram, u64::from(i) * MIDI_STALL_CYCLES, true), HangStep::Trip, "step {i}");
+        }
+    }
+
+    /// A stalled ring with the healthy list (the relay first, the receiver subscribed) is no hang.
+    #[test]
+    fn watch_never_trips_without_the_shape() {
+        let ram = midi_watch_ram(false, 0, true);
+        let mut watch = watch_after_a_dt1();
+        assert_eq!(watch.step(&ram, 0, true), HangStep::None);
+        assert_ne!(watch.step(&ram, 5 * MIDI_STALL_CYCLES, true), HangStep::Trip);
+    }
+
+    /// While the gate is shut nothing is judged, and the stall time starts again when it opens.
+    #[test]
+    fn watch_never_trips_while_gated() {
+        let ram = midi_watch_ram(true, 0, true);
+        let mut watch = watch_after_a_dt1();
+        assert_eq!(watch.step(&ram, 0, false), HangStep::None);
+        assert_eq!(watch.step(&ram, MIDI_STALL_CYCLES, false), HangStep::None);
+        assert_eq!(watch.step(&ram, 5 * MIDI_STALL_CYCLES, true), HangStep::None, "the gate opens: the timer starts");
+        assert_eq!(watch.step(&ram, 6 * MIDI_STALL_CYCLES - 1, true), HangStep::None);
+        assert_eq!(watch.step(&ram, 6 * MIDI_STALL_CYCLES, true), HangStep::Trip);
+    }
+
+    /// After a trip, the ring moving again is a recovery, once.
+    #[test]
+    fn watch_recovers_when_the_ring_moves() {
+        let mut watch = watch_after_a_dt1();
+        let stalled = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&stalled, 0, true), HangStep::None);
+        assert_eq!(watch.step(&stalled, MIDI_STALL_CYCLES, true), HangStep::Trip);
+        let moved = midi_watch_ram(true, 1, true);
+        assert_eq!(watch.step(&moved, MIDI_STALL_CYCLES + 1, true), HangStep::Recovered);
+        assert_eq!(watch.step(&moved, MIDI_STALL_CYCLES + 2, true), HangStep::None);
+    }
+
+    /// A rescue that does not get the ring moving is reported once, and no second rescue is asked.
+    #[test]
+    fn watch_reports_a_failed_rescue_once() {
+        let mut watch = watch_after_a_dt1();
+        let ram = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&ram, 0, true), HangStep::None);
+        assert_eq!(watch.step(&ram, MIDI_STALL_CYCLES, true), HangStep::Trip);
+        watch.rescued_at = Some(MIDI_STALL_CYCLES);
+        assert_eq!(watch.step(&ram, 2 * MIDI_STALL_CYCLES, true), HangStep::RescueFailed);
+        assert_eq!(watch.step(&ram, 3 * MIDI_STALL_CYCLES, true), HangStep::None);
+    }
+
+    /// Guard lines reach the requester in order, stamped in wall time, at most `GUARD_LINES` of them
+    /// with the newest kept, and are taken once.
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn guard_lines_keep_the_newest_ones_stamped_and_are_taken_once() {
+        let shared = Arc::new(Shared::new(0, 4096));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let requester = crate::state::StateRequester::new(tx, Arc::clone(&shared));
+        for i in 0..GUARD_LINES + 5 {
+            guard_line(&shared, format!("line {i}"));
+        }
+        let taken = requester.take_guard_lines();
+        assert_eq!(taken.len(), GUARD_LINES);
+        assert_eq!(taken.first().map(|(_, line)| line.as_str()), Some("line 5"));
+        assert_eq!(taken.last().map(|(_, line)| line.as_str()), Some(format!("line {}", GUARD_LINES + 4).as_str()));
+        assert!(taken.iter().all(|(stamp, _)| *stamp > 0.0), "each line carries its wall time");
+        assert!(taken.windows(2).all(|w| w[0].0 <= w[1].0), "stamps in order");
+        assert!(requester.take_guard_lines().is_empty());
+    }
+
+    /// A rescue that does not get the ring moving stays refused through a gate cycle: nothing but a
+    /// move of the read position from the trip clears the hang.
+    #[test]
+    fn a_failed_rescue_stays_refused_through_a_gate_cycle() {
+        let mut watch = watch_after_a_dt1();
+        let stalled = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&stalled, 0, true), HangStep::None);
+        assert_eq!(watch.step(&stalled, MIDI_STALL_CYCLES, true), HangStep::Trip);
+        watch.rescued_at = Some(MIDI_STALL_CYCLES);
+        assert_eq!(watch.step(&stalled, 2 * MIDI_STALL_CYCLES, true), HangStep::RescueFailed);
+        assert_eq!(watch.step(&stalled, 3 * MIDI_STALL_CYCLES, false), HangStep::None, "gate shut");
+        assert_eq!(watch.step(&stalled, 4 * MIDI_STALL_CYCLES, true), HangStep::None, "gate open again");
+        assert!(watch.refusing(), "still refused");
+        assert_eq!(watch.step(&stalled, 5 * MIDI_STALL_CYCLES, true), HangStep::None, "no second rescue");
+    }
+
+    /// Without a rescue, a gate cycle with the ring still at the trip position is no recovery.
+    #[test]
+    fn a_gate_cycle_after_a_trip_is_no_recovery() {
+        let mut watch = watch_after_a_dt1();
+        let stalled = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&stalled, 0, true), HangStep::None);
+        assert_eq!(watch.step(&stalled, MIDI_STALL_CYCLES, true), HangStep::Trip);
+        assert_eq!(watch.step(&stalled, 2 * MIDI_STALL_CYCLES, false), HangStep::None);
+        assert_eq!(watch.step(&stalled, 3 * MIDI_STALL_CYCLES, true), HangStep::None);
+        assert!(watch.refusing());
+    }
+
+    /// A move of the read position while the gate is shut still counts as a recovery.
+    #[test]
+    fn a_move_during_a_shut_gate_is_a_recovery() {
+        let mut watch = watch_after_a_dt1();
+        let stalled = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&stalled, 0, true), HangStep::None);
+        assert_eq!(watch.step(&stalled, MIDI_STALL_CYCLES, true), HangStep::Trip);
+        let moved = midi_watch_ram(true, 1, true);
+        assert_eq!(watch.step(&moved, MIDI_STALL_CYCLES + 1, false), HangStep::Recovered);
+        assert!(!watch.refusing());
+    }
+
+    /// A fresh watch, as after the OS went away, refuses nothing.
+    #[test]
+    fn a_reset_watch_refuses_nothing() {
+        let mut watch = watch_after_a_dt1();
+        let stalled = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&stalled, 0, true), HangStep::None);
+        assert_eq!(watch.step(&stalled, MIDI_STALL_CYCLES, true), HangStep::Trip);
+        watch = MidiHangWatch::default();
+        assert!(!watch.refusing());
+    }
+
+    fn look(now: u64, flow: FlowState, may_park: bool, rx_off: bool, outbox_empty: bool) -> ParkLook {
+        ParkLook { now, flow, may_park, rx_off, drained: outbox_empty }
+    }
+
+    /// A flow queued behind a MIDI clock parks the clock once, and only that.
+    #[test]
+    fn a_queued_flow_on_a_midi_clock_parks_once() {
+        let mut park = ClockPark::default();
+        let queued = look(10, FlowState::Queued, true, false, false);
+        assert_eq!(park.edge(queued), ParkEdge::Park);
+        assert!(park.keeps_clock_parked(true));
+        assert_eq!(park.edge(queued), ParkEdge::None, "already parked");
+    }
+
+    /// With an unknown layout (the relay not first) nothing is parked: the flow runs as before.
+    #[test]
+    fn an_unknown_layout_is_never_parked() {
+        let mut park = ClockPark::default();
+        assert_eq!(park.edge(look(10, FlowState::Queued, false, false, false)), ParkEdge::None);
+        assert!(!park.keeps_clock_parked(true));
+    }
+
+    /// A running flow, an idle queue or an internal clock parks nothing.
+    #[test]
+    fn a_running_flow_an_empty_queue_or_an_internal_clock_parks_nothing() {
+        let mut park = ClockPark::default();
+        assert_eq!(park.edge(look(10, FlowState::Running, true, false, false)), ParkEdge::None, "running");
+        assert_eq!(park.edge(look(10, FlowState::Idle, true, false, false)), ParkEdge::None, "no flow");
+        assert_eq!(park.edge(look(10, FlowState::Queued, false, false, false)), ParkEdge::None, "internal clock");
+        assert!(!park.parked);
+    }
+
+    /// A parked flow starts once the receiver is off the port and the outbox has drained, or at the timeout.
+    #[test]
+    fn a_parked_flow_waits_for_the_receiver_and_the_outbox_or_the_timeout() {
+        let mut park = ClockPark::default();
+        assert_eq!(park.edge(look(0, FlowState::Queued, true, false, false)), ParkEdge::Park);
+        assert!(!park.flow_may_start(look(1, FlowState::Queued, true, false, true)), "receiver still on the port");
+        assert!(!park.flow_may_start(look(1, FlowState::Queued, true, true, false)), "outbox not drained");
+        assert!(park.flow_may_start(look(1, FlowState::Queued, true, true, true)), "receiver off and drained");
+        assert!(park.flow_may_start(look(PARK_TIMEOUT_CYCLES, FlowState::Queued, true, false, false)), "timeout");
+        assert!(park.flow_may_start(look(1, FlowState::Running, true, false, false)), "running: never held");
+    }
+
+    /// The park ends when the queue empties, whether the flow finished or failed (both leave nothing queued).
+    #[test]
+    fn the_park_ends_when_the_queue_empties() {
+        let mut park = ClockPark::default();
+        assert_eq!(park.edge(look(0, FlowState::Queued, true, false, false)), ParkEdge::Park);
+        assert_eq!(park.edge(look(5, FlowState::Running, true, false, false)), ParkEdge::None, "the flow runs");
+        assert!(park.keeps_clock_parked(true), "held while the flow runs");
+        assert_eq!(park.edge(look(9, FlowState::Idle, true, true, true)), ParkEdge::Unpark, "the queue emptied");
+        assert!(!park.keeps_clock_parked(false));
+        assert_eq!(park.edge(look(10, FlowState::Idle, true, true, true)), ParkEdge::None);
+    }
+
+    /// A setup burst while a flow has the clock parked keeps the clock internal; otherwise it sends the
+    /// host's clock.
+    #[test]
+    fn a_setup_burst_during_a_park_keeps_the_clock_internal() {
+        let mut park = ClockPark::default();
+        assert!(burst_clock(true, &park, false), "no park: the host's clock");
+        assert_eq!(park.edge(look(0, FlowState::Queued, true, false, false)), ParkEdge::Park);
+        assert!(!burst_clock(true, &park, true), "parked and busy: internal");
+        assert_eq!(park.edge(look(1, FlowState::Idle, true, true, true)), ParkEdge::Unpark);
+        assert!(burst_clock(true, &park, false), "unparked: the host's clock again");
+    }
+
+    /// A stall of a quarter second with entries pending refuses captures at once, without a trip.
+    #[test]
+    fn a_short_stall_refuses_captures_without_a_trip() {
+        let mut watch = watch_after_a_dt1();
+        let healthy = midi_watch_ram(false, 0, true);
+        assert_eq!(watch.step(&healthy, 0, true), HangStep::None);
+        assert_eq!(watch.step(&healthy, MIDI_REFUSE_CYCLES - 1, true), HangStep::None);
+        assert!(!watch.refusing(), "not yet");
+        assert_eq!(watch.step(&healthy, MIDI_REFUSE_CYCLES, true), HangStep::None);
+        assert!(watch.refusing(), "refused at a quarter second");
+        assert_eq!(watch.step(&healthy, 5 * MIDI_STALL_CYCLES, true), HangStep::None, "no trip without the shape");
+        assert!(watch.refusing());
+    }
+
+    /// The refusal lifts as soon as the read position moves, and a trip follows the stall time as before.
+    #[test]
+    fn the_short_refusal_lifts_on_movement_and_the_trip_keeps_its_time() {
+        let mut watch = watch_after_a_dt1();
+        let stalled = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&stalled, 0, true), HangStep::None);
+        assert_eq!(watch.step(&stalled, MIDI_REFUSE_CYCLES, true), HangStep::None);
+        assert!(watch.refusing());
+        let moved = midi_watch_ram(true, 1, true);
+        assert_eq!(watch.step(&moved, MIDI_REFUSE_CYCLES + 1, true), HangStep::None);
+        assert!(!watch.refusing(), "lifted by the move");
+        let again = MIDI_REFUSE_CYCLES + 2;
+        assert_eq!(watch.step(&stalled, again, true), HangStep::None, "a new stall starts");
+        assert!(!watch.refusing(), "not yet refused");
+        watch.clock_dt1_at = Some(again);
+        assert_eq!(watch.step(&stalled, again + MIDI_REFUSE_CYCLES, true), HangStep::None);
+        assert!(watch.refusing(), "refused again after a quarter second");
+        assert_eq!(watch.step(&stalled, again + MIDI_STALL_CYCLES, true), HangStep::Trip);
+    }
+
+    /// A `SysEx` being read (its body waits for the marker) is no stall.
+    #[test]
+    fn a_sysex_in_progress_is_no_stall() {
+        let mut watch = watch_after_a_dt1();
+        let mut ram = midi_watch_ram(false, 0, true);
+        crate::synth_state::set_midi_ring_sysex(&mut ram, true);
+        assert_eq!(watch.step(&ram, 0, true), HangStep::None);
+        assert_eq!(watch.step(&ram, 2 * MIDI_REFUSE_CYCLES, true), HangStep::None);
+        assert!(!watch.refusing());
+        // Past a second the SysEx is no longer waited for: a ring wedged on a truncated SysEx is refused.
+        assert_eq!(watch.step(&ram, SYSEX_REFUSE_CYCLES, true), HangStep::None);
+        assert!(watch.refusing(), "refused once the SysEx has been waited for a second");
+    }
+
+    /// A watch with a clock-source `DT1` pushed at cycle 0, before the stalls the tests make.
+    fn watch_after_a_dt1() -> MidiHangWatch {
+        MidiHangWatch { clock_dt1_at: Some(0), ..MidiHangWatch::default() }
+    }
+
+    /// A healthy synth on its internal clock leaves the list in the hang's unsubscribed shape, but no
+    /// clock-source `DT1` was pushed since the ring last moved: the stall is no hang, so nothing trips,
+    /// relinks or drains.
+    #[test]
+    fn a_stall_without_a_clock_dt1_since_the_ring_moved_is_no_hang() {
+        let mut ram = midi_watch_ram(true, 0, true);
+        let mut watch = MidiHangWatch::default();
+        assert_eq!(watch.step(&ram, 0, true), HangStep::None);
+        assert_eq!(watch.step(&ram, 3 * MIDI_STALL_CYCLES, true), HangStep::None, "no trip");
+        assert!(!watch.tripped, "not tripped");
+        let before = ram.clone();
+        assert_eq!(watch.rescue(&mut ram, 3 * MIDI_STALL_CYCLES, true), RescueStep::None);
+        assert_eq!(ram, before, "RAM untouched");
+    }
+
+    /// A clock-source `DT1` pushed after the ring last moved makes the same stall a hang: it trips.
+    #[test]
+    fn a_clock_dt1_pushed_during_the_stall_trips_the_hang() {
+        let ram = midi_watch_ram(true, 0, true);
+        let mut watch = MidiHangWatch::default();
+        assert_eq!(watch.step(&ram, 0, true), HangStep::None);
+        watch.clock_dt1_at = Some(1);
+        assert_eq!(watch.step(&ram, MIDI_STALL_CYCLES + 1, true), HangStep::Trip, "the DT1 is 3 s old");
+    }
+
+    /// A hang that leaves the `SysEx` byte set trips on the list's shape alone, with a clock `DT1` pushed.
+    #[test]
+    fn a_hang_with_the_sysex_byte_set_trips_on_the_list_shape() {
+        let mut ram = midi_watch_ram(true, 0, true);
+        crate::synth_state::set_midi_ring_sysex(&mut ram, true);
+        let mut watch = MidiHangWatch::default();
+        assert_eq!(watch.step(&ram, 0, true), HangStep::None);
+        watch.clock_dt1_at = Some(1);
+        assert_eq!(watch.step(&ram, MIDI_STALL_CYCLES + 1, true), HangStep::Trip, "the DT1 is 3 s old");
+    }
+
+    /// A clock `DT1` pushed into a stall that is already three seconds long is not a hang at once: the DT1
+    /// must stand unread for the stall time too, and then the watch trips.
+    #[test]
+    fn a_dt1_pushed_into_a_long_stall_trips_only_once_it_has_stood_unread() {
+        let ram = midi_watch_ram(true, 0, true);
+        let mut watch = MidiHangWatch::default();
+        assert_eq!(watch.step(&ram, 0, true), HangStep::None);
+        let pushed = 3 * MIDI_STALL_CYCLES;
+        watch.clock_dt1_at = Some(pushed);
+        assert_eq!(watch.step(&ram, pushed, true), HangStep::None, "the DT1 is new");
+        assert_eq!(watch.step(&ram, pushed + MIDI_STALL_CYCLES - 1, true), HangStep::None, "not yet 3 s unread");
+        assert_eq!(watch.step(&ram, pushed + MIDI_STALL_CYCLES, true), HangStep::Trip, "3 s unread");
+    }
+
+    /// The `DT1`'s own read can move the ring just before its broadcast hangs: a `DT1` pushed up to
+    /// `DT1_SLACK_CYCLES` before the last move counts, so a stall after it trips.
+    #[test]
+    fn a_dt1_read_as_the_last_move_trips_a_later_stall() {
+        let mut watch = MidiHangWatch::default();
+        let first = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&first, 0, true), HangStep::None);
+        watch.clock_dt1_at = Some(0);
+        let moved = midi_watch_ram(true, 1, true);
+        assert_eq!(watch.step(&moved, 1, true), HangStep::None, "the DT1's read moves the ring");
+        assert_eq!(watch.step(&moved, 1 + MIDI_STALL_CYCLES, true), HangStep::Trip, "3 s stall after the read");
+    }
+
+    /// A `DT1` pushed a fifth of a second before the ring's last move is outside the slack: no trip.
+    #[test]
+    fn a_dt1_a_fifth_of_a_second_before_the_last_move_does_not_trip() {
+        let mut watch = MidiHangWatch::default();
+        let first = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&first, 0, true), HangStep::None);
+        watch.clock_dt1_at = Some(0);
+        let moved = midi_watch_ram(true, 1, true);
+        assert_eq!(watch.step(&moved, CPU_HZ / 5, true), HangStep::None, "the ring moves a fifth of a second later");
+        assert_eq!(watch.step(&moved, CPU_HZ / 5 + MIDI_STALL_CYCLES, true), HangStep::None, "no trip");
+        assert!(!watch.tripped);
+    }
+
+    /// A `DT1` pushed a second before the ring's last move is no cause of the hang: no trip.
+    #[test]
+    fn a_dt1_a_second_before_the_last_move_does_not_trip() {
+        let mut watch = MidiHangWatch::default();
+        let first = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&first, 0, true), HangStep::None);
+        watch.clock_dt1_at = Some(0);
+        let moved = midi_watch_ram(true, 1, true);
+        assert_eq!(watch.step(&moved, CPU_HZ, true), HangStep::None, "the ring moves a second later");
+        assert_eq!(watch.step(&moved, CPU_HZ + MIDI_STALL_CYCLES, true), HangStep::None, "no trip");
+        assert!(!watch.tripped);
+    }
+
+    /// A clock `DT1` the ring has since read past is no hang cause: a later stall trips only once a new
+    /// `DT1` is pushed after the ring's last move.
+    #[test]
+    fn a_dt1_before_a_ring_move_does_not_trip_a_later_stall() {
+        let mut watch = MidiHangWatch::default();
+        let first = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&first, 0, true), HangStep::None);
+        watch.clock_dt1_at = Some(1);
+        // The ring moves well after the DT1 (more than the slack): the DT1 was read before that move.
+        let moved_at = 1 + DT1_SLACK_CYCLES + 1;
+        let moved = midi_watch_ram(true, 1, true);
+        assert_eq!(watch.step(&moved, moved_at, true), HangStep::None, "the ring moves");
+        assert_eq!(watch.step(&moved, moved_at + MIDI_STALL_CYCLES, true), HangStep::None, "no DT1 since the move");
+        assert!(!watch.tripped, "not tripped");
+        watch.clock_dt1_at = Some(moved_at + MIDI_STALL_CYCLES + 1);
+        assert_eq!(
+            watch.step(&moved, moved_at + 2 * MIDI_STALL_CYCLES + 1, true),
+            HangStep::Trip,
+            "a DT1 since the move, 3 s old"
+        );
+    }
+
+    /// Pumping a clock-source `DT1` into the guest records the cycle it was pushed at.
+    #[test]
+    fn pumping_a_clock_dt1_records_its_cycle() {
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        let mut card = CardSync::new(CardMode::VSynth);
+        let shared = Shared::new(0, 4096);
+        card.outbox.push(crate::controllers::clock_source_message(false));
+        m.cycles = 42;
+        card.pump(&mut m, &shared);
+        assert_eq!(card.clock_dt1_at, Some(42));
+    }
+
+    /// Tripped on a hang with entries pending, with the given input state at the trip pass.
+    fn tripped_watch(ram: &mut [u8]) -> (MidiHangWatch, u64) {
+        synth_state::set_midi_ring(ram, 3, true);
+        let mut watch = watch_after_a_dt1();
+        assert_eq!(watch.step(ram, 0, true), HangStep::None);
+        let trip = MIDI_STALL_CYCLES;
+        assert_eq!(watch.step(ram, trip, true), HangStep::Trip);
+        (watch, trip)
+    }
+
+    /// Idle at the trip: the backlog is drained and the receiver relinked in one pass.
+    #[test]
+    fn idle_at_the_trip_drains_and_relinks_in_one_call() {
+        let mut ram = synth_state::hung_midi_ram();
+        let (mut watch, trip) = tripped_watch(&mut ram);
+        assert_eq!(watch.rescue(&mut ram, trip, true), RescueStep::Drained);
+        let ring = synth_state::midi_ring(&ram).expect("the ring is known");
+        assert_eq!(ring.read, ring.write, "the backlog is dropped");
+        assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(true), "the receiver is relinked");
+        assert_eq!(watch.held, Some(ring.write), "held at the drained position");
+        assert_eq!(watch.rescue(&mut ram, trip + 1, true), RescueStep::None, "nothing is left to do");
+    }
+
+    /// Busy at the trip: nothing is touched until the input is idle, and the hang stays refused.
+    #[test]
+    fn busy_at_the_trip_leaves_the_hang_untouched_until_idle() {
+        let mut ram = synth_state::hung_midi_ram();
+        let (mut watch, trip) = tripped_watch(&mut ram);
+        let before = ram.clone();
+        assert_eq!(watch.rescue(&mut ram, trip, false), RescueStep::None);
+        assert_eq!(ram, before, "no drain, no relink");
+        assert!(watch.refusing(), "captures stay refused");
+        assert_eq!(watch.rescue(&mut ram, trip + 1, true), RescueStep::Drained, "drained once idle");
+        assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(true));
+    }
+
+    /// Still busy after `DRAIN_WAIT`: the receiver is relinked without a drain, the backlog left unread.
+    #[test]
+    fn still_busy_after_two_seconds_relinks_without_a_drain() {
+        let mut ram = synth_state::hung_midi_ram();
+        let (mut watch, trip) = tripped_watch(&mut ram);
+        let read_before = synth_state::midi_ring(&ram).expect("the ring is known").read;
+        assert_eq!(watch.rescue(&mut ram, trip + DRAIN_WAIT - 1, false), RescueStep::None);
+        assert_eq!(watch.rescue(&mut ram, trip + DRAIN_WAIT, false), RescueStep::Relinked);
+        assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(true), "relinked");
+        assert_eq!(synth_state::midi_ring(&ram).expect("the ring is known").read, read_before, "not drained");
+    }
+
+    /// Resuming after a drain re-sends the kept controller setup and resets every channel's CC 123.
+    #[test]
+    fn resuming_after_a_drain_resends_the_kept_setup_and_resets_the_channels() {
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        let mut card = CardSync::new(CardMode::VSynth);
+        card.outbox.push(vec![0xF0, 1, 0xF7]);
+        card.keep = vec![vec![0xB0, 0x10, 0x01]];
+        resume_after_drain(&mut m, &mut card);
+        assert!(card.keep.contains(&vec![0xB0, 0x10, 0x01]), "the kept setup stays");
+        assert!(card.outbox.contains(&[0xB0, 0x10, 0x01]), "and is sent again");
+        for ch in 0..16u8 {
+            assert!(card.outbox.contains(&[0xB0 | ch, 123, 0]), "CC 123 on channel {ch}");
+        }
+    }
+
+    /// A look that has not answered in ten seconds of wall time is dropped, and the state is left as
+    /// it is (as an unreadable one would be).
+    #[test]
+    fn the_restore_peek_gives_up_after_ten_seconds() {
+        let (tx, rx) = mpsc::channel::<Restored>();
+        let t0 = Instant::now();
+        let mut peek = RestorePeek {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            handle: None,
+            started: t0,
+            gave_up_after: None,
+        };
+        assert_eq!(peek.poll_at(t0 + Duration::from_secs(9)), None);
+        assert_eq!(peek.poll_at(t0 + Duration::from_secs(10)), Some(Restored::Elsewhere));
+        assert_eq!(peek.gave_up_after, Some(Duration::from_secs(10)));
+        drop(tx);
+    }
+
+    /// A look whose thread never answers is given up without waiting for the thread: the worker
+    /// keeps the handle for its exit, and captures stop being held busy for the look.
+    #[test]
+    fn a_look_that_never_answers_is_abandoned_without_blocking() {
+        let (release, released) = mpsc::channel::<()>();
+        let (_answers, rx) = mpsc::channel::<Restored>();
+        let t0 = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let _ = released.recv();
+        });
+        let mut peek = Some(RestorePeek {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            handle: Some(handle),
+            started: t0,
+            gave_up_after: None,
+        });
+        assert!(flow_or_peek_busy(false, peek.as_ref()), "a look in progress holds captures");
+        let mut abandoned = Vec::new();
+        let begun = Instant::now();
+        assert_eq!(settle_peek(&mut peek, t0 + PEEK_GIVE_UP, &mut abandoned), Some(Restored::Elsewhere));
+        assert!(begun.elapsed() < Duration::from_millis(100), "the worker does not wait for the thread");
+        assert!(peek.is_none(), "the look is gone");
+        assert!(!flow_or_peek_busy(false, peek.as_ref()), "captures and preset reads are answered again");
+        assert_eq!(abandoned.len(), 1, "its thread is kept for the worker's exit");
+        assert_eq!(abandoned[0].0, Duration::from_secs(10), "the measured time it ran");
+        release.send(()).ok();
+        for (_, handle) in abandoned {
+            let _ = handle.join();
+        }
+    }
+
+    /// The threads of given-up looks are joined when the stack unwinds too, not only at a normal exit.
+    #[test]
+    fn abandoned_looks_are_joined_as_the_worker_unwinds() {
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut looks = AbandonedLooks::default();
+            looks.0.push((Duration::ZERO, std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                flag.store(true, Ordering::Relaxed);
+            })));
+            panic!("the worker unwinds");
+        }));
+        assert!(unwound.is_err());
+        assert!(done.load(Ordering::Relaxed), "the abandoned thread finished before the unwind went on");
+    }
+
+    /// A relink without a drain (the backlog left unread) also sends CC 123 on every channel, so a note
+    /// whose note-off was lost when the ring was full cannot stick.
+    #[test]
+    fn a_relink_without_a_drain_sends_all_notes_off() {
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        m.board.xt_ram = synth_state::hung_midi_ram();
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 3, true);
+        let mut card = CardSync::new(CardMode::VSynth);
+        card.clock_dt1_at = Some(0);
+        card.reply_until = u64::MAX;
+        let shared = Shared::new(0, 4096);
+        let mut guard = MidiGuard::default();
+        m.cycles = 0;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        m.cycles = MIDI_STALL_CYCLES;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        assert!(guard.hang.tripped, "tripped");
+        m.cycles = MIDI_STALL_CYCLES + DRAIN_WAIT;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        assert_eq!(synth_state::clock_rx_subscribed(&m.board.xt_ram), Some(true), "relinked without a drain");
+        for ch in 0..16u8 {
+            assert!(card.outbox.contains(&[0xB0 | ch, 123, 0]), "CC 123 on channel {ch}");
+        }
+    }
+
+    /// A flow that ends unparks the clock at the top of the next pass, so a flow queued in that pass
+    /// (or the one after) is parked again with a fresh timer, not started on the stale one.
+    #[test]
+    fn a_flow_queued_after_an_unpark_is_parked_again_with_a_fresh_timer() {
+        let mut park = ClockPark::default();
+        assert_eq!(park.edge(look(0, FlowState::Queued, true, false, false)), ParkEdge::Park);
+        let long = PARK_TIMEOUT_CYCLES * 3;
+        assert_eq!(park.edge(look(long, FlowState::Running, true, false, false)), ParkEdge::None);
+        assert_eq!(park.unpark_if_idle(look(long + 1, FlowState::Idle, true, false, false)), ParkEdge::Unpark);
+        assert_eq!(park.edge(look(long + 1, FlowState::Queued, true, false, false)), ParkEdge::Park, "parked again");
+        assert!(!park.flow_may_start(look(long + 1, FlowState::Queued, true, false, false)), "waits for the receiver");
+        assert!(park.flow_may_start(look(long + 1 + PARK_TIMEOUT_CYCLES, FlowState::Queued, true, false, false)));
+    }
+
+    /// A stall with the gate shut for a load is refused at once, and never tripped while the gate is shut.
+    #[test]
+    fn a_stall_with_the_gate_shut_is_refused_but_not_tripped() {
+        let ram = midi_watch_ram(true, 0, true);
+        let mut watch = watch_after_a_dt1();
+        assert_eq!(watch.step(&ram, 0, false), HangStep::None);
+        assert_eq!(watch.step(&ram, MIDI_REFUSE_CYCLES, false), HangStep::None);
+        assert!(watch.refusing(), "refused while the gate is shut");
+        assert_eq!(watch.step(&ram, 10 * MIDI_STALL_CYCLES, false), HangStep::None);
+        assert!(!watch.tripped, "no trip while the gate is shut");
+    }
+
+    /// A parked flow starts only once the guest MIDI ring is empty as well as the outbox (the receiver
+    /// is off the port): unread entries in the ring hold it, and it starts when they are read.
+    #[test]
+    fn a_parked_flow_waits_for_the_guest_midi_ring_to_empty() {
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        m.board.xt_ram = synth_state::midi_ram(&[synth_state::MIDI_RELAY_NODE_VA]);
+        let mut card = CardSync::new(CardMode::VSynth);
+        let shared = Shared::new(0, 4096);
+        let mut guard = MidiGuard { clock_sent: Some(true), ..MidiGuard::default() };
+        let mut flows = FlowRunner::new();
+        flows.submit_leave_restored(Restored::OnDisk);
+        guard.park(&mut m, &mut card, &shared, &flows);
+        assert!(guard.park.parked);
+        let mut at = 0;
+        while !card.outbox.is_empty() {
+            at += 1 << 40;
+            card.outbox.due(at);
+        }
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 3, true);
+        assert!(!guard.may_start(&m, &card, &flows), "the outbox is empty but the ring is not");
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 4, false);
+        assert!(guard.may_start(&m, &card, &flows), "the ring is read");
+    }
+
+    /// A flow queued while the list is the relay alone and the clock-1 DT1 is still queued (right after
+    /// an unpark) is parked, through the same `MidiGuard::park` that `play` calls.
+    #[test]
+    fn a_flow_queued_on_the_relay_alone_right_after_an_unpark_is_parked() {
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        m.board.xt_ram = synth_state::midi_ram(&[synth_state::MIDI_RELAY_NODE_VA]);
+        let mut card = CardSync::new(CardMode::VSynth);
+        let shared = Shared::new(0, 4096);
+        let mut guard = MidiGuard { clock_sent: Some(true), ..MidiGuard::default() };
+        let mut flows = FlowRunner::new();
+        flows.submit_leave_restored(Restored::OnDisk);
+        guard.park(&mut m, &mut card, &shared, &flows);
+        assert!(guard.park.parked, "parked although the receiver is not yet on the port");
+        assert_eq!(guard.clock_sent, Some(false), "the internal clock is queued");
+    }
+
+    /// The play loop's rotation of the MIDI-in head waits while the guest's MIDI ring holds entries, and
+    /// runs once it reads empty.
+    #[test]
+    fn the_loop_rotates_the_midi_head_only_once_the_guest_ring_is_read_empty() {
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        let shared = Shared::new(0, 4096);
+        let flows = FlowRunner::new();
+        let mut card = CardSync::new(CardMode::VSynth);
+        let mut guard = MidiGuard::default();
+        let receiver_first = [synth_state::CLOCK_RX_NODE_VA, synth_state::MIDI_RELAY_NODE_VA];
+        m.board.xt_ram = synth_state::midi_ram(&receiver_first);
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 3, true);
+        guard.settle(&mut m, &mut card, &flows, &shared, false, true);
+        assert!(!synth_state::midi_relay_head(&m.board.xt_ram), "entries queued: the head is left alone");
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 4, false);
+        guard.settle(&mut m, &mut card, &flows, &shared, false, true);
+        assert!(synth_state::midi_relay_head(&m.board.xt_ram), "read empty: the relay goes back to the head");
+    }
+
+    /// Past the drain deadline the receiver is relinked even while a `SysEx` arrives: only the list's shape
+    /// is needed for that.
+    #[test]
+    fn the_deadline_relink_ignores_a_sysex_arriving_at_that_moment() {
+        let mut ram = synth_state::hung_midi_ram();
+        let (mut watch, trip) = tripped_watch(&mut ram);
+        synth_state::set_midi_ring_sysex(&mut ram, true);
+        assert_eq!(watch.rescue(&mut ram, trip + DRAIN_WAIT, false), RescueStep::Relinked);
+        assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(true), "relinked");
+    }
+
+    /// The list breaking while the rescue waits for an idle input leaves the ring untouched: nothing is
+    /// drained without the relink, the rescue retries for `RELINK_RETRY`, then fails.
+    #[test]
+    fn a_list_broken_while_waiting_for_idle_is_not_drained() {
+        let mut ram = synth_state::hung_midi_ram();
+        let (mut watch, trip) = tripped_watch(&mut ram);
+        synth_state::unlink_midi_list(&mut ram);
+        let before = ram.clone();
+        assert_eq!(watch.rescue(&mut ram, trip, true), RescueStep::None, "no drain on a broken list");
+        assert_eq!(ram, before, "the ring is untouched");
+        assert_eq!(watch.rescue(&mut ram, trip + DRAIN_WAIT, true), RescueStep::None, "retried");
+        assert_eq!(ram, before, "still untouched");
+        assert_eq!(watch.rescue(&mut ram, trip + DRAIN_WAIT + RELINK_RETRY, true), RescueStep::Failed);
+        assert!(watch.refusing(), "captures stay refused");
+        assert_eq!(ram, before, "never drained");
+    }
+
+    /// A list that is no longer the hang's shape at the deadline is retried for `RELINK_RETRY`, then the
+    /// rescue fails; captures stay refused throughout.
+    #[test]
+    fn a_broken_list_at_the_deadline_is_retried_then_the_rescue_fails() {
+        let mut ram = synth_state::hung_midi_ram();
+        let (mut watch, trip) = tripped_watch(&mut ram);
+        synth_state::unlink_midi_list(&mut ram);
+        let deadline = trip + DRAIN_WAIT;
+        assert_eq!(watch.rescue(&mut ram, deadline, false), RescueStep::None, "retried");
+        assert_eq!(watch.rescue(&mut ram, deadline + RELINK_RETRY - 1, false), RescueStep::None, "still retried");
+        assert!(watch.refusing(), "captures stay refused");
+        assert_eq!(watch.rescue(&mut ram, deadline + RELINK_RETRY, false), RescueStep::Failed);
+        assert!(watch.failed, "no further rescue");
+        assert!(watch.refusing(), "captures stay refused after the failure");
+        assert_eq!(watch.rescue(&mut ram, deadline + RELINK_RETRY + 1, true), RescueStep::None);
+    }
+
+    /// A shut gate clears the open time on every pass, even one that returns early (no ring to read).
+    #[test]
+    fn a_shut_gate_clears_the_open_time_even_on_a_pass_without_a_ring() {
+        let mut watch = watch_after_a_dt1();
+        let open = midi_watch_ram(false, 0, true);
+        assert_eq!(watch.step(&open, 0, true), HangStep::None);
+        assert_eq!(watch.gate_open_since, Some(0));
+        let no_ring = vec![0u8; 0x20000];
+        assert_eq!(watch.step(&no_ring, 1, false), HangStep::None);
+        assert_eq!(watch.gate_open_since, None, "the gate shut: no open time survives");
     }
 }

@@ -32,6 +32,11 @@ Each release's notes. The section of a version also goes into its GitHub release
 - `.p00` patches load as the synth saved them.
 - An instance saved during a sample, preset or project load no longer reopens silent.
 - A DAW project saved after a patch change reopens on that patch, and saving never causes a dropout.
+- The selected patch and its edits are saved with the project while the synth plays.
+- While the host transport runs, the full synth state is saved only at BUFFER Normal with host blocks up to 1,024 frames, and otherwise once the transport stops.
+- A note played during a save sounds on time.
+- The synth no longer stops answering MIDI when the DAW tempo appears or goes away.
+- A project saved while the synth had stopped answering MIDI opens playing again.
 - Notes sound at the latency the plugin reports, also after dropouts and at host rates other than 44.1 kHz.
 - Loads and the synth's panel keep working while the computer can't keep up with the audio.
 

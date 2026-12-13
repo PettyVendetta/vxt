@@ -25,6 +25,7 @@ pub mod native_ui;
 /// The audio-callback timing log (`perf.log`): profiling builds only.
 #[cfg(feature = "profiling")]
 mod perf;
+mod preset;
 mod settings;
 mod skin;
 mod state;
@@ -206,6 +207,10 @@ pub struct VxtParams {
     /// The emulator's state as a delta against the cached boot snapshot (base64). See `state`.
     #[persist = "machine-state"]
     pub machine_state: state::MachineState,
+    /// The selected patch, its edit buffer and the changed user slots, read after each change even
+    /// while the synth plays (base64; empty for none). See `preset`.
+    #[persist = "preset"]
+    pub preset: preset::PresetField,
     /// The user's patches and imported sample files, independent of the emulator version (base64;
     /// empty for none). See `work_copy`.
     #[persist = "work-copy"]
@@ -271,6 +276,7 @@ impl VxtEmulator {
                     EguiState::from_size(width, height)
                 },
                 machine_state: state::MachineState::new(Arc::clone(&hub)),
+                preset: preset::PresetField::new(Arc::clone(&hub)),
                 work_copy: work_copy::WorkCopyField::new(Arc::clone(&hub)),
                 settings: global,
             }),
@@ -315,7 +321,9 @@ impl VxtEmulator {
     /// XT should take its tempo from them. With DAW SYNC off, or a host that reports no tempo, the
     /// XT keeps its own clock and a running receiver is stopped. Also tells the refresher that a
     /// block of `samples` came at `at` (the processed audio its playing windows count) and whether
-    /// the host plays: no state is captured while it does.
+    /// the host plays: a playing transport holds no capture back, but a capture then does not raise
+    /// the engine's pre-buffer (see `SavedState::boost_hold`), and the work copy's read-back waits
+    /// for it.
     #[allow(clippy::cast_possible_truncation, reason = "a block is far below 2^32 frames")]
     fn prepare_clock(&mut self, transport: &Transport, samples: usize, at: std::time::Instant) {
         self.hub.saved.note_block(transport.playing, samples, self.sample_rate, at);
@@ -530,6 +538,7 @@ impl Plugin for VxtEmulator {
         clippy::cast_sign_loss,
         reason = "a host event time is a non-negative sample offset"
     )]
+    #[allow(clippy::too_many_lines, reason = "the host's block callback runs its steps in one order; splitting it would hide that order")]
     fn process(
         &mut self,
         buffer: &mut Buffer,
@@ -552,6 +561,12 @@ impl Plugin for VxtEmulator {
         // start of this block. Nothing is dropped here: the relay keeps what the engine refuses.
         let to_engine = ENGINE_RATE / self.sample_rate;
         self.prepare_clock(context.transport(), buffer.samples(), t0);
+        // The pre-buffer stays back while the transport plays or external input is in use (see
+        // `SavedState::boost_hold`): the engine then raises none for a capture, even one already waiting.
+        let held = self.hub.saved.boost_hold().is_some();
+        if let Some(a) = self.audio.as_ref() {
+            a.set_boost_held(held);
+        }
         let mut clock_sent = 0;
         #[cfg(feature = "profiling")]
         let mut events = 0u64;
@@ -584,9 +599,15 @@ impl Plugin for VxtEmulator {
             self.relay.push(0, bytes, 3);
         }
         if let Some(a) = self.audio.as_mut() {
+            // A note while a state capture's pre-buffer is queued, or a held pre-buffer (see above): the
+            // engine drops the pre-buffer now, so the note is stamped at the normal fill and heard on time.
+            if wants_skip(self.relay.has_note_on(), held) {
+                a.skip_boost(held);
+            }
             // Taken before the flush and the render of this block; it advances the resampler's
-            // stamp state, so it runs once per block.
-            let lead = self.resampler.as_mut().map_or(0, |r| r.stamp_lead(a.consumed()));
+            // stamp state, so it runs once per block. Skipped frames were never heard, so they are
+            // left out: passing `consumed()` would add each skip to the lead for good.
+            let lead = self.resampler.as_mut().map_or(0, |r| r.stamp_lead(a.consumed() - a.skipped()));
             self.relay.flush(a, lead);
         }
 
@@ -601,10 +622,19 @@ impl Plugin for VxtEmulator {
             && let Some(a) = self.audio.as_mut()
             && let [in_l, in_r] = buffer.as_slice()
         {
+            // The loudest level fed, for a capture's pre-buffer: input in use holds it back (see
+            // `SavedState::boost_hold`). A NaN counts as in use.
+            let mut peak = 0.0f32;
             for i in 0..n {
                 let g = gain::to_gain(self.params.input_gain.smoothed.next());
                 self.in_scratch[i] = [in_l[i] * g, in_r[i] * g];
+                for level in self.in_scratch[i].map(f32::abs) {
+                    if level.is_nan() || level > peak {
+                        peak = level;
+                    }
+                }
             }
+            self.hub.saved.note_input(peak);
             match self.in_resampler.as_mut() {
                 Some(r) => r.push(a, &self.in_scratch[..n]),
                 None => {
@@ -684,10 +714,26 @@ nih_export_vst3!(VxtEmulator);
 #[cfg(target_os = "macos")]
 clap_wrapper::export_auv2!();
 
+/// Whether a block acknowledges the engine's pre-buffer (`AudioPort::skip_boost`): when a note-on
+/// came in it, or the pre-buffer is held back (the transport plays or input is in use), so a queued
+/// boost is dropped at once and the clock and notes are stamped at the unboosted fill.
+fn wants_skip(note_on: bool, held: bool) -> bool {
+    note_on || held
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use nih_plug::params::persist::PersistentField;
+
+    /// A block skips the boost when a note-on came in it or the pre-buffer is held back.
+    #[test]
+    fn a_noted_or_held_block_skips_the_boost() {
+        assert!(wants_skip(true, false), "a note-on");
+        assert!(wants_skip(false, true), "the pre-buffer held");
+        assert!(wants_skip(true, true));
+        assert!(!wants_skip(false, false), "neither");
+    }
 
     /// A size left behind by an older build (760 x 700, or the framed 720 x 606) is replaced by the
     /// default size.

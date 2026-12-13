@@ -38,6 +38,7 @@ use vxt_engine::{
 use crate::config;
 use crate::state::Change;
 use crate::helpers::Helpers;
+use crate::preset::PresetState;
 use crate::state::SavedState;
 use crate::work_copy::{SampleStore, WorkCopyState};
 
@@ -101,6 +102,8 @@ pub(crate) enum Owner {
     Editor,
     /// The hub's own work on the work copy, run by the refresher: the rebuild, the read-back.
     Hub,
+    /// The preset apply, run by the refresher (see `preset`).
+    Preset,
 }
 
 /// The answers of one kind (flows, or disk requests) of the engine of `generation`, by sender:
@@ -111,11 +114,18 @@ struct Routed<T> {
     owners: VecDeque<Owner>,
     editor: VecDeque<T>,
     hub: VecDeque<T>,
+    preset: VecDeque<T>,
 }
 
 impl<T> Default for Routed<T> {
     fn default() -> Self {
-        Self { generation: 0, owners: VecDeque::new(), editor: VecDeque::new(), hub: VecDeque::new() }
+        Self {
+            generation: 0,
+            owners: VecDeque::new(),
+            editor: VecDeque::new(),
+            hub: VecDeque::new(),
+            preset: VecDeque::new(),
+        }
     }
 }
 
@@ -146,6 +156,7 @@ impl<T> Routed<T> {
         match self.owners.pop_front() {
             Some(Owner::Editor) => self.editor.push_back(answer),
             Some(Owner::Hub) => self.hub.push_back(answer),
+            Some(Owner::Preset) => self.preset.push_back(answer),
             None => {
                 if cfg!(any(debug_assertions, feature = "profiling")) {
                     log::warn!("VXT Emulator: dropped an engine answer with no request known for it");
@@ -159,6 +170,7 @@ impl<T> Routed<T> {
         match owner {
             Owner::Editor => self.editor.pop_front(),
             Owner::Hub => self.hub.pop_front(),
+            Owner::Preset => self.preset.pop_front(),
         }
     }
 }
@@ -240,6 +252,8 @@ pub struct Hub {
     /// The work copy: the sample store, the saved text, the pin, the rebuild and the read-back.
     /// See `work_copy`.
     pub(crate) work: WorkCopyState,
+    /// The preset: the selected patch and its edits, read after each change. See `preset`.
+    pub(crate) preset: PresetState,
     /// The engine's flow answers, and its disk answers, by sender (see [`Owner`]). Taken before
     /// the slot, never after it.
     flows: Mutex<Routed<FlowResult>>,
@@ -307,6 +321,7 @@ impl Hub {
                 SavedState::default()
             },
             work: WorkCopyState::default(),
+            preset: PresetState::default(),
             flows: Mutex::new(Routed::default()),
             disks: Mutex::new(Routed::default()),
             parked: AtomicBool::new(false),
@@ -679,6 +694,8 @@ impl Hub {
         self.clear_work_copy();
         // An empty delta restores as a fresh boot; the refresher takes a real one once it runs.
         self.saved.store(&[]);
+        // The preset goes with the user's work too.
+        self.preset.clear();
         #[cfg(test)]
         self.run_point("reset stored");
         self.set_package_and_card(&package, card, Start::Reset);
@@ -947,21 +964,35 @@ impl Hub {
         self.all_notes_off.swap(false, Ordering::AcqRel)
     }
 
+    /// Forget the analog values sent so far. An editor that opens again starts its panel at the
+    /// power-on values, so its first value for each channel is its position, not a move (see
+    /// [`Hub::panel_input`]).
+    pub(crate) fn forget_analog_sent(&self) {
+        for sent in &self.analog_sent {
+            sent.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// Queue an input for the front-panel model. `false` when no engine is running.
     pub fn panel_input(&self, input: PanelInput) -> bool {
         // An analog value already sent changes nothing: the editor sends them all again to each
-        // new engine. A channel's first value is a change (the editor's position, sent as it
-        // opens, may not be the machine's): at worst one capture too many, never an edit missed. A
-        // channel the panel does not have changes nothing.
-        let changed = match input {
-            PanelInput::Analog { ch, value } => self
-                .analog_sent
-                .get(usize::from(ch))
-                .is_some_and(|sent| sent.swap(u32::from(value) + 1, Ordering::Relaxed) != u32::from(value) + 1),
-            _ => true,
+        // new engine. A channel's first value is the editor's position, sent as it opens, which may
+        // not be the machine's: it is logged as a change to capture, but not as a patch input, since
+        // the user did not move anything (a preset apply is not cancelled by it). A later value that
+        // differs is a move. A channel the panel does not have changes nothing.
+        let change = match input {
+            PanelInput::Analog { ch, value } => match self.analog_sent.get(usize::from(ch)) {
+                None => None,
+                Some(sent) => match sent.swap(u32::from(value) + 1, Ordering::Relaxed) {
+                    0 => Some(Change::Other),
+                    previous if previous == u32::from(value) + 1 => None,
+                    _ => Some(Change::Edit),
+                },
+            },
+            _ => Some(Change::Edit),
         };
-        if changed {
-            self.saved.note_change(Change::Edit);
+        if let Some(change) = change {
+            self.saved.note_change(change);
         }
         self.lock_slot().engine.as_ref().is_some_and(|e| e.send_panel_input(input))
     }
@@ -1042,13 +1073,14 @@ impl Hub {
         target: Option<DiskTarget>,
         request: FlowRequest,
     ) -> Option<u64> {
-        self.saved.note_change(Change::Disk);
         let mut routed = lock(&self.flows);
         let slot = self.lock_slot();
         let generation = self.generation();
         if !routed.admit(generation, expected) {
             return None;
         }
+        // Logged once admitted: a refused flow asks the machine for nothing.
+        self.saved.note_change(Change::Disk);
         let sent = slot.engine.as_ref().is_some_and(|e| match target {
             Some(target) => e.run_flow_on(target, request),
             None => e.run_flow(request),
@@ -1180,6 +1212,12 @@ impl Hub {
     /// Lock-free: the audio thread says it.
     pub fn set_host_pull(&self, frames: usize) {
         self.host_pull.store(frames, Ordering::Relaxed);
+    }
+
+    /// The least fill the host is kept at (the BUFFER floor with its stall margin): an unboosted state
+    /// capture keeps it queued (see `AudioPort::set_fill_floor`).
+    pub fn least_fill(&self) -> usize {
+        self.buffer.floor()
     }
 
     /// Record the host's block size as a floor under the BUFFER choice (see `buffer::fill_floor`).
@@ -1315,13 +1353,13 @@ pub(crate) mod tests {
     }
 
     /// The editor sends every analog channel again to each new engine: a value already sent is no
-    /// change; a channel's first value (the editor opens, or a first move with no engine yet) and
-    /// a moved slider are.
+    /// change; a channel's first value (the editor opens, or a first move with no engine yet) is a
+    /// capture only, and a moved slider is an edit.
     #[test]
     fn an_analog_value_sent_again_is_no_change() {
         let hub = Hub::new();
         assert!(!hub.panel_input(PanelInput::Analog { ch: 3, value: 512 }), "no engine yet");
-        assert_eq!(hub.saved.changes(), Change::Edit.bit(), "a channel's first value");
+        assert_eq!(hub.saved.changes(), Change::Other.bit(), "a channel's first value is captured, not a move");
         hub.saved.begin_refresh();
         hub.panel_input(PanelInput::Analog { ch: 3, value: 512 });
         assert_eq!(hub.saved.changes(), 0, "sent again to a new engine");
@@ -1508,7 +1546,7 @@ pub(crate) mod tests {
     }
 
     /// The persisted fields of a `VxtParams` wired to `hub`, as the plugin builds them.
-    fn params_on(hub: &Arc<Hub>) -> crate::VxtParams {
+    pub(crate) fn params_on(hub: &Arc<Hub>) -> crate::VxtParams {
         crate::VxtParams {
             input_gain: crate::gain::input_param(),
             output_gain: crate::gain::output_param(),
@@ -1527,6 +1565,7 @@ pub(crate) mod tests {
             pc_card: crate::state::PcCardField::new(Arc::clone(hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(hub)),
+            preset: crate::preset::PresetField::new(Arc::clone(hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(hub)),
             settings: crate::settings::Global::default(),
         }
@@ -1623,6 +1662,19 @@ pub(crate) mod tests {
         assert!(hub.generation() > started, "the engine restarted for the restored state");
         assert_eq!(hub.lock_slot().engine_card, CardMode::Vc1, "the restored engine runs the saved card");
         hub.stop();
+    }
+
+    /// A flow the engine is not admitted for (its expected generation is gone) logs no change: the
+    /// machine was not asked for anything. An admitted flow logs its change.
+    #[test]
+    fn only_an_admitted_flow_logs_a_disk_change() {
+        let hub = Arc::new(Hub::new());
+        let disk = crate::state::Change::Disk.bit();
+        let generation = hub.generation();
+        assert!(hub.send_flow(Owner::Preset, Some(generation + 1), None, vxt_engine::flow::FlowRequest::SaveProject).is_none());
+        assert_eq!(hub.saved.changes() & disk, 0, "a refused flow logs nothing");
+        assert!(hub.send_flow(Owner::Preset, Some(generation), None, vxt_engine::flow::FlowRequest::SaveProject).is_none());
+        assert_ne!(hub.saved.changes() & disk, 0, "an admitted flow logs its change");
     }
 
     #[test]

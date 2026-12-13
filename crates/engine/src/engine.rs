@@ -245,6 +245,22 @@ pub struct Stats {
     pub underrun_calls: u64,
     /// Frames the audio side filled with silence.
     pub underrun_frames: u64,
+    /// Engine frames the audio side skipped: the pre-buffer of a state capture, dropped for a note
+    /// (see `AudioPort::skip_boost`). Not heard; `consumed` counts them, and they are not underruns.
+    pub skipped_frames: u64,
+    /// Skips the audio side took, silent and forced alike (profiling builds only). The forced ones are
+    /// also in `skips_forced`.
+    #[cfg(feature = "profiling")]
+    pub skips_popped: u64,
+    /// See `skips_popped` (profiling builds only).
+    #[cfg(feature = "profiling")]
+    pub skips_loud: u64,
+    /// Skips taken for loud excess while the transport plays or input is used (profiling builds only).
+    #[cfg(feature = "profiling")]
+    pub skips_forced: u64,
+    /// Frames of pre-buffer raised for state captures (profiling builds only).
+    #[cfg(feature = "profiling")]
+    pub capture_boost_raised: u64,
     /// Stereo frames the worker has produced.
     pub produced_frames: u64,
     /// MIDI sends refused because the queue was full (attempts; the plugin retries them).
@@ -279,7 +295,7 @@ pub struct Stats {
     /// Fill the worker keeps now: the setting, or more for a while after underruns. What exceeds
     /// the setting is latency the host is not told about.
     pub fill_live: usize,
-    /// What of `fill_live` is queued ahead for a state capture's pause (see `Shared::fill_boost`).
+    /// What of `fill_live` is queued ahead for a state capture's pause (see `Shared::publish_fill`).
     pub fill_boost: usize,
 }
 
@@ -471,9 +487,19 @@ impl EngineHandle {
     /// Counters since start.
     #[must_use]
     pub fn stats(&self) -> Stats {
+        let (fill_live, fill_boost) = self.shared.load_fill();
         Stats {
             underrun_calls: self.shared.underrun_calls.load(Ordering::Relaxed),
             underrun_frames: self.shared.underrun_frames.load(Ordering::Relaxed),
+            skipped_frames: self.shared.skipped_frames.load(Ordering::Relaxed),
+            #[cfg(feature = "profiling")]
+            skips_popped: self.shared.skips_popped.load(Ordering::Relaxed),
+            #[cfg(feature = "profiling")]
+            skips_loud: self.shared.skips_loud.load(Ordering::Relaxed),
+            #[cfg(feature = "profiling")]
+            skips_forced: self.shared.skips_forced.load(Ordering::Relaxed),
+            #[cfg(feature = "profiling")]
+            capture_boost_raised: self.shared.capture_boost_raised.load(Ordering::Relaxed),
             produced_frames: self.shared.produced_frames.load(Ordering::Relaxed),
             dropped_midi: self.shared.dropped_midi.load(Ordering::Relaxed),
             dropped_frames: self.shared.dropped_frames.load(Ordering::Relaxed),
@@ -491,8 +517,8 @@ impl EngineHandle {
             dsp_compiles: self.shared.dsp_compiles.load(Ordering::Relaxed),
             dsp_failed: self.shared.dsp_failed.load(Ordering::Relaxed),
             fill_setting: self.shared.fill_setting.load(Ordering::Relaxed),
-            fill_live: self.shared.fill_live.load(Ordering::Relaxed),
-            fill_boost: self.shared.fill_boost.load(Ordering::Relaxed),
+            fill_live,
+            fill_boost,
         }
     }
 

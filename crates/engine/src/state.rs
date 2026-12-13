@@ -112,8 +112,10 @@ pub enum StateError {
     Yielded,
     /// The engine could not get far enough ahead for the capture's pause: the audio queued did
     /// not reach what the pause needs within [`PREBUFFER_WAIT`], or it ran low during the encode
-    /// (the capture then gave way before the host ran out). Nothing was captured. The machine is
-    /// too busy for now: ask again much later, not soon.
+    /// (the capture then gave way before the host ran out). A capture that may not raise the
+    /// pre-buffer (see [`StateRequester::request_work_with_boost`]) gets this at once while the
+    /// audio queued does not already cover its pause. Nothing was captured. The machine is too
+    /// busy for now: ask again much later, not soon.
     Behind,
     /// The engine stopped, did not pause in time, or the delta could not be made.
     Failed(String),
@@ -138,19 +140,38 @@ impl From<String> for StateError {
     }
 }
 
+/// What a [`StateRequest`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestKind {
+    /// The whole state, taken with a pause (see [`StateRequester::request`]).
+    Capture,
+    /// The patch memory only, copied without a pause (see [`StateRequester::request_preset`]).
+    Preset,
+}
+
 /// A request from a caller to the worker: send back the state at the next chunk boundary.
 pub(crate) struct StateRequest {
-    reply: mpsc::Sender<Reply>,
+    /// The answer's slot, made by the requester: a bounded channel, so the worker's send into it
+    /// allocates nothing (an unbounded channel allocates a block on its first send).
+    reply: mpsc::SyncSender<Reply>,
     /// A buffer for the payload, recycled from an earlier request (see [`StateRequester`]).
     buffer: Vec<u8>,
     /// When the caller stops waiting: a request still queued or waiting then is dropped unanswered,
     /// so the machine never pauses for nobody.
     until: Instant,
+    /// Whether the capture may raise the fill for its pause (see `serve`). A capture that may not
+    /// is answered at once unless the audio queued already covers its pause.
+    boost: bool,
+    kind: RequestKind,
 }
 
 /// The worker's answer to a [`StateRequest`].
 enum Reply {
     Captured(Captured),
+    /// The patch memory copied for a preset request (see [`synth_state::copy_patch_memory`]): `raw`
+    /// is the copy (empty when `current_patch` is `None`, which means the V-Synth OS is not
+    /// running), and `snap` the snapshot the copy is compared with.
+    Preset { raw: Vec<u8>, current_patch: Option<u16>, snap: Arc<Path>, copy: Duration },
     /// A flow is under way (see [`StateError::Busy`]); the request's buffer comes back unused.
     Busy(Vec<u8>),
     /// The capture gave way (see [`StateError::Yielded`]); the buffer comes back.
@@ -164,6 +185,7 @@ impl Reply {
     fn into_buffer(self) -> Vec<u8> {
         match self {
             Self::Captured(state) => state.payload,
+            Self::Preset { raw, .. } => raw,
             Self::Busy(buffer) | Self::Yielded(buffer) | Self::Behind(buffer) => buffer,
         }
     }
@@ -201,6 +223,8 @@ pub const PREBUFFER_WAIT: Duration = Duration::from_secs(1);
 /// The pause a capture is expected to take before any was measured: the longest measured on a
 /// loaded machine (77 ms), rounded up.
 pub(crate) const FIRST_PAUSE: Duration = Duration::from_millis(80);
+/// The first pause an unboosted capture is sized for, before one was measured (see `Captures::expected_pause_for`).
+pub(crate) const UNBOOSTED_FIRST_PAUSE: Duration = Duration::from_millis(30);
 /// Pauses remembered: the next is expected to take as long as the longest of these.
 const PAUSES_KEPT: usize = 4;
 /// The longest pause noted. Past [`PREBUFFER`]'s 93 ms a longer one changes nothing (the cover is
@@ -219,6 +243,9 @@ pub(crate) struct Captures {
     pauses: [Duration; PAUSES_KEPT],
     /// Bytes of the last whole payload, to tell how long a capture that gave way would have taken.
     last_len: usize,
+    /// The longest pause an unboosted capture gave way after, doubled: it raises the unboosted
+    /// estimate (see `expected_pause_for`). Zero until one did; kept apart from `pauses`.
+    unboosted: Duration,
 }
 
 impl Captures {
@@ -232,6 +259,29 @@ impl Captures {
     /// or [`FIRST_PAUSE`] before any.
     pub(crate) fn expected_pause(&self) -> Duration {
         self.pauses.iter().copied().max().filter(|d| !d.is_zero()).unwrap_or(FIRST_PAUSE)
+    }
+
+    /// The pause a capture is admitted for: an unboosted one, before any was measured, is sized for
+    /// `UNBOOSTED_FIRST_PAUSE`; the rest use `expected_pause`.
+    /// After a slow unboosted give-way the estimate stays raised: it lowers only through its cap, which
+    /// moves when a capture completes with a shorter measured pause, and with the estimate this high an
+    /// unboosted capture is not admitted to lower it. So in practice no further unboosted capture runs
+    /// until the transport stops or the engine restarts; boosted captures are unaffected.
+    pub(crate) fn expected_pause_for(&self, boost: bool) -> Duration {
+        if boost {
+            return self.expected_pause();
+        }
+        let base = if self.pauses.iter().all(Duration::is_zero) { UNBOOSTED_FIRST_PAUSE } else { self.expected_pause() };
+        base.max(self.unboosted.min(self.expected_pause()))
+    }
+
+    /// An unboosted capture gave way after `so_far`: when that is longer than the unboosted estimate,
+    /// the estimate becomes twice it, capped at `MAX_PAUSE`. The boosted expectation is not touched.
+    fn note_unboosted_behind(&mut self, so_far: Duration) {
+        let so_far = so_far.min(MAX_PAUSE);
+        if so_far > self.expected_pause_for(false) {
+            self.unboosted = so_far.saturating_mul(2).min(MAX_PAUSE);
+        }
     }
 
     fn note_pause(&mut self, pause: Duration) {
@@ -269,7 +319,7 @@ impl Captures {
 struct Captured {
     payload: Vec<u8>,
     package: String,
-    snap: PathBuf,
+    snap: Arc<Path>,
     /// How long the worker spent encoding the payload (its pause, apart from the chunk wait).
     encode: Duration,
     /// With a card inserted: says when the card's file has every change made before the capture.
@@ -293,6 +343,19 @@ pub struct StateTiming {
     /// Reading the [`PatchPart`] on the helper thread, after the delta ([`StateRequester::request_work`]
     /// only; zero otherwise).
     pub work: Duration,
+}
+
+/// The user's patch memory at the moment of a preset read: [`StateRequester::request_preset`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresetRead {
+    /// The selected patch, the edit buffer and every user slot that differs from the boot snapshot.
+    /// Its `samples` are empty and its `project_saved` is `false`: a preset read does not look at
+    /// them.
+    pub part: PatchPart,
+    /// The boot snapshot's body of each slot in `part.slots`, in the same order.
+    pub boot_slots: Vec<(u16, [u8; BODY_LEN])>,
+    /// How long the worker spent copying the patch memory (its only pause-free work).
+    pub copy: Duration,
 }
 
 /// The user's patch work at the moment of a state capture: the patch part of a
@@ -356,17 +419,57 @@ impl PatchPart {
     }
 }
 
+/// Slot numbers with their bodies, as [`PresetRead::boot_slots`] and [`PatchPart::slots`] hold them.
+type SlotBodies = Vec<(u16, [u8; BODY_LEN])>;
+
+/// The patch part of a preset read: `raw` is the worker's copy of the patch memory (the edit buffer,
+/// then the 512 slots: [`synth_state::copy_patch_memory`]), `base_xt_ram` the boot snapshot's
+/// `xt_ram`. Returns the part and the boot snapshot's body of each slot it lists, in the same order.
+/// `None` unless `raw` is a whole copy and `base_xt_ram` holds every user slot. The part's samples
+/// are not read and `project_saved` is `false`.
+pub(crate) fn patch_part_from_copy(current_patch: u16, raw: &[u8], base_xt_ram: &[u8]) -> Option<(PatchPart, SlotBodies)> {
+    if raw.len() != synth_state::PRESET_BYTES {
+        return None;
+    }
+    let (edit, slots) = raw.split_at(BODY_LEN);
+    let edit_buffer: [u8; BODY_LEN] = edit.try_into().ok()?;
+    let mut changed = Vec::new();
+    let mut boot = Vec::new();
+    for (slot, body) in slots.chunks_exact(BODY_LEN).enumerate() {
+        let body: [u8; BODY_LEN] = body.try_into().ok()?;
+        // A base too short to hold every slot has no boot body to compare with: refused, not zeroed.
+        let base = synth_state::user_slot(base_xt_ram, slot)?;
+        if base != body {
+            let number = u16::try_from(slot).ok()?;
+            changed.push((number, body));
+            boot.push((number, base));
+        }
+    }
+    let part = PatchPart {
+        current_patch,
+        edit_buffer,
+        edited: edit_buffer[0] != 0,
+        project_saved: false,
+        slots: changed,
+        samples: Vec::new(),
+    };
+    Some((part, boot))
+}
+
 /// The worker's end of the state channel, with what a payload is tagged with.
 pub(crate) struct StateQueue<'a> {
     pub rx: &'a mpsc::Receiver<StateRequest>,
     /// Package identity the delta is tagged with (the package file's SHA-256, hex).
     pub package: String,
-    /// The cached boot snapshot the delta is made against.
-    pub snap: PathBuf,
+    /// The cached boot snapshot the delta is made against (shared, so a reply takes a reference
+    /// instead of a new path).
+    pub snap: Arc<Path>,
     /// The payload buffer kept between requests (`Shared::state_buffer`): a request dropped
     /// unanswered, or answered after its caller left, leaves its buffer here, so the next capture
     /// need not grow a new one.
     pub spare: &'a Mutex<Option<Vec<u8>>>,
+    /// The same for preset reads (`Shared::preset_buffer`).
+    pub preset_spare: &'a Mutex<Option<Vec<u8>>>,
     /// Where a buffer not kept is freed (`Shared::delta_threads`): a few hundred MB, too long to
     /// free on the worker.
     pub threads: &'a DeltaThreads,
@@ -384,6 +487,21 @@ pub(crate) fn prepare(m: &Machine, shared: &Shared) {
     let mut buffer = Vec::with_capacity(len + len / 64 + (1 << 20));
     m.payload_into(&mut buffer);
     *spare_lock(&shared.state_buffer) = Some(buffer);
+    *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
+}
+
+/// How long past its deadline a read keeps the preset buffer out of reach of a new read: a worker
+/// that stalled may still hold that buffer until then (see `request_preset`).
+const PRESET_BUFFER_MARGIN: Duration = Duration::from_secs(2);
+
+/// An empty buffer for a preset copy, with its pages touched here rather than by the first copy on
+/// the worker: the copy writes 2.75 MB into it, and a fresh buffer's first touch of every page
+/// would be a stall in the audio.
+fn preset_spare_buffer() -> Vec<u8> {
+    let mut buffer = Vec::with_capacity(synth_state::PRESET_BYTES);
+    buffer.resize(synth_state::PRESET_BYTES, 0);
+    buffer.clear();
+    buffer
 }
 
 /// Answer every queued request with the machine's current state. Called by the worker between
@@ -419,24 +537,30 @@ pub(crate) fn prepare(m: &Machine, shared: &Shared) {
 /// of emulated time and hands the card's changes to its file. That run is part of the emulation
 /// (as if the capture had come a little later) and stays when the capture then gives way.
 ///
+/// While `midi_hung` (the V-Synth OS's MIDI task is stuck: see `synth_state::midi_hang_shape`)
+/// every capture is answered [`Reply::Busy`] at once, as during a flow. A preset read is not
+/// affected.
+///
 /// A request whose caller has stopped waiting is dropped unanswered.
+#[allow(clippy::too_many_arguments, reason = "the worker's inputs: two flags, the captures queue and two closures")]
 pub(crate) fn serve(
     m: &mut Machine,
     queue: &StateQueue<'_>,
     card: &mut CardSlot,
     flow_busy: bool,
+    midi_hung: bool,
     captures: &mut Captures,
-    ahead: &mut dyn FnMut(Duration) -> bool,
-    give_way: &mut dyn FnMut(bool) -> Option<GiveWay>,
+    ahead: &mut dyn FnMut(Duration, bool) -> bool,
+    give_way: &mut dyn FnMut(bool, bool) -> Option<GiveWay>,
 ) {
     let now = Instant::now();
     if let Some((request, deadline)) = captures.waiting.take() {
         if request.until <= now {
             // Its caller has gone: nobody to pause for.
             keep_spare(queue, request.buffer);
-        } else if flow_busy {
+        } else if flow_busy || midi_hung {
             answer(queue, &request.reply, Reply::Busy(request.buffer));
-        } else if ahead(captures.expected_pause()) {
+        } else if ahead(captures.expected_pause(), true) {
             capture(m, queue, card, request, captures, give_way);
         } else if now >= deadline {
             answer(queue, &request.reply, Reply::Behind(request.buffer));
@@ -445,13 +569,25 @@ pub(crate) fn serve(
         }
     }
     while let Ok(request) = queue.rx.try_recv() {
+        if request.kind == RequestKind::Preset {
+            serve_preset(m, queue, request, flow_busy, now);
+            continue;
+        }
         if request.until <= now {
             keep_spare(queue, request.buffer);
             continue;
         }
-        if flow_busy {
+        if flow_busy || midi_hung {
             answer(queue, &request.reply, Reply::Busy(request.buffer));
-        } else if captures.waiting.is_none() && ahead(captures.expected_pause()) {
+        } else if !request.boost {
+            // It may not raise the audio queued: it runs only if the audio covers its pause already,
+            // and never waits for a pre-buffer (see `StateRequest::boost`).
+            if ahead(captures.expected_pause_for(false), false) {
+                capture(m, queue, card, request, captures, give_way);
+            } else {
+                answer(queue, &request.reply, Reply::Behind(request.buffer));
+            }
+        } else if captures.waiting.is_none() && ahead(captures.expected_pause(), true) {
             capture(m, queue, card, request, captures, give_way);
         } else {
             // One waits already (its caller asked again): the newer one takes its place.
@@ -463,6 +599,46 @@ pub(crate) fn serve(
     }
 }
 
+/// Answer a preset request with the patch memory copied now. It never waits for the pre-buffer
+/// and never pauses the machine, so it is answered even while a capture waits. Every preset buffer
+/// left over (expired, or its caller gone before the answer) goes to `preset_spare`, never to the
+/// capture spare.
+fn serve_preset(m: &Machine, queue: &StateQueue<'_>, request: StateRequest, flow_busy: bool, now: Instant) {
+    let reply = if request.until <= now {
+        return keep_preset_spare(queue, request.buffer);
+    } else if flow_busy {
+        Reply::Busy(request.buffer)
+    } else {
+        let mut raw = request.buffer;
+        let started = Instant::now();
+        let current_patch = synth_state::copy_patch_memory(&m.board.xt_ram, &mut raw);
+        let copy = started.elapsed();
+        Reply::Preset { raw, current_patch, snap: Arc::clone(&queue.snap), copy }
+    };
+    // Never waits (see `answer`).
+    if let Err(mpsc::TrySendError::Full(reply) | mpsc::TrySendError::Disconnected(reply)) = request.reply.try_send(reply) {
+        keep_preset_spare(queue, reply.into_buffer());
+    }
+}
+
+/// The audio side holds the pre-buffer back now (the host's transport plays or external input is in
+/// use: see `AudioPort::set_boost_held`), so a request waiting for one is answered [`Reply::Behind`]
+/// and the worker raises nothing for it. Does nothing when none waits.
+pub(crate) fn refuse_waiting(queue: &StateQueue<'_>, captures: &mut Captures) {
+    if let Some((request, _)) = captures.waiting.take() {
+        answer(queue, &request.reply, Reply::Behind(request.buffer));
+    }
+}
+
+/// A note came while a request waited for its pre-buffer. The audio side dropped that pre-buffer so
+/// the note is heard on time (see `AudioPort::skip_boost`), so the waiting request is answered
+/// [`Reply::Yielded`] and the plugin asks again later. Does nothing when none waits.
+pub(crate) fn yield_waiting(queue: &StateQueue<'_>, captures: &mut Captures) {
+    if let Some((request, _)) = captures.waiting.take() {
+        answer(queue, &request.reply, Reply::Yielded(request.buffer));
+    }
+}
+
 /// Answer `request` with the machine's state, unless `give_way` says otherwise first.
 fn capture(
     m: &mut Machine,
@@ -470,13 +646,14 @@ fn capture(
     card: &mut CardSlot,
     request: StateRequest,
     captures: &mut Captures,
-    give_way: &mut dyn FnMut(bool) -> Option<GiveWay>,
+    give_way: &mut dyn FnMut(bool, bool) -> Option<GiveWay>,
 ) {
+    let boost = request.boost;
     let gave_way = |why: GiveWay, buffer: Vec<u8>| match why {
         GiveWay::Music => Reply::Yielded(buffer),
         GiveWay::Behind => Reply::Behind(buffer),
     };
-    if let Some(why) = give_way(true) {
+    if let Some(why) = give_way(true, boost) {
         answer(queue, &request.reply, gave_way(why, request.buffer));
         return;
     }
@@ -491,12 +668,17 @@ fn capture(
     }
     let mut why = None;
     if !m.payload_into_until(&mut payload, PIECE, || {
-        why = give_way(false);
+        why = give_way(false, boost);
         why.is_some()
     }) {
         let why = why.unwrap_or(GiveWay::Music);
+        // An unboosted capture that gave way raises only its own estimate (see `note_unboosted_behind`).
         if why == GiveWay::Behind {
-            captures.note_behind(started.elapsed(), payload.len());
+            if boost {
+                captures.note_behind(started.elapsed(), payload.len());
+            } else {
+                captures.note_unboosted_behind(started.elapsed());
+            }
         }
         answer(queue, &request.reply, gave_way(why, payload));
         return;
@@ -504,7 +686,7 @@ fn capture(
     captures.note_pause(started.elapsed());
     captures.last_len = payload.len();
     let state =
-        Captured { payload, package: queue.package.clone(), snap: queue.snap.clone(), encode: started.elapsed(), card_flushed };
+        Captured { payload, package: queue.package.clone(), snap: Arc::clone(&queue.snap), encode: started.elapsed(), card_flushed };
     // The caller may have timed out and gone; that is not an error for the worker.
     answer(queue, &request.reply, Reply::Captured(state));
 }
@@ -514,9 +696,11 @@ fn scaled(d: Duration, k: f64) -> Duration {
     Duration::from_secs_f64((d.as_secs_f64() * k).min(MAX_PAUSE.as_secs_f64()))
 }
 
-/// Send `reply`; when its caller has gone, its buffer is kept (see [`keep_spare`]).
-fn answer(queue: &StateQueue<'_>, to: &mpsc::Sender<Reply>, reply: Reply) {
-    if let Err(mpsc::SendError(reply)) = to.send(reply) {
+/// Send `reply`; when its caller has gone, its buffer is kept (see [`keep_spare`]). Preset replies
+/// are sent by [`serve_preset`], which keeps their buffers apart.
+fn answer(queue: &StateQueue<'_>, to: &mpsc::SyncSender<Reply>, reply: Reply) {
+    // Never waits: a reply that cannot be put down (its caller gone, or a slot full) keeps its buffer.
+    if let Err(mpsc::TrySendError::Full(reply) | mpsc::TrySendError::Disconnected(reply)) = to.try_send(reply) {
         keep_spare(queue, reply.into_buffer());
     }
 }
@@ -541,7 +725,16 @@ fn keep_larger(spare: &Mutex<Option<Vec<u8>>>, buffer: Vec<u8>) -> Option<Vec<u8
 /// (the engine is stopping), it waits in `parked` and goes with the engine. Normally nothing is
 /// kept while a request is out (its requester took the spare), so there is nothing to free.
 fn keep_spare(queue: &StateQueue<'_>, buffer: Vec<u8>) {
-    let Some(loser) = keep_larger(queue.spare, buffer).filter(|b| b.capacity() > 0) else { return };
+    keep_into(queue, queue.spare, buffer);
+}
+
+/// [`keep_spare`] for the buffer of a preset copy (`StateQueue::preset_spare`).
+fn keep_preset_spare(queue: &StateQueue<'_>, buffer: Vec<u8>) {
+    keep_into(queue, queue.preset_spare, buffer);
+}
+
+fn keep_into(queue: &StateQueue<'_>, spare: &Mutex<Option<Vec<u8>>>, buffer: Vec<u8>) {
+    let Some(loser) = keep_larger(spare, buffer).filter(|b| b.capacity() > 0) else { return };
     // Shared with the thread, so the buffer is still here if the thread cannot be started.
     let slot = Arc::new(Mutex::new(Some(loser)));
     let theirs = Arc::clone(&slot);
@@ -630,6 +823,13 @@ impl StateRequester {
         Self { tx, shared }
     }
 
+    /// The MIDI clock guard's lines the worker kept since the last take (profiling builds only).
+    #[cfg(feature = "profiling")]
+    pub fn take_guard_lines(&self) -> Vec<(f64, String)> {
+        let mut lines = self.shared.guard_lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *lines).into_iter().collect()
+    }
+
     /// The delta of the engine's current state against its cached boot snapshot. The whole call,
     /// the worker's pause and the delta computation included, is bounded by `timeout`.
     ///
@@ -649,7 +849,7 @@ impl StateRequester {
     /// # Errors
     /// As for [`request`](Self::request).
     pub fn request_timed(&self, timeout: Duration) -> Result<(Vec<u8>, StateTiming), StateError> {
-        self.capture(timeout, false).map(|(delta, timing, _)| (delta, timing))
+        self.capture(timeout, false, true).map(|(delta, timing, _)| (delta, timing))
     }
 
     /// [`request_timed`](Self::request_timed), also reading the user's patch work from the same
@@ -661,16 +861,113 @@ impl StateRequester {
     /// # Errors
     /// As for [`request`](Self::request).
     pub fn request_work(&self, timeout: Duration) -> Result<(Vec<u8>, StateTiming, Option<PatchPart>), StateError> {
-        self.capture(timeout, true)
+        self.capture(timeout, true, true)
     }
 
-    /// A capture and its delta, and with `work` its [`PatchPart`].
-    fn capture(&self, timeout: Duration, work: bool) -> Result<(Vec<u8>, StateTiming, Option<PatchPart>), StateError> {
+    /// [`request_work`](Self::request_work), where `boost` says whether the capture may raise the
+    /// audio queued for its pause. With `false` the engine raises nothing: the capture runs only if
+    /// the audio queued already covers the pause, one host callback's pull, the fill's margin and the
+    /// capture floor (no fill raised for it; the first pause is estimated at 30 ms), and is otherwise answered
+    /// [`StateError::Behind`] at once, never waiting for a pre-buffer. The plugin passes `false`
+    /// while the host's transport plays or external input is in use, when a raised fill would delay
+    /// the notes and the input.
+    ///
+    /// # Errors
+    /// As for [`request`](Self::request).
+    pub fn request_work_with_boost(&self, timeout: Duration, boost: bool) -> Result<(Vec<u8>, StateTiming, Option<PatchPart>), StateError> {
+        self.capture(timeout, true, boost)
+    }
+
+    /// The user's patch memory now, without a pause: the selected patch, the edit buffer and the
+    /// user slots that differ from the boot snapshot ([`PresetRead`]). The worker copies the patch
+    /// memory between two chunks and answers at once, even while a capture waits for its pre-buffer;
+    /// the comparison runs on the calling thread.
+    ///
+    /// `Ok(None)` when the running OS is not the V-Synth OS or its patch layout is not recognised.
+    ///
+    /// # Errors
+    /// [`StateError::Busy`] at once while a flow through the OS's Disk screens is queued or running,
+    /// and while the spare preset buffer is out (a copy is still in flight). Nothing is queued then.
+    /// [`StateError::Failed`] if the engine has stopped, does not reach a chunk boundary within
+    /// `timeout`, or the cached boot snapshot cannot be read.
+    pub fn request_preset(&self, timeout: Duration) -> Result<Option<PresetRead>, StateError> {
+        let now = Instant::now();
+        // The worker copies into a buffer that was touched when it was made, so it never allocates or
+        // first-touches memory for a preset read. A spare that is out is a read in flight: refused at
+        // once while its deadline is ahead. Past it, the buffer was lost with its read (dropped
+        // unanswered, or never returned), and a new one is made here, on the requesting thread.
+        let taken = spare_lock(&self.shared.preset_buffer).take();
+        let buffer = if let Some(buffer) = taken {
+            buffer
+        } else {
+            let in_flight = self.shared.preset_read_until.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|t| now < t);
+            if in_flight {
+                return Err(StateError::Busy);
+            }
+            preset_spare_buffer()
+        };
+        let deadline = now + timeout;
+        // The window runs past the read's deadline by a margin: a worker that stalled may still serve
+        // the request, and hold its buffer, after the requester gave up.
+        let window = deadline + timeout.max(PRESET_BUFFER_MARGIN);
+        *self.shared.preset_read_until.lock().unwrap_or_else(PoisonError::into_inner) = Some(window);
+        let (reply, answered) = mpsc::sync_channel(1);
+        self.tx
+            .send(StateRequest { reply, buffer, until: deadline, boost: true, kind: RequestKind::Preset })
+            .map_err(|_| "the engine has stopped".to_string())?;
+        let reply = match answered.recv_timeout(timeout) {
+            Ok(reply) => reply,
+            Err(e) => {
+                // A reply that came as the wait ended gives its buffer back here. One that comes
+                // later is kept by the worker, whose send fails once this slot is gone.
+                if let Ok(late) = answered.try_recv() {
+                    drop(keep_larger(&self.shared.preset_buffer, late.into_buffer()));
+                }
+                return Err(StateError::Failed(match e {
+                    mpsc::RecvTimeoutError::Timeout => "the engine did not pause in time".to_string(),
+                    mpsc::RecvTimeoutError::Disconnected => "the engine stopped".to_string(),
+                }));
+            }
+        };
+        let (raw, current_patch, snap, copy) = match reply {
+            Reply::Preset { raw, current_patch, snap, copy } => (raw, current_patch, snap, copy),
+            Reply::Busy(buffer) => {
+                drop(keep_larger(&self.shared.preset_buffer, buffer));
+                return Err(StateError::Busy);
+            }
+            other => {
+                drop(keep_larger(&self.shared.preset_buffer, other.into_buffer()));
+                return Err(StateError::Failed("the engine answered a preset request with a capture".into()));
+            }
+        };
+        let Some(current_patch) = current_patch else {
+            drop(keep_larger(&self.shared.preset_buffer, raw));
+            return Ok(None);
+        };
+        let read = base_payload(&snap)
+            .map_err(|e| StateError::Failed(format!("reading the cached boot snapshot: {e}")))
+            .and_then(|base| {
+                let boot = delta::payload_rams(&base).map_err(|e| StateError::Failed(format!("saved state: {e}")))?;
+                patch_part_from_copy(current_patch, &raw, boot.xt_ram).ok_or_else(|| {
+                    StateError::Failed("the patch copy or the boot snapshot does not hold every user slot".into())
+                })
+            });
+        // The copy goes back for the next preset read, whatever the outcome.
+        drop(keep_larger(&self.shared.preset_buffer, raw));
+        let (part, boot_slots) = read?;
+        Ok(Some(PresetRead { part, boot_slots, copy }))
+    }
+
+    /// A capture and its delta, and with `work` its [`PatchPart`]. `boost` as for
+    /// [`request_work_with_boost`](Self::request_work_with_boost).
+    fn capture(&self, timeout: Duration, work: bool, boost: bool) -> Result<(Vec<u8>, StateTiming, Option<PatchPart>), StateError> {
         let deadline = std::time::Instant::now() + timeout;
-        let (reply, captured) = mpsc::channel();
+        let (reply, captured) = mpsc::sync_channel(1);
         let buffer = spare_lock(&self.shared.state_buffer).take().unwrap_or_default();
         let sent = std::time::Instant::now();
-        self.tx.send(StateRequest { reply, buffer, until: deadline }).map_err(|_| "the engine has stopped".to_string())?;
+        self.tx
+            .send(StateRequest { reply, buffer, until: deadline, boost, kind: RequestKind::Capture })
+            .map_err(|_| "the engine has stopped".to_string())?;
         let reply = captured.recv_timeout(timeout).map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => "the engine did not pause in time".to_string(),
             mpsc::RecvTimeoutError::Disconnected => "the engine stopped".to_string(),
@@ -690,6 +987,10 @@ impl StateRequester {
             Reply::Behind(buffer) => {
                 drop(keep_larger(&self.shared.state_buffer, buffer));
                 return Err(StateError::Behind);
+            }
+            Reply::Preset { raw, .. } => {
+                drop(keep_larger(&self.shared.preset_buffer, raw));
+                return Err(StateError::Failed("the engine answered a capture with a preset copy".into()));
             }
         };
         // The card's file gets the changes made before the capture; a write error is the card's
@@ -832,12 +1133,12 @@ mod tests {
             std::thread::spawn(move || {
                 let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
                 let mut card = CardSlot::new(None);
-                let (spare, threads, parked) = (Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-                let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked };
+                let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+                let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
                 let mut captures = Captures::default();
                 while !stop.load(Ordering::SeqCst) {
                     let busy = flow_busy.load(Ordering::SeqCst);
-                    serve(&mut m, &queue, &mut card, busy, &mut captures, &mut |_| true, &mut |_| None);
+                    serve(&mut m, &queue, &mut card, busy, false, &mut captures, &mut |_, _| true, &mut |_, _| None);
                     std::thread::sleep(Duration::from_millis(1));
                 }
             })
@@ -876,13 +1177,13 @@ mod tests {
                 let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
                 let before = m.payload();
                 let mut card = CardSlot::new(None);
-                let (spare, threads, parked) = (Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-                let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked };
+                let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+                let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
                 let mut captures = Captures::default();
                 while !stop.load(Ordering::SeqCst) {
-                    let mut waiting = |_| input.load(Ordering::SeqCst).then_some(GiveWay::Music);
-                    let mut ahead = |_| ready.load(Ordering::SeqCst);
-                    serve(&mut m, &queue, &mut card, false, &mut captures, &mut ahead, &mut waiting);
+                    let mut waiting = |_, _| input.load(Ordering::SeqCst).then_some(GiveWay::Music);
+                    let mut ahead = |_, _| ready.load(Ordering::SeqCst);
+                    serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut ahead, &mut waiting);
                     if captures.take_paused() {
                         paused.store(true, Ordering::SeqCst);
                     }
@@ -949,16 +1250,25 @@ mod tests {
     fn serve_one(
         until: Instant,
         captures: &mut Captures,
-        give_way: &mut dyn FnMut(bool) -> Option<GiveWay>,
+        give_way: &mut dyn FnMut(bool, bool) -> Option<GiveWay>,
+    ) -> (Option<Reply>, Option<Vec<u8>>) {
+        serve_one_as(true, until, captures, give_way)
+    }
+
+    fn serve_one_as(
+        boost: bool,
+        until: Instant,
+        captures: &mut Captures,
+        give_way: &mut dyn FnMut(bool, bool) -> Option<GiveWay>,
     ) -> (Option<Reply>, Option<Vec<u8>>) {
         let (tx, rx) = mpsc::channel();
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
-        let (spare, threads, parked) = (Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked };
-        let (reply, answer) = mpsc::channel();
-        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until }).expect("queued");
-        serve(&mut m, &queue, &mut card, false, captures, &mut |_| true, give_way);
+        let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let (reply, answer) = mpsc::sync_channel(1);
+        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until, boost, kind: RequestKind::Capture }).expect("queued");
+        serve(&mut m, &queue, &mut card, false, false, captures, &mut |_, _| true, give_way);
         (answer.try_recv().ok(), spare.into_inner().unwrap_or_else(PoisonError::into_inner))
     }
 
@@ -970,7 +1280,7 @@ mod tests {
         let mut captures = Captures::default();
         let soon = Instant::now() + Duration::from_secs(5);
         let mut looks = 0;
-        let (reply, _) = serve_one(soon, &mut captures, &mut |_| {
+        let (reply, _) = serve_one(soon, &mut captures, &mut |_, _| {
             looks += 1;
             (looks >= 3).then_some(GiveWay::Behind)
         });
@@ -978,9 +1288,97 @@ mod tests {
         assert!(matches!(reply, Some(Reply::Behind(_))), "gave way");
         assert!(captures.take_paused(), "it had paused");
         assert_eq!(captures.expected_pause(), FIRST_PAUSE, "gave way within the expected pause: nothing measured");
-        let (reply, _) = serve_one(soon, &mut captures, &mut |_| Some(GiveWay::Behind));
+        let (reply, _) = serve_one(soon, &mut captures, &mut |_, _| Some(GiveWay::Behind));
         assert!(matches!(reply, Some(Reply::Behind(_))));
         assert!(!captures.take_paused(), "low before it began: no pause");
+    }
+
+    /// A note yields a request waiting for its pre-buffer: `yield_waiting` answers it `Yielded` and
+    /// captures nothing; with none waiting it does nothing.
+    #[test]
+    fn a_note_yields_a_request_waiting_for_its_pre_buffer() {
+        let (tx, rx) = mpsc::channel();
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        let mut card = CardSlot::new(None);
+        let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let (reply, answer) = mpsc::sync_channel(1);
+        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: Instant::now() + Duration::from_secs(5), boost: true, kind: RequestKind::Capture }).expect("queued");
+        let mut captures = Captures::default();
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut |_, _| false, &mut |_, _| None);
+        assert!(captures.is_waiting(), "not ahead: it waits");
+        assert!(answer.try_recv().is_err(), "no reply while it waits");
+        yield_waiting(&queue, &mut captures);
+        assert!(!captures.is_waiting());
+        assert!(matches!(answer.try_recv(), Ok(Reply::Yielded(_))), "answered Yielded");
+        assert!(!captures.take_paused(), "no capture ran");
+        yield_waiting(&queue, &mut captures);
+        assert!(answer.try_recv().is_err(), "none waiting: nothing to answer");
+    }
+
+    /// A capture that may not raise the audio queued (`boost` false) and finds the audio short of its
+    /// pause is answered `Behind` at once: it waits for nothing, so the worker has no pre-buffer to
+    /// raise for it, and no pause is taken.
+    #[test]
+    fn an_unboosted_capture_short_of_its_pause_is_answered_behind_at_once() {
+        let (tx, rx) = mpsc::channel();
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        let mut card = CardSlot::new(None);
+        let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let (reply, answer) = mpsc::sync_channel(1);
+        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: Instant::now() + Duration::from_secs(5), boost: false, kind: RequestKind::Capture })
+            .expect("queued");
+        let mut captures = Captures::default();
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut |_, _| false, &mut |_, _| None);
+        assert!(matches!(answer.try_recv(), Ok(Reply::Behind(_))), "answered Behind at once");
+        assert!(!captures.is_waiting(), "it waits for nothing: no pre-buffer is raised for it");
+        assert!(!captures.take_paused(), "no pause");
+    }
+
+    /// An unboosted capture the audio queued already covers runs at once, as an ordinary one does,
+    /// and raises nothing either.
+    #[test]
+    fn an_unboosted_capture_the_audio_covers_runs_at_once() {
+        let (tx, rx) = mpsc::channel();
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        let mut card = CardSlot::new(None);
+        let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let (reply, answer) = mpsc::sync_channel(1);
+        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: Instant::now() + Duration::from_secs(5), boost: false, kind: RequestKind::Capture })
+            .expect("queued");
+        let mut captures = Captures::default();
+        let mut asked = Vec::new();
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut |pause, _| {
+            asked.push(pause);
+            true
+        }, &mut |_, _| None);
+        assert!(matches!(answer.try_recv(), Ok(Reply::Captured(_))), "captured");
+        assert_eq!(asked.len(), 1, "asked once whether the audio covers the pause");
+        assert!(!captures.is_waiting());
+    }
+
+    /// A capture waiting for its pre-buffer is answered `Behind` by `refuse_waiting` (the audio side
+    /// holds the pre-buffer back now), and no request is left waiting for the worker to raise one.
+    #[test]
+    fn a_waiting_capture_is_refused_when_the_pre_buffer_is_held_back() {
+        let (tx, rx) = mpsc::channel();
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        let mut card = CardSlot::new(None);
+        let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let (reply, answer) = mpsc::sync_channel(1);
+        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: Instant::now() + Duration::from_secs(5), boost: true, kind: RequestKind::Capture })
+            .expect("queued");
+        let mut captures = Captures::default();
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut |_, _| false, &mut |_, _| None);
+        assert!(captures.is_waiting(), "boosted and not ahead: it waits for a pre-buffer");
+        refuse_waiting(&queue, &mut captures);
+        assert!(!captures.is_waiting(), "no longer waiting: nothing raises a pre-buffer for it");
+        assert!(matches!(answer.try_recv(), Ok(Reply::Behind(_))), "answered Behind");
+        refuse_waiting(&queue, &mut captures);
+        assert!(answer.try_recv().is_err(), "none waiting: nothing to answer");
     }
 
     /// A capture that gave way after running longer than its expected pause measured a longer one:
@@ -991,7 +1389,7 @@ mod tests {
         captures.note_pause(Duration::from_micros(1));
         let soon = Instant::now() + Duration::from_secs(5);
         let mut looks = 0;
-        let (reply, _) = serve_one(soon, &mut captures, &mut |_| {
+        let (reply, _) = serve_one(soon, &mut captures, &mut |_, _| {
             looks += 1;
             if looks == 3 {
                 std::thread::sleep(Duration::from_millis(2));
@@ -1008,7 +1406,7 @@ mod tests {
     fn a_request_nobody_waits_for_is_dropped() {
         let mut captures = Captures::default();
         let gone = Instant::now().checked_sub(Duration::from_millis(1)).expect("an instant");
-        let (reply, spare) = serve_one(gone, &mut captures, &mut |_| None);
+        let (reply, spare) = serve_one(gone, &mut captures, &mut |_, _| None);
         assert!(reply.is_none(), "no answer");
         assert!(!captures.take_paused(), "no pause");
         assert_eq!(spare.map(|b| b.capacity()), Some(4321), "its buffer is kept");
@@ -1021,14 +1419,14 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
-        let (spare, threads, parked) = (Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked };
-        let (reply, gone) = mpsc::channel();
+        let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let (reply, gone) = mpsc::sync_channel(1);
         drop(gone);
         let until = Instant::now() + Duration::from_secs(5);
-        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until }).expect("queued");
+        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until, boost: true, kind: RequestKind::Capture }).expect("queued");
         // A flow runs: answered busy at once, to nobody.
-        serve(&mut m, &queue, &mut card, true, &mut Captures::default(), &mut |_| true, &mut |_| None);
+        serve(&mut m, &queue, &mut card, true, false, &mut Captures::default(), &mut |_, _| true, &mut |_, _| None);
         let kept = || spare_lock(&spare).as_ref().map(Vec::capacity);
         assert_eq!(kept(), Some(4321), "the busy answer's buffer is kept");
         keep_spare(&queue, Vec::with_capacity(100));
@@ -1061,11 +1459,11 @@ mod tests {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
         let len = m.payload_len();
-        let (spare, threads, parked) = (Mutex::new(Some(Vec::with_capacity(len + 4096))), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked };
-        let (reply, answer) = mpsc::channel();
-        tx.send(StateRequest { reply, buffer: Vec::new(), until: Instant::now() + Duration::from_secs(5) }).expect("queued");
-        serve(&mut m, &queue, &mut card, false, &mut Captures::default(), &mut |_| true, &mut |_| None);
+        let (spare, preset_spare, threads, parked) = (Mutex::new(Some(Vec::with_capacity(len + 4096))), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let (reply, answer) = mpsc::sync_channel(1);
+        tx.send(StateRequest { reply, buffer: Vec::new(), until: Instant::now() + Duration::from_secs(5), boost: true, kind: RequestKind::Capture }).expect("queued");
+        serve(&mut m, &queue, &mut card, false, false, &mut Captures::default(), &mut |_, _| true, &mut |_, _| None);
         let Ok(Reply::Captured(state)) = answer.try_recv() else { panic!("captured") };
         assert_eq!(state.payload.capacity(), len + 4096, "encoded into the spare, not grown");
         assert_eq!(spare_lock(&spare).as_ref().map(Vec::capacity), Some(0), "the request's buffer is kept");
@@ -1078,20 +1476,20 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
-        let (spare, threads, parked) = (Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap"), spare: &spare, threads: &threads, parked: &parked };
+        let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let until = Instant::now() + Duration::from_secs(5);
-        let (first, first_answer) = mpsc::channel();
-        let (second, second_answer) = mpsc::channel();
-        tx.send(StateRequest { reply: first, buffer: Vec::new(), until }).expect("queued");
-        tx.send(StateRequest { reply: second, buffer: Vec::new(), until }).expect("queued");
+        let (first, first_answer) = mpsc::sync_channel(1);
+        let (second, second_answer) = mpsc::sync_channel(1);
+        tx.send(StateRequest { reply: first, buffer: Vec::new(), until, boost: true, kind: RequestKind::Capture }).expect("queued");
+        tx.send(StateRequest { reply: second, buffer: Vec::new(), until, boost: true, kind: RequestKind::Capture }).expect("queued");
         let mut asked = 0;
-        let mut ahead = |_| {
+        let mut ahead = |_, _| {
             asked += 1;
             asked == 1
         };
         let mut captures = Captures::default();
-        serve(&mut m, &queue, &mut card, false, &mut captures, &mut ahead, &mut |_| None);
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut ahead, &mut |_, _| None);
         assert!(matches!(first_answer.try_recv(), Ok(Reply::Captured(_))), "the first is captured");
         assert!(second_answer.try_recv().is_err(), "the second is not answered yet");
         assert!(captures.is_waiting(), "it waits until the worker is ahead again");
@@ -1131,29 +1529,11 @@ mod tests {
         assert_eq!(captures.expected_pause(), Duration::from_millis(25));
     }
 
-    /// An `xt_ram` the V-Synth OS checks accept: every descriptor a plain 7-bit field, Patch
-    /// Name's first two the OS's own (its signature), and patch 17 (bank 0, program 17) selected.
-    fn os_ram() -> Vec<u8> {
-        const DESC_TABLE: usize = 0x017A_167C;
-        const SETUP: usize = 0x0197_9CD0;
-        let mut ram = vec![0u8; synth_state::EDIT_BUFFER + BODY_LEN];
-        for pid in 0..0x0300 {
-            let boff = if pid < 3 { pid as u8 } else { 0 };
-            let at = DESC_TABLE + pid * 12;
-            ram[at..at + 12].copy_from_slice(&[boff, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0x7F, 0]);
-        }
-        let name0 = DESC_TABLE + 0x0103 * 12;
-        ram[name0..name0 + 12].copy_from_slice(&[0x01, 0x00, 0x07, 0x00, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x7F, 0x00]);
-        ram[name0 + 12..name0 + 24].copy_from_slice(&[0x01, 0x00, 0x07, 0x07, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x7F, 0x00]);
-        ram[SETUP + 2] = 17 << 1;
-        ram
-    }
-
     /// The patch part: the selected patch, the slots that differ from the base, the edit buffer and
     /// its mark; saved only with no edit, no written slot and no unsaved sample; none off the OS.
     #[test]
     fn the_patch_part_reads_the_work_and_whether_it_is_saved() {
-        let base = os_ram();
+        let base = synth_state::os_ram_selecting(17);
         assert!(synth_state::is_vsynth_os_in(&base));
         let mut ram = base.clone();
         let part = PatchPart::read(&ram, &[], &base).expect("the OS runs");
@@ -1191,6 +1571,325 @@ mod tests {
         assert_eq!(PatchPart::read(&base, &[], &other), None, "a base of another OS");
     }
 
+    /// The patch part of a preset copy: the edit buffer and the slots that differ from the boot
+    /// snapshot, each with its boot body; nothing else, and a copy of the wrong size is refused.
+    #[test]
+    fn patch_part_from_copy_lists_only_changed_slots_with_their_boot_bodies() {
+        let base = synth_state::os_ram_selecting(5);
+        let mut raw = vec![0u8; synth_state::PRESET_BYTES];
+        raw[0] = 7;
+        let slot2 = BODY_LEN + 2 * BODY_LEN;
+        raw[slot2..slot2 + BODY_LEN].copy_from_slice(&[1; BODY_LEN]);
+        let (part, boot) = patch_part_from_copy(5, &raw, &base).expect("a whole copy");
+        assert_eq!(part.current_patch, 5);
+        assert_eq!((part.edited, part.edit_buffer[0]), (true, 7));
+        assert_eq!(part.slots, vec![(2, [1; BODY_LEN])]);
+        assert_eq!(boot, vec![(2, [0; BODY_LEN])]);
+        assert!(part.samples.is_empty() && !part.project_saved);
+        assert_eq!(patch_part_from_copy(5, &raw[..raw.len() - 1], &base), None, "a short copy");
+    }
+
+    /// A preset read is answered at once while a capture waits for its pre-buffer, and it does not
+    /// touch the waiting capture or pause the machine.
+    #[test]
+    fn a_preset_request_is_answered_at_once_while_a_capture_waits() {
+        let (tx, rx) = mpsc::channel();
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        m.board.xt_ram = synth_state::os_ram_selecting(5);
+        let mut card = CardSlot::new(None);
+        let (spare, preset_spare, threads, parked) =
+            (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, preset_spare: &preset_spare, threads: &threads, parked: &parked };
+        let until = Instant::now() + Duration::from_secs(5);
+        let (capture, _capture_answer) = mpsc::sync_channel(1);
+        let (preset, preset_answer) = mpsc::sync_channel(1);
+        tx.send(StateRequest { reply: capture, buffer: Vec::new(), until, boost: true, kind: RequestKind::Capture }).expect("queued");
+        tx.send(StateRequest { reply: preset, buffer: Vec::with_capacity(synth_state::PRESET_BYTES), until, boost: true, kind: RequestKind::Preset })
+            .expect("queued");
+        let mut captures = Captures::default();
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut |_, _| false, &mut |_, _| None);
+        assert!(captures.is_waiting(), "the capture still waits: not ahead");
+        assert!(!captures.take_paused(), "no pause");
+        let Ok(Reply::Preset { raw, current_patch, .. }) = preset_answer.try_recv() else {
+            panic!("the preset is answered at once");
+        };
+        assert_eq!(current_patch, Some(5));
+        assert_eq!(raw.len(), synth_state::PRESET_BYTES);
+    }
+
+    /// The buffer prepared at the engine's start is empty and holds a whole copy, so the worker's
+    /// copy into it never reallocates (its pages are touched by the preparation, see `prepare`).
+    #[test]
+    fn the_preset_buffer_is_prepared_with_room_for_a_copy() {
+        let buffer = preset_spare_buffer();
+        assert!(buffer.is_empty());
+        assert!(buffer.capacity() >= synth_state::PRESET_BYTES);
+    }
+
+    /// A preset read while a flow runs is answered `Busy` at once, not as a failure.
+    #[test]
+    fn a_preset_request_is_busy_while_a_flow_runs() {
+        let (requester, stop, worker) = serving_presets(true, Vec::new());
+        let started = Instant::now();
+        assert_eq!(requester.request_preset(Duration::from_secs(5)), Err(StateError::Busy));
+        assert!(started.elapsed() < Duration::from_secs(2), "a busy answer does not wait");
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("worker");
+    }
+
+    /// Off the V-Synth OS a preset read is `Ok(None)`: there is no patch memory to save.
+    #[test]
+    fn a_preset_read_is_none_off_the_vsynth_os() {
+        let (requester, stop, worker) = serving_presets(false, vec![0; 0x1000]);
+        assert_eq!(requester.request_preset(Duration::from_secs(5)), Ok(None));
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("worker");
+    }
+
+    /// A preset request that expired leaves its buffer as a preset buffer: the capture spare stays
+    /// empty, so no capture grows a preset-sized buffer on the worker.
+    #[test]
+    fn an_expired_preset_request_keeps_its_buffer_as_a_preset_buffer() {
+        let (tx, rx) = mpsc::channel();
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        let mut card = CardSlot::new(None);
+        let (spare, preset_spare, threads, parked) =
+            (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let (reply, _answer) = mpsc::sync_channel(1);
+        let expired = Instant::now().checked_sub(Duration::from_millis(1)).expect("an instant");
+        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: expired, boost: true, kind: RequestKind::Preset }).expect("queued");
+        serve(&mut m, &queue, &mut card, false, false, &mut Captures::default(), &mut |_, _| true, &mut |_, _| None);
+        assert_eq!(spare_lock(&preset_spare).as_ref().map(Vec::capacity), Some(4321), "kept as a preset buffer");
+        assert!(spare_lock(&spare).is_none(), "not in the capture spare");
+    }
+
+    /// A preset reply whose caller has gone (a busy answer, or a copy) leaves its buffer as a
+    /// preset buffer, never in the capture spare.
+    #[test]
+    fn a_preset_reply_to_a_gone_caller_keeps_its_buffer_as_a_preset_buffer() {
+        for flow_busy in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+            let mut card = CardSlot::new(None);
+            let (spare, preset_spare, threads, parked) =
+                (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+            let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+            let (reply, gone) = mpsc::sync_channel(1);
+            drop(gone);
+            let until = Instant::now() + Duration::from_secs(5);
+            tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until, boost: true, kind: RequestKind::Preset }).expect("queued");
+            serve(&mut m, &queue, &mut card, flow_busy, false, &mut Captures::default(), &mut |_, _| true, &mut |_, _| None);
+            assert_eq!(spare_lock(&preset_spare).as_ref().map(Vec::capacity), Some(4321), "busy {flow_busy}: kept as a preset buffer");
+            assert!(spare_lock(&spare).is_none(), "busy {flow_busy}: not in the capture spare");
+        }
+    }
+
+    /// A boot snapshot too short to hold the user slots is refused, not read as zeroed slots.
+    #[test]
+    fn patch_part_from_copy_refuses_a_boot_snapshot_too_short_for_the_slots() {
+        let raw = vec![0u8; synth_state::PRESET_BYTES];
+        assert_eq!(patch_part_from_copy(5, &raw, &vec![0u8; 0x1000]), None);
+    }
+
+    /// While the V-Synth's MIDI task is hung, a capture is answered `Busy` at once and no pause is
+    /// taken, whether it waits for the pre-buffer or not. A preset read is still served.
+    #[test]
+    fn a_capture_is_busy_while_the_midi_task_is_hung_and_a_preset_read_is_not() {
+        for boost in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+            m.board.xt_ram = synth_state::os_ram_selecting(5);
+            let mut card = CardSlot::new(None);
+            let (spare, preset_spare, threads, parked) =
+                (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+            let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+            let (reply, answer) = mpsc::sync_channel(1);
+            let until = Instant::now() + Duration::from_secs(5);
+            tx.send(StateRequest { reply, buffer: Vec::new(), until, boost, kind: RequestKind::Capture }).expect("queued");
+            let mut captures = Captures::default();
+            serve(&mut m, &queue, &mut card, false, true, &mut captures, &mut |_, _| true, &mut |_, _| None);
+            assert!(matches!(answer.try_recv(), Ok(Reply::Busy(_))), "boost {boost}: busy");
+            assert!(!captures.is_waiting() && !captures.take_paused(), "boost {boost}: no capture");
+        }
+        // A capture already waiting for its pre-buffer is refused the same way.
+        let (tx, rx) = mpsc::channel();
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        m.board.xt_ram = synth_state::os_ram_selecting(5);
+        let mut card = CardSlot::new(None);
+        let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let until = Instant::now() + Duration::from_secs(5);
+        let (reply, answer) = mpsc::sync_channel(1);
+        tx.send(StateRequest { reply, buffer: Vec::new(), until, boost: true, kind: RequestKind::Capture }).expect("queued");
+        let mut captures = Captures::default();
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut |_, _| false, &mut |_, _| None);
+        assert!(captures.is_waiting(), "waiting for the pre-buffer");
+        serve(&mut m, &queue, &mut card, false, true, &mut captures, &mut |_, _| true, &mut |_, _| None);
+        assert!(matches!(answer.try_recv(), Ok(Reply::Busy(_))), "the waiting capture is busy");
+        assert!(!captures.is_waiting() && !captures.take_paused(), "no capture");
+        // The preset read is not refused by the hang.
+        let (reply, answer) = mpsc::sync_channel(1);
+        tx.send(StateRequest { reply, buffer: Vec::with_capacity(synth_state::PRESET_BYTES), until, boost: true, kind: RequestKind::Preset }).expect("queued");
+        serve(&mut m, &queue, &mut card, false, true, &mut Captures::default(), &mut |_, _| true, &mut |_, _| None);
+        let Ok(Reply::Preset { current_patch, .. }) = answer.try_recv() else {
+            panic!("the preset read is served while the MIDI task is hung");
+        };
+        assert_eq!(current_patch, Some(5));
+    }
+
+    /// A worker answering preset reads on a machine whose XT RAM is `xt_ram`, with `flow_busy` as
+    /// given. Returns the requester, the stop flag and the thread.
+    fn serving_presets(flow_busy: bool, xt_ram: Vec<u8>) -> (StateRequester, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new(0, 4096));
+        // The spare the engine start keeps (see `prepare`).
+        *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
+        let requester = StateRequester::new(tx, shared);
+        let (stop, worker) = serve_presets_on(rx, flow_busy, xt_ram);
+        (requester, stop, worker)
+    }
+
+    /// A worker answering the requests on `rx` until the returned flag is set.
+    fn serve_presets_on(rx: mpsc::Receiver<StateRequest>, flow_busy: bool, xt_ram: Vec<u8>) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+                m.board.xt_ram = xt_ram;
+                let mut card = CardSlot::new(None);
+                let (spare, preset_spare, threads, parked) =
+                    (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+                let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, preset_spare: &preset_spare, threads: &threads, parked: &parked };
+                let mut captures = Captures::default();
+                while !stop.load(Ordering::SeqCst) {
+                    serve(&mut m, &queue, &mut card, flow_busy, false, &mut captures, &mut |_, _| true, &mut |_, _| None);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        (stop, worker)
+    }
+
+    /// With no spare preset buffer and a read in flight (its buffer out, its time not yet over), a
+    /// preset request is refused at once, and nothing is queued: the worker allocates and copies
+    /// nothing for it.
+    #[test]
+    fn a_preset_request_while_a_read_is_in_flight_is_refused_at_once() {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new(0, 4096));
+        *shared.preset_read_until.lock().expect("not poisoned") = Some(Instant::now() + Duration::from_hours(1));
+        let requester = StateRequester::new(tx, shared);
+        assert!(matches!(requester.request_preset(Duration::from_secs(5)), Err(StateError::Busy)));
+        assert!(rx.try_recv().is_err(), "nothing is queued for the worker");
+    }
+
+    /// A read whose buffer is lost (dropped with its request, never back in the spare) does not stop
+    /// later reads: once its time is over, a new buffer is made on the requesting thread, and the
+    /// worker answers the next read.
+    #[test]
+    fn a_lost_preset_spare_does_not_stop_later_reads() {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new(0, 4096));
+        *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
+        let requester = StateRequester::new(tx, Arc::clone(&shared));
+        assert!(requester.request_preset(Duration::from_millis(5)).is_err(), "the read times out");
+        drop(rx.try_recv().expect("the request is queued"));
+        assert!(spare_lock(&shared.preset_buffer).is_none(), "the spare is lost");
+        // The window the lost read left is over (its margin included): the next read may make a buffer.
+        *shared.preset_read_until.lock().expect("not poisoned") = Some(Instant::now());
+        let (stop, worker) = serve_presets_on(rx, false, vec![0; 0x1000]);
+        assert_eq!(requester.request_preset(Duration::from_secs(5)), Ok(None), "a later read still succeeds");
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("worker");
+    }
+
+    /// A retry right after a timed-out read, while a stalled worker may still hold that read's
+    /// buffer, is refused busy: no second request, so no second buffer.
+    #[test]
+    fn a_retry_within_the_margin_after_a_timeout_is_refused_busy() {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new(0, 4096));
+        *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
+        let requester = StateRequester::new(tx, Arc::clone(&shared));
+        assert!(requester.request_preset(Duration::from_millis(5)).is_err(), "the first read times out");
+        let stalled = rx.try_recv().expect("the first request is queued");
+        // The worker stalls past the read's timeout, and the retry comes at once.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(matches!(requester.request_preset(Duration::from_millis(5)), Err(StateError::Busy)), "refused busy");
+        assert!(rx.try_recv().is_err(), "no second request, so no second buffer");
+        drop(stalled);
+    }
+
+    /// A reply the requester does not take (here one that is not a preset copy) gives its buffer
+    /// back to the spare, so the next read has one.
+    #[test]
+    fn an_unexpected_reply_to_a_preset_request_returns_its_buffer() {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new(0, 4096));
+        *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
+        let requester = StateRequester::new(tx, Arc::clone(&shared));
+        let asked = std::thread::spawn(move || requester.request_preset(Duration::from_secs(5)));
+        let request = rx.recv_timeout(Duration::from_secs(5)).expect("the request is queued");
+        assert!(request.reply.try_send(Reply::Behind(request.buffer)).is_ok());
+        assert!(matches!(asked.join().expect("the requester ends"), Err(StateError::Failed(_))));
+        assert!(spare_lock(&shared.preset_buffer).is_some(), "the buffer is back in the spare");
+    }
+
+    /// A preset request hands the spare buffer itself to the worker, which copies into it: no new
+    /// buffer is allocated for the request.
+    #[test]
+    fn a_preset_request_hands_over_the_spare_buffer_itself() {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new(0, 4096));
+        let spare = preset_spare_buffer();
+        let spare_ptr = spare.as_ptr();
+        *spare_lock(&shared.preset_buffer) = Some(spare);
+        let requester = StateRequester::new(tx, shared);
+        // No worker answers: the request times out, and its buffer is with the request.
+        assert!(requester.request_preset(Duration::from_millis(1)).is_err());
+        let request = rx.try_recv().expect("the request is queued");
+        assert_eq!(request.buffer.as_ptr(), spare_ptr, "the spare buffer itself");
+        assert!(request.buffer.capacity() >= synth_state::PRESET_BYTES);
+    }
+
+    /// A reply into a slot already full is not waited for: the worker keeps the buffer (in the spare)
+    /// and goes on, whether the reply is an answer or a preset copy.
+    #[test]
+    fn a_full_reply_slot_does_not_block_the_worker() {
+        let (queue_tx, queue_rx) = mpsc::channel::<StateRequest>();
+        drop(queue_tx);
+        let (reply, _held) = mpsc::sync_channel(1);
+        reply.try_send(Reply::Busy(Vec::new())).expect("fills the slot");
+        let (done, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let (spare, preset_spare, threads, parked) =
+                (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+            let queue = StateQueue { rx: &queue_rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, preset_spare: &preset_spare, threads: &threads, parked: &parked };
+            answer(&queue, &reply, Reply::Behind(Vec::with_capacity(4321)));
+            let kept = spare_lock(&spare).as_ref().map(Vec::capacity);
+            done.send(kept).expect("reported");
+        });
+        let kept = finished.recv_timeout(Duration::from_secs(2)).expect("the answer did not wait for the slot");
+        assert_eq!(kept, Some(4321), "the buffer is kept for the next read");
+        worker.join().expect("worker");
+    }
+
+    /// The worker's answer to a preset request goes through the slot the requester made, to the
+    /// requester that waits on it: the answer fits the slot without the worker waiting.
+    #[test]
+    fn a_preset_answer_reaches_the_requester_through_its_slot() {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new(0, 4096));
+        *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
+        let requester = StateRequester::new(tx, shared);
+        let asked = std::thread::spawn(move || requester.request_preset(Duration::from_secs(5)));
+        let request = rx.recv_timeout(Duration::from_secs(5)).expect("the request is queued");
+        assert!(request.reply.try_send(Reply::Busy(request.buffer)).is_ok(), "the answer fits the slot");
+        assert!(matches!(asked.join().expect("the requester ends"), Err(StateError::Busy)));
+    }
+
     /// Finished delta threads are joined by the next request, so a long-running engine keeps no
     /// list of dead threads.
     #[test]
@@ -1202,5 +1901,68 @@ mod tests {
         }
         assert_eq!(threads.pending(), 1, "only the newest thread is still listed");
         threads.close_and_join();
+    }
+
+    /// The first unboosted request asks for a 30 ms pause, not the 80 ms default, and the first boosted
+    /// one keeps the default. Once a pause was measured, both use it.
+    #[test]
+    fn an_unboosted_first_capture_estimates_its_pause_at_30_ms() {
+        let (tx, rx) = mpsc::channel();
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        let mut card = CardSlot::new(None);
+        let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut captures = Captures::default();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut ahead = |pause, boost| {
+            seen.borrow_mut().push((pause, boost));
+            false
+        };
+        let (reply, _) = mpsc::sync_channel(1);
+        tx.send(StateRequest { reply, buffer: Vec::new(), until, boost: false, kind: RequestKind::Capture }).expect("queued");
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut ahead, &mut |_, _| None);
+        assert_eq!(*seen.borrow(), vec![(UNBOOSTED_FIRST_PAUSE, false)], "unboosted: 30 ms");
+        let (reply, _) = mpsc::sync_channel(1);
+        tx.send(StateRequest { reply, buffer: Vec::new(), until, boost: true, kind: RequestKind::Capture }).expect("queued");
+        serve(&mut m, &queue, &mut card, false, false, &mut captures, &mut ahead, &mut |_, _| None);
+        assert_eq!(seen.borrow()[1], (FIRST_PAUSE, true), "boosted: the 80 ms default");
+    }
+
+    /// An unboosted capture that gives way does not lengthen the expected pause (it sized nothing a
+    /// boost would wait for), so the next capture's estimate stays put.
+    #[test]
+    fn an_unboosted_give_way_does_not_lengthen_the_expected_pause() {
+        let mut captures = Captures::default();
+        let soon = Instant::now() + Duration::from_secs(5);
+        let mut looks = 0;
+        let (reply, _) = serve_one_as(false, soon, &mut captures, &mut |_, _| {
+            looks += 1;
+            (looks >= 3).then_some(GiveWay::Behind)
+        });
+        assert!(matches!(reply, Some(Reply::Behind(_))), "gave way");
+        assert!(captures.take_paused(), "it had paused");
+        assert_eq!(captures.expected_pause_for(false), UNBOOSTED_FIRST_PAUSE, "not lengthened by the unboosted give-way");
+    }
+
+    /// After an unboosted capture gives way after a pause longer than the estimate, the next unboosted
+    /// request needs the longer one: the estimate grows, to twice the time it reached, capped at the
+    /// expected pause. The boosted expectation is untouched.
+    #[test]
+    fn an_unboosted_give_way_raises_the_unboosted_estimate() {
+        let mut captures = Captures::default();
+        let soon = Instant::now() + Duration::from_secs(5);
+        let mut looks = 0;
+        let (reply, _) = serve_one_as(false, soon, &mut captures, &mut |_, _| {
+            looks += 1;
+            std::thread::sleep(Duration::from_millis(20));
+            (looks >= 3).then_some(GiveWay::Behind)
+        });
+        assert!(matches!(reply, Some(Reply::Behind(_))), "gave way");
+        assert!(captures.take_paused(), "it had paused");
+        let grown = captures.expected_pause_for(false);
+        assert!(grown > UNBOOSTED_FIRST_PAUSE, "the next unboosted request needs the longer pause: {grown:?}");
+        assert!(grown <= FIRST_PAUSE, "capped at the expected pause: {grown:?}");
+        assert_eq!(captures.expected_pause(), FIRST_PAUSE, "the boosted expectation is untouched");
     }
 }

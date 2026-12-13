@@ -142,6 +142,11 @@ impl Setting {
         self.floor.store(frames, Ordering::Relaxed);
     }
 
+    /// The least fill the host is kept at (see [`set_floor`](Self::set_floor)).
+    pub fn floor(&self) -> usize {
+        self.floor.load(Ordering::Relaxed)
+    }
+
     /// Engine frames to keep queued: the choice, but not below the floor.
     #[must_use]
     pub fn fill_frames(&self) -> usize {
@@ -320,7 +325,12 @@ impl VxtEmulator {
         let pull = self.host_pull();
         // For an engine started later too, with or without a port here.
         self.hub.set_host_pull(pull);
+        let least = self.hub.least_fill();
         if let Some(port) = self.audio.as_ref() {
+            // The least fill an unboosted capture keeps queued (see `AudioPort::set_fill_floor`).
+            if port.fill_floor() != least {
+                port.set_fill_floor(least);
+            }
             if port.fill_setting() != want {
                 port.set_target_fill(want);
             }

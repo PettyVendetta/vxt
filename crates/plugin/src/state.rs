@@ -11,24 +11,41 @@
 //!   for a change: the change log ([`Change`]) records what kinds of change came since the newest
 //!   delta (a program change, an edit, a controller, `SysEx`, a disk operation). Playing notes is
 //!   no change, so with nothing changed nothing is captured, however long the synth plays. A
-//!   capture pauses the engine for 13–77 ms and must never be heard. It is due once the last
-//!   change is [`SETTLE`] old and nothing is played ([`SavedState::capture_blocked_by`]: the
-//!   transport, a held note, a note-on's window); a state changed while the synth is played is
-//!   captured once that stops. Sound alone (a held-over tail, a patch that never goes quiet) does
-//!   not hold the capture back. The engine keeps the host from running dry through the pause: it
-//!   first queues enough audio for the pause it expects (up to [`vxt_engine::PREBUFFER`] frames
-//!   more than its fill, none at a large BUFFER setting), so a note sent in that short window is
-//!   heard up to about 100 ms late, never cut; and if the audio queued still runs low, the capture
-//!   gives way (`vxt_engine::StateError::Behind`) and is tried again after a short wait, longer
-//!   each time in a row up to 30 s ([`BEHIND_RETRY`]); a new change starts the waits over. A capture also gives way to any MIDI or
-//!   panel input that comes while it runs (`vxt_engine::StateError::Yielded`): it is tried again
-//!   after [`YIELD_RETRY`], once nothing holds it back. The playing windows are measured in processed audio, not in wall
-//!   time ([`SavedState::note_block`]): an offline render, however fast or slow, reads as real time
-//!   does. A host that stops processing while the synth sounds keeps captures back; one that
-//!   stops once the output is silent ends a note-on's window after [`NOTE_QUIET`] without a block
-//!   (nobody plays through the plugin then). A held note or a playing transport stands as the
-//!   last block left it; a reset, a deactivation or a new engine port forgets them, so a lost
-//!   note-off never holds captures back for good. Closing the editor takes one more, if
+//!   capture pauses the engine for 13–77 ms and must never be heard. It is due once the last change
+//!   is [`SETTLE`] old and nothing is played ([`SavedState::capture_blocked_by`]: a held note, a
+//!   note-on's window); a state changed while the synth is played is captured once that stops.
+//!   Sound alone (a held-over tail, a patch that never goes quiet) does not hold the capture back,
+//!   and neither does a playing transport. A capture then never raises the engine's pre-buffer
+//!   ([`vxt_engine::StateRequester::request_work_with_boost`]): it runs only when the audio already
+//!   queued covers its pause, and otherwise is answered `vxt_engine::StateError::Behind` and retried
+//!   after the wait for an engine behind. External input at or over [`INPUT_FLOOR`] (about -60 dBFS,
+//!   within the last [`INPUT_QUIET`] of processed audio) holds the pre-buffer back the same way, since
+//!   a raised one would stamp the host's clock, notes and input late. Under a playing transport or
+//!   input in use, a capture runs unboosted: the audio queued must cover one host callback's pull,
+//!   the fill's margin, the capture floor and its pause, and the first pause is estimated at 30 ms
+//!   (`vxt_engine::StateRequester`). So saves during playback happen only at BUFFER Normal, with
+//!   host blocks up to about 1,024 frames and short pauses (around 50 ms or less); 2,048-frame blocks
+//!   are refused. At Low and Lowest the queue never covers the pause. A host
+//!   whose transport runs all the time (VCV Rack's VCV Host, a DAW looping while the user tweaks a
+//!   patch) gets its full state saved only at those settings, and otherwise once the transport stops.
+//!   The preset save still covers the patch meanwhile. A fill that underruns chronically takes no
+//!   unboosted capture.
+//!   Without either hold, the engine keeps the host from running dry through the pause: it first
+//!   queues enough audio for the pause it expects (its floor and the pause, up to
+//!   [`vxt_engine::PREBUFFER`] frames more than its fill), so a note sent in that short window is
+//!   heard up to about 100 ms late, never cut; and
+//!   if the audio queued still runs low, the capture gives way (`vxt_engine::StateError::Behind`)
+//!   and is tried again after a short wait, longer each time in a row up to 30 s
+//!   ([`BEHIND_RETRY`]); a new change starts the waits over. A capture also gives way to any MIDI
+//!   or panel input that comes while it runs (`vxt_engine::StateError::Yielded`): it is tried again
+//!   after [`YIELD_RETRY`], once nothing holds it back. The playing windows are measured in
+//!   processed audio, not in wall time ([`SavedState::note_block`]): an offline render, however
+//!   fast or slow, reads as real time does. A host that stops processing while the synth sounds
+//!   keeps captures back; one that stops once the output is silent ends a note-on's window after
+//!   [`NOTE_QUIET`] without a block (nobody plays through the plugin then). A held note stands as
+//!   the last block left it, and so does a playing transport for the work copy's read-back
+//!   ([`SavedState::playing_reason`]); a reset, a deactivation or a new engine port forgets them,
+//!   so a lost note-off never holds captures back for good. Closing the editor takes one more, if
 //!   changed and not playing; deactivating the plugin takes one, if changed, on a helper thread. A
 //!   capture begun before the last change settled leaves it logged for the next one.
 //! - No state is taken while a flow drives the OS through its Disk screens: the engine answers
@@ -66,6 +83,9 @@ pub const REFRESH_TIMEOUT: Duration = Duration::from_millis(2500);
 /// browse through patches moves it on with each step, so one capture follows the edit instead of
 /// one per step; short enough that a save made a moment after the edit finds it.
 pub const SETTLE: Duration = Duration::from_secs(1);
+/// A preset read is due at most this long after the first change not yet read, however the changes
+/// keep coming: a controller sweep or a run of `SysEx` must not hold the read back until it stops.
+pub const PRESET_CAP: Duration = Duration::from_secs(3);
 /// After any note-on (any channel), the synth counts as playing until this much audio has been
 /// processed, even when no note is held: a player or a sequencer pauses between notes, and a
 /// capture in the gap would land on the next one. Two seconds is a bar at 120 bpm.
@@ -74,6 +94,14 @@ pub const NOTE_QUIET: Duration = Duration::from_secs(2);
 /// release or an effect tail that dies away is still sound, and a capture that pauses the engine
 /// would cut it.
 pub const SOUND_QUIET: Duration = Duration::from_millis(300);
+/// The peak of external input that counts as in use: about -60 dBFS (1e-3). Quieter input (a noise
+/// floor of an interface with its gain up, from -80 to -60 dBFS) does not hold the pre-buffer back,
+/// so a capture may then shift the input's alignment against the output for the length of the boost.
+pub const INPUT_FLOOR: f32 = 1e-3;
+/// External input counts as in use for this much processed audio after its last block at or over
+/// [`INPUT_FLOOR`]: while it does, a capture may not raise the engine's pre-buffer (see
+/// [`SavedState::boost_hold`]).
+pub const INPUT_QUIET: Duration = Duration::from_secs(1);
 /// A block sounds when its swing reaches this (either channel, before the output gain): -80 dBFS,
 /// well under anything audible. The swing is the distance from the output's running DC level
 /// ([`OutputLevel`]), not from zero: a silent engine still puts out a small DC offset, up to about
@@ -120,7 +148,7 @@ fn ns_since_epoch(at: Instant) -> u64 {
 
 /// Wall-clock seconds, for perf.log. Profiling builds only.
 #[cfg(feature = "profiling")]
-fn wall_secs() -> f64 {
+pub(crate) fn wall_secs() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 /// How often the background refresher looks at the clock.
@@ -410,6 +438,23 @@ pub struct SavedState {
     changes: AtomicU8,
     /// When the last change came, as nanoseconds from the epoch plus one; zero for none.
     last_change: AtomicU64,
+    /// When the first change not yet read by a preset read came, in the same form as
+    /// `last_change`; zero for none. Set only while zero, so it keeps the first change of a run.
+    /// Only a patch, edit, `SysEx` or disk change sets it: a controller never makes a read due.
+    preset_first: AtomicU64,
+    /// When the last patch, edit, `SysEx` or disk change came, in the same form as `last_change`.
+    /// The settle of a preset read waits for these only, so controllers never delay it.
+    preset_last: AtomicU64,
+    /// How many patch inputs (a [`Change::Patch`], [`Change::Edit`] or [`Change::SysEx`]) have
+    /// come since the plugin was created. Never reset: a preset apply keeps the count it was armed
+    /// at and ends when it moves. Counted on the audio thread, read by the preset read.
+    patch_inputs: AtomicU64,
+    /// How many user changes have been logged (a [`Change::Patch`], [`Change::Edit`],
+    /// [`Change::SysEx`] or [`Change::Disk`]), since the plugin was created (never reset). Controllers
+    /// and other changes are not counted: a stream of them must not lift a failed apply's freeze. A
+    /// failed preset apply keeps the count it ended at, so a user change logged after it lifts the
+    /// freeze on the stored preset.
+    logged: AtomicU64,
     /// One bit per (channel, note): set while the note is held. 16 channels x 128 notes.
     held: [AtomicU64; 32],
     /// How much audio the host has processed, in nanoseconds at the host's rate: the clock the
@@ -417,7 +462,8 @@ pub struct SavedState {
     processed: AtomicU64,
     /// Where `processed` stood when the last note-on came (any channel), plus one; zero for none.
     last_note_on: AtomicU64,
-    /// Whether the host's transport played in the last audio block.
+    /// Whether the host's transport played in the last audio block. It holds no capture back, but
+    /// it counts as playing for the work copy's read-back ([`SavedState::playing_reason`]).
     transport_playing: AtomicBool,
     /// When the last audio block came (wall time), in the same form as `last_change` (see
     /// [`SavedState::last_block_age`]).
@@ -434,6 +480,9 @@ pub struct SavedState {
     /// Where `processed` stood after the last block whose swing reached [`SOUND_FLOOR`], in the
     /// same form as `last_note_on`.
     last_sound: AtomicU64,
+    /// Where `processed` stood after the last block of external input at or over [`INPUT_FLOOR`] (its
+    /// peak reached it), in the same form as `last_note_on`. See [`SavedState::note_input`].
+    last_input: AtomicU64,
     /// Held while a refresh runs, so the refresher and a flush never ask the engine at once.
     turn: Mutex<()>,
     refresher_started: AtomicBool,
@@ -519,7 +568,18 @@ impl SavedState {
     pub fn note_change(&self, change: Change) {
         self.engine_changed.store(true, Ordering::Relaxed);
         self.changes.fetch_or(change.bit(), Ordering::Relaxed);
-        self.last_change.store(ns_since_epoch(Instant::now()).saturating_add(1), Ordering::Relaxed);
+        let stamp = ns_since_epoch(Instant::now()).saturating_add(1);
+        self.last_change.store(stamp, Ordering::Relaxed);
+        if matches!(change, Change::Patch | Change::Edit | Change::SysEx | Change::Disk) {
+            self.logged.fetch_add(1, Ordering::Relaxed);
+        }
+        if matches!(change, Change::Patch | Change::Edit | Change::SysEx) {
+            self.patch_inputs.fetch_add(1, Ordering::Relaxed);
+        }
+        if matches!(change, Change::Patch | Change::Edit | Change::SysEx | Change::Disk) {
+            self.preset_last.store(stamp, Ordering::Relaxed);
+            let _ = self.preset_first.compare_exchange(0, stamp, Ordering::Relaxed, Ordering::Relaxed);
+        }
         let run = self.behind_run.load(Ordering::Relaxed);
         if run != 0 && self.change_reset_run.swap(run, Ordering::Relaxed) != run {
             self.forget_behind();
@@ -562,7 +622,8 @@ impl SavedState {
     /// and a host that stops processing leaves them where they stood (but for a silent note-on's,
     /// see [`SavedState::playing_reason`]). The transport and the held
     /// notes stand as the last block left them too, until a block, a reset, a deactivation or a new
-    /// engine port changes them ([`SavedState::note_stopped`]).
+    /// engine port changes them ([`SavedState::note_stopped`]). The transport alone holds no
+    /// capture back ([`SavedState::capture_blocked_by`]).
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -570,11 +631,17 @@ impl SavedState {
         reason = "a block is far below 2^52 frames, and a non-positive rate adds nothing"
     )]
     pub fn note_block(&self, playing: bool, frames: usize, rate: f64, at: Instant) {
+        let held = self.boost_hold().is_some();
         self.transport_playing.store(playing, Ordering::Relaxed);
         self.last_block.store(ns_since_epoch(at).saturating_add(1), Ordering::Relaxed);
         if rate > 0.0 {
             let ns = (frames as f64 * 1e9 / rate).round() as u64;
             self.processed.fetch_add(ns, Ordering::Relaxed);
+        }
+        // The hold ending (the transport stopped with no input in use, or the input went quiet) ends the
+        // wait a held capture left: the next capture is asked at once. A stop while the hold runs on does not.
+        if held && self.boost_hold().is_none() {
+            self.forget_behind();
         }
     }
 
@@ -622,8 +689,9 @@ impl SavedState {
     }
 
     /// What made the engine behind may have changed (a new engine, a BUFFER choice or floor, a
-    /// host load), or a new change waits to be captured: the next capture is asked for without the wait [`BEHIND_RETRY`] set, and
-    /// counts from the first wait again. Lock-free: the audio thread calls it for a new floor.
+    /// host load, the hold ending after it kept a capture back: see [`SavedState::note_block`]), or a new change waits to be
+    /// captured: the next capture is asked for without the wait [`BEHIND_RETRY`] set, and counts
+    /// from the first wait again. Lock-free: the audio thread calls it for a new floor.
     pub(crate) fn forget_behind(&self) {
         self.behind_resets.fetch_add(1, Ordering::Relaxed);
     }
@@ -636,7 +704,8 @@ impl SavedState {
 
     /// Processing stopped or started over (the host's reset or deactivation, a new engine port):
     /// no note is held and the transport is not playing until a block says so again. A note-off
-    /// lost on the way, or a transport left playing, would otherwise hold every capture back.
+    /// lost on the way would otherwise hold every capture back, and a transport left playing would
+    /// hold the work copy's read-back back for good.
     pub fn note_stopped(&self) {
         self.clear_held();
         self.transport_playing.store(false, Ordering::Relaxed);
@@ -682,6 +751,42 @@ impl SavedState {
         last != 0 && Duration::from_nanos(ns_since_epoch(now).saturating_sub(last - 1)) < window
     }
 
+    /// How many patch inputs have come since the plugin was created (see `patch_inputs`).
+    #[must_use]
+    pub(crate) fn patch_inputs(&self) -> u64 {
+        self.patch_inputs.load(Ordering::Relaxed)
+    }
+
+    /// How many user changes have been logged (see `logged`).
+    #[must_use]
+    pub(crate) fn logged_changes(&self) -> u64 {
+        self.logged.load(Ordering::Relaxed)
+    }
+
+    /// Whether a preset read is due at `now`: a change not yet read is [`SETTLE`] old with no
+    /// newer one, or [`PRESET_CAP`] old whatever came since. Unlike [`SavedState::refresh_due`] it
+    /// waits for no quiet: notes held, the transport playing and note-ons do not hold it back.
+    #[must_use]
+    pub(crate) fn preset_due(&self, now: Instant) -> bool {
+        let first = self.preset_first.load(Ordering::Relaxed);
+        first != 0
+            && (!Self::within(&self.preset_last, now, SETTLE)
+                || !Self::within(&self.preset_first, now, PRESET_CAP))
+    }
+
+    /// Takes the pending preset read: clears the first change not yet read and returns its stamp
+    /// (zero when none was pending). A read that fails puts the stamp back with
+    /// [`SavedState::preset_read_failed`].
+    pub(crate) fn begin_preset_read(&self) -> u64 {
+        self.preset_first.swap(0, Ordering::Relaxed)
+    }
+
+    /// Puts back the stamp a failed preset read took, so it is due again, unless a change has
+    /// since started a new one.
+    pub(crate) fn preset_read_failed(&self, taken: u64) {
+        let _ = self.preset_first.compare_exchange(0, taken, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
     /// Whether the state changed since the newest delta was taken: the change log is not empty.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
@@ -695,7 +800,8 @@ impl SavedState {
     }
 
     /// Whether the background refresher should take a delta now: the change log is not empty, the
-    /// last change is [`SETTLE`] old, nothing is played ([`SavedState::capture_blocked_by`]), and
+    /// last change is [`SETTLE`] old, no note is held and no note-on's window is open
+    /// ([`SavedState::capture_blocked_by`]; a playing transport alone does not hold it back), and
     /// no busy answer within [`BUSY_RETRY`], given-way capture within [`YIELD_RETRY`], engine
     /// behind within [`BEHIND_RETRY`] or failure within [`FAILED_RETRY`] holds it back. Nothing
     /// overrides playing.
@@ -747,9 +853,13 @@ impl SavedState {
     }
 
     /// What says the synth plays at `now`, if anything: the last block's transport plays, a note
-    /// is held, less than [`NOTE_QUIET`] of audio was processed since the last note-on, or less
-    /// than [`SOUND_QUIET`] since the output last sounded. Measured in processed audio (see
-    /// [`SavedState::note_block`]), with one exception: the note-on window also ends once the
+    /// is held, less than [`NOTE_QUIET`] of audio was processed since the last note-on (the last
+    /// two as in [`SavedState::capture_blocked_by`]), or less than [`SOUND_QUIET`] since the
+    /// output last sounded. The transport counts here, though it
+    /// holds no capture back: the work copy's read-back from the internal disk copies the whole
+    /// disk on the emulation thread without the capture's pre-buffering or giving way, so it
+    /// waits for the transport to stop too ([`SavedState::is_quiet`]). Measured in processed audio
+    /// (see [`SavedState::note_block`]), with one exception: the note-on window also ends once the
     /// output has been silent for [`SOUND_QUIET`] of processed audio and no block has come for
     /// [`NOTE_QUIET`] of wall time at `now`. Nobody plays through the plugin then (a host that
     /// stops processing once a short note has died away); a host that stops while the output
@@ -758,7 +868,35 @@ impl SavedState {
     /// An instance that never sounded has `last_sound` zero (never), so it is silent; the same for
     /// `last_note_on`.
     pub(crate) fn playing_reason(&self, now: Instant) -> Option<&'static str> {
-        self.capture_blocked_by(now).or_else(|| self.sounding().then_some("sound"))
+        if self.transport_playing.load(Ordering::Relaxed) {
+            Some("transport")
+        } else {
+            self.capture_blocked_by(now).or_else(|| self.sounding().then_some("sound"))
+        }
+    }
+
+    /// What holds the engine's pre-buffer back, if anything: the host's transport plays in the last
+    /// block (`"transport"`), or external input at or over [`INPUT_FLOOR`] came in the last [`INPUT_QUIET`]
+    /// of processed audio (`"input"`). A capture asked while this holds is run only if the audio
+    /// queued already covers its pause, and the engine raises nothing for it: the pre-buffer would
+    /// stamp the notes and the input late. Atomics only.
+    #[must_use]
+    pub fn boost_hold(&self) -> Option<&'static str> {
+        if self.transport_playing.load(Ordering::Relaxed) {
+            Some("transport")
+        } else if self.processed_within(&self.last_input, INPUT_QUIET) {
+            Some("input")
+        } else {
+            None
+        }
+    }
+
+    /// Note the peak level of a block of external input that was fed to the engine: a peak at or
+    /// over [`INPUT_FLOOR`] is input in use (so is one whose peak is not a number). Atomics only.
+    pub fn note_input(&self, peak: f32) {
+        if peak >= INPUT_FLOOR || peak.is_nan() {
+            self.last_input.store(self.processed_stamp(), Ordering::Relaxed);
+        }
     }
 
     /// Whether less than [`SOUND_QUIET`] of audio was processed since the output last sounded.
@@ -786,17 +924,17 @@ impl SavedState {
         due
     }
 
-    /// What holds a capture back at `now`, if anything: the synth is played (the last block's
-    /// transport plays, a note is held, a note-on's window is open, as in
-    /// [`SavedState::playing_reason`]). Sound alone does not: the engine queues enough audio
-    /// ahead for the pause first (see the module docs).
+    /// What holds a capture back at `now`, if anything: a note is held, or a note-on's window is
+    /// open. Sound alone does not: the engine queues enough audio ahead for the pause first (see
+    /// the module docs). A playing transport does not either: the engine pre-buffers for the pause
+    /// and a capture gives way to any MIDI or panel input, so a host whose transport runs all the
+    /// time (VCV Rack's VCV Host, a DAW looping while the user tweaks a patch) still gets its state
+    /// saved, while the notes keep captures off while the synth is played.
     #[must_use]
     pub fn capture_blocked_by(&self, now: Instant) -> Option<&'static str> {
         let sounding = self.sounding();
         let idle = self.last_block_age(now).is_none_or(|age| age >= NOTE_QUIET);
-        if self.transport_playing.load(Ordering::Relaxed) {
-            Some("transport")
-        } else if self.held_notes() > 0 {
+        if self.held_notes() > 0 {
             Some("held notes")
         } else if self.processed_within(&self.last_note_on, NOTE_QUIET) && (sounding || !idle) {
             Some("note-on")
@@ -889,8 +1027,7 @@ impl SavedState {
         }
     }
 
-    /// Hold the refresh turn, as a refresh in progress does (tests only).
-    #[cfg(test)]
+    /// Hold the refresh turn, as a refresh in progress does: no two requests to the engine at once.
     pub(crate) fn hold_turn(&self) -> MutexGuard<'_, ()> {
         Self::lock(&self.turn)
     }
@@ -948,6 +1085,8 @@ impl Hub {
         // one, so the project's copy, if it has one, is set next; a project saved before that
         // field existed has none, and must not keep this instance's.
         self.clear_work_copy();
+        // The `preset` field sorts after this one and is set next, if the project has one.
+        self.preset.clear();
         #[cfg(test)]
         self.run_point("host load cleared");
         match decoded {
@@ -978,22 +1117,30 @@ impl Hub {
     /// Ask the running engine for a fresh delta within `timeout` and keep it as the newest, with the
     /// work copy read from the same capture (see `work_copy`). Blocks for up to `timeout`, so only
     /// the refresher and the flush helper call it, never a host callback.
-    pub(crate) fn take_delta(&self, timeout: Duration) -> Refresh {
+    ///
+    /// Also returns the hold (see `SavedState::boost_hold`) the capture was asked under: `None` when it
+    /// may raise the pre-buffer.
+    pub(crate) fn take_delta(&self, timeout: Duration) -> (Refresh, Option<&'static str>) {
         // Read before the requester: a reset or a load after it keeps its work copy and its delta.
         let epoch = self.work.epoch();
         #[cfg(test)]
         if let Some(delta) = SavedState::lock(&self.saved.stand_in).clone() {
-            return self.take_delta_from(epoch, self.generation(), || Ok((delta, StateTiming::default(), None)));
+            let outcome = self.take_delta_from(epoch, self.generation(), || Ok((delta, StateTiming::default(), None)));
+            return (outcome, None);
         }
         let Some((requester, generation)) = self.ready_requester() else {
-            return Refresh::NotReady;
+            return (Refresh::NotReady, None);
         };
-        self.take_delta_from(epoch, generation, || requester.request_work(timeout))
+        // A capture while the transport plays or input is in use may not raise the pre-buffer: the
+        // engine runs it only if the audio queued already covers its pause (see `boost_hold`).
+        let held = self.saved.boost_hold();
+        let outcome = self.take_delta_from(epoch, generation, || requester.request_work_with_boost(timeout, held.is_none()));
+        (outcome, held)
     }
 
     /// [`Hub::take_delta`] from the `capture` of the ready engine of `generation`, requested at the
     /// work copy's `epoch`.
-    fn take_delta_from(
+    pub(crate) fn take_delta_from(
         &self,
         epoch: u64,
         generation: u64,
@@ -1001,7 +1148,7 @@ impl Hub {
     ) -> Refresh {
         // The machine before the rebuild is decided, or before it finished, is no state to keep
         // (see `keep_capture`): asked again, like a busy engine, once it is.
-        if self.rebuild_pending() {
+        if self.rebuild_pending() || self.preset_pending() {
             return Refresh::Busy;
         }
         match capture() {
@@ -1048,20 +1195,40 @@ impl Hub {
     /// the engine a reset replaces ([`Hub::replaced_by_reset`], marked before the reset's clear).
     /// Returns whether it was kept.
     pub(crate) fn keep_capture(&self, delta: &[u8], part: Option<&vxt_engine::PatchPart>, epoch: u64, generation: u64) -> bool {
-        let current = || {
-            self.work.epoch() == epoch
-                && self.generation() == generation
-                && !self.replaced_by_reset(generation)
-                && !self.host_load_starting()
-                && !self.rebuild_pending()
-        };
-        if !self.saved.store_if(delta, current) {
+        if !self.saved.store_if(delta, || self.capture_current(epoch, generation)) {
             return false;
         }
         if let Some(card) = self.engine_card() {
             self.keep_work_copy(part, card, epoch);
+            // The preset is written from the same patch part, so it is never older than the delta.
+            if let Some(part) = part {
+                self.keep_capture_preset(part, epoch, generation);
+            }
         }
         true
+    }
+
+    /// Whether a capture (or a preset read) requested at the work copy's `epoch` from the engine of
+    /// `generation` is still the one to keep: the same epoch and engine, not replaced by a reset,
+    /// no host load's start pending, and no rebuild pending. See [`Hub::keep_capture`].
+    pub(crate) fn capture_current(&self, epoch: u64, generation: u64) -> bool {
+        self.work.epoch() == epoch
+            && self.generation() == generation
+            && !self.replaced_by_reset(generation)
+            && !self.host_load_starting()
+            && !self.rebuild_pending()
+            && !self.preset_pending()
+    }
+
+    /// Write the MIDI clock guard's lines the worker kept into perf.log, with their wall times
+    /// (profiling builds only; see `StateRequester::take_guard_lines`).
+    #[cfg(feature = "profiling")]
+    fn flush_guard_lines(&self) {
+        if let Some((requester, _)) = self.ready_requester() {
+            for (stamp, line) in requester.take_guard_lines() {
+                crate::perf::note_line(format!("t={stamp:.3} midi-guard {line}"));
+            }
+        }
     }
 
     /// One refresh: take the change log, take a delta, and record how it went
@@ -1074,7 +1241,9 @@ impl Hub {
         let before = usage::process_usage().unwrap_or_default();
         #[cfg(feature = "profiling")]
         let started = Instant::now();
-        let outcome = self.take_delta(REFRESH_TIMEOUT);
+        let (outcome, held) = self.take_delta(REFRESH_TIMEOUT);
+        #[cfg(not(feature = "profiling"))]
+        let _ = held;
         #[cfg(feature = "profiling")]
         let wall = started.elapsed();
         #[cfg(feature = "profiling")]
@@ -1082,6 +1251,7 @@ impl Hub {
         self.saved.refresh_ended(outcome, taken, now);
         #[cfg(feature = "profiling")]
         {
+            self.flush_guard_lines();
             let faults = after.minor_faults.saturating_sub(before.minor_faults);
             let major = after.major_faults.saturating_sub(before.major_faults);
             let rss_grow = after.peak_rss_bytes.saturating_sub(before.peak_rss_bytes);
@@ -1106,7 +1276,10 @@ impl Hub {
                 Refresh::Failed => line("failed", None),
                 // Every 2 s while the synth gets input at the wrong moments: one line a minute is enough.
                 Refresh::Yielded if self.saved.log_yield(now) => line("gave way", None),
-                Refresh::Behind => line("behind", None),
+                Refresh::Behind => match held {
+                    Some(why) => line(&format!("behind (held: {why} plays, no pre-buffer)"), None),
+                    None => line("behind", None),
+                },
                 // Asked again every `BUSY_RETRY` while a flow runs: not worth a line each time.
                 Refresh::Yielded | Refresh::Busy | Refresh::NotReady => {}
             }
@@ -1116,7 +1289,8 @@ impl Hub {
     /// Take a delta now, on a helper thread, if the state changed since the newest one. Used when
     /// the editor closes and when the plugin is deactivated; neither waits for the refresh.
     /// Refused once the plugin is being dropped (the state would not be saved any more), and while
-    /// the synth is played unless the plugin is parked ([`SavedState::capture_blocked_by`]): a
+    /// a note is held or a note-on's window is open unless the plugin is parked
+    /// ([`SavedState::capture_blocked_by`]; a playing transport alone does not refuse it): a
     /// capture pauses the engine, and a deactivated plugin plays nothing. The refresher captures
     /// the change once playing stops.
     pub fn save_soon(self: &Arc<Self>) {
@@ -1193,11 +1367,19 @@ impl Hub {
                 if !parked {
                     hub.tend_work_copy(now);
                 }
+                // The preset's mute ends by its limit even when parked, so this runs each tick.
+                hub.tend_preset(now, parked);
+                if !parked {
+                    hub.read_preset(now);
+                }
                 if !parked && hub.saved.refresh_due(now) {
                     hub.run_refresh(now);
                 }
                 #[cfg(feature = "profiling")]
-                log.note(&hub, parked, now);
+                {
+                    hub.flush_guard_lines();
+                    log.note(&hub, parked, now);
+                }
             }
         });
     }
@@ -1325,7 +1507,7 @@ fn engine_line(prev: &vxt_engine::Stats, now: &vxt_engine::Stats, wall: Duration
     let block = now.jit_block_steps.saturating_sub(prev.jit_block_steps);
     let fallback = now.jit_fallback_steps.saturating_sub(prev.jit_fallback_steps);
     format!(
-        "t={:.3} engine speed={:.2}x busy={:.0}% run_mhz={:.0} interp={:.1}% skip={:.1}% jit_compiled=+{} total={} underrun_frames=+{} produced=+{} dsp_interp=+{} dsp_native=+{} dsp_compiles=+{} dsp_failed=+{}",
+        "t={:.3} engine speed={:.2}x busy={:.0}% run_mhz={:.0} interp={:.1}% skip={:.1}% jit_compiled=+{} total={} underrun_frames=+{} skipped_frames=+{} skips=+{} skips_loud=+{} skips_forced=+{} capture_boost=+{} produced=+{} dsp_interp=+{} dsp_native=+{} dsp_compiles=+{} dsp_failed=+{}",
         wall_secs(),
         cycles / wall / 240e6,
         busy / wall * 100.0,
@@ -1335,6 +1517,11 @@ fn engine_line(prev: &vxt_engine::Stats, now: &vxt_engine::Stats, wall: Duration
         now.jit_compiled.saturating_sub(prev.jit_compiled),
         now.jit_compiled,
         now.underrun_frames.saturating_sub(prev.underrun_frames),
+        now.skipped_frames.saturating_sub(prev.skipped_frames),
+        now.skips_popped.saturating_sub(prev.skips_popped),
+        now.skips_loud.saturating_sub(prev.skips_loud),
+        now.skips_forced.saturating_sub(prev.skips_forced),
+        now.capture_boost_raised.saturating_sub(prev.capture_boost_raised),
         now.produced_frames.saturating_sub(prev.produced_frames),
         now.dsp_interpreted.saturating_sub(prev.dsp_interpreted),
         now.dsp_native.saturating_sub(prev.dsp_native),
@@ -1609,6 +1796,65 @@ mod tests {
         assert!(saved.refresh_due(settled));
     }
 
+    /// A capture may not raise the engine's pre-buffer while the host's transport plays in the last
+    /// block, or while external input at or over [`INPUT_FLOOR`] came in the last [`INPUT_QUIET`] of
+    /// processed audio. Neither holds a capture back: the boost is what is held.
+    #[test]
+    fn a_playing_transport_or_external_input_holds_the_boost() {
+        let saved = SavedState::default();
+        assert_eq!(saved.boost_hold(), None);
+        render(&saved, true, BLOCK, 0.0);
+        assert_eq!(saved.boost_hold(), Some("transport"), "the transport played in the last block");
+        render(&saved, false, BLOCK, 0.0);
+        assert_eq!(saved.boost_hold(), None, "stopped");
+
+        saved.note_input(INPUT_FLOOR / 2.0);
+        assert_eq!(saved.boost_hold(), None, "input under the threshold holds nothing");
+        saved.note_input(INPUT_FLOOR);
+        assert_eq!(saved.boost_hold(), Some("input"), "input at the threshold");
+        render(&saved, false, INPUT_QUIET.saturating_sub(BLOCK), 0.0);
+        assert_eq!(saved.boost_hold(), Some("input"), "less than a second of processed audio since");
+        render(&saved, false, BLOCK, 0.0);
+        assert_eq!(saved.boost_hold(), None, "a second of processed audio after it");
+
+        saved.note_input(0.5);
+        render(&saved, true, BLOCK, 0.0);
+        assert_eq!(saved.boost_hold(), Some("transport"), "the transport is named first");
+    }
+
+    /// A transport that stops after holding a capture back ends the wait that the held capture left
+    /// (the engine answered it `Behind`): the next capture is asked at once, as after a host load.
+    #[test]
+    fn a_transport_that_stops_ends_the_wait_it_left() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Patch);
+        let t0 = Instant::now() + SETTLE;
+        render(&saved, true, BLOCK, 0.0);
+        saved.refresh_ended(Refresh::Behind, Change::Patch.bit(), t0);
+        assert!(saved.behind_holds(t0 + BEHIND_RETRY[0] / 2), "the first wait runs");
+        render(&saved, false, BLOCK, 0.0);
+        assert!(!saved.behind_holds(t0 + BEHIND_RETRY[0] / 2), "the transport stopped: asked again at once");
+    }
+
+    /// The back-off a held capture left ends when the hold ends (the transport stops with no input in
+    /// use, or the input goes quiet with the transport stopped), not at every stop of the transport.
+    #[test]
+    fn the_back_off_ends_when_the_hold_ends_not_at_every_stop() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Patch);
+        let t0 = Instant::now() + SETTLE;
+        saved.note_input(0.5);
+        render(&saved, false, BLOCK, 0.0);
+        saved.refresh_ended(Refresh::Behind, Change::Patch.bit(), t0);
+        render(&saved, true, BLOCK, 0.0);
+        render(&saved, false, BLOCK, 0.0);
+        assert_eq!(saved.boost_hold(), Some("input"), "the transport stopped, the input still holds");
+        assert!(saved.behind_holds(t0 + BEHIND_RETRY[0] / 2), "no reset while the hold runs");
+        render(&saved, false, INPUT_QUIET, 0.0);
+        assert_eq!(saved.boost_hold(), None, "the input went quiet");
+        assert!(!saved.behind_holds(t0 + BEHIND_RETRY[0] / 2), "the hold ended: asked again at once");
+    }
+
     /// Process `audio` in 10 ms blocks (480 frames at 48 kHz), each with the output swing `swing`
     /// and the transport `playing`, all stamped at the same wall time: only the audio counts.
     fn render(saved: &SavedState, playing: bool, audio: Duration, swing: f32) {
@@ -1622,9 +1868,9 @@ mod tests {
 
     const BLOCK: Duration = Duration::from_millis(10);
 
-    /// While the transport plays, a note is held, less than [`NOTE_QUIET`] of audio was processed
-    /// since a note-on, or less than [`SOUND_QUIET`] since the output sounded, no capture is due,
-    /// however long ago the change was.
+    /// While a note is held, less than [`NOTE_QUIET`] of audio was processed since a note-on, or
+    /// less than [`SOUND_QUIET`] since the output sounded, no capture is due, however long ago the
+    /// change was. A playing transport alone holds no capture back.
     #[test]
     fn never_due_while_playing_however_long() {
         let saved = SavedState::default();
@@ -1632,9 +1878,8 @@ mod tests {
         let later = Instant::now() + Duration::from_hours(1);
 
         render(&saved, true, BLOCK, 0.0);
-        assert!(!saved.refresh_due(later), "the transport plays");
-        render(&saved, false, BLOCK, 0.0);
-        assert!(saved.refresh_due(later), "due once it stops");
+        assert!(saved.is_playing(later), "the transport plays");
+        assert!(saved.refresh_due(later), "but holds no capture back");
 
         saved.note_midi(&[0x91, 60, 100]);
         assert!(!saved.refresh_due(later), "a note is held");
@@ -1672,7 +1917,8 @@ mod tests {
     /// A host that stops processing (a gap of ten seconds and more, a stalled or suspended render)
     /// lapses no guard: the transport and a held note stand as the last block left them, and the
     /// note-on and sound windows wait for audio to be processed. Only a stop (reset, deactivation,
-    /// a new engine port) forgets the transport and the held notes.
+    /// a new engine port) forgets the transport and the held notes. The transport holds no capture
+    /// back, but it still counts as playing for the read-back.
     #[test]
     fn the_guards_hold_across_a_gap_in_the_blocks() {
         let saved = SavedState::default();
@@ -1683,9 +1929,11 @@ mod tests {
         let long = t0 + Duration::from_hours(1);
 
         render(&saved, true, BLOCK, 0.0);
-        assert!(!saved.refresh_due(gap) && !saved.refresh_due(long), "the transport played in the last block");
+        assert_eq!(saved.playing_reason(gap), Some("transport"), "the transport played in the last block");
+        assert!(saved.is_playing(long), "and stands across the gap");
+        assert!(saved.refresh_due(gap) && saved.refresh_due(long), "but holds no capture back");
         render(&saved, false, BLOCK, 0.0);
-        assert!(saved.refresh_due(gap), "the last block stopped it");
+        assert_eq!(saved.playing_reason(gap), None, "the last block stopped it");
 
         saved.note_midi(&[0x90, 60, 100]);
         render(&saved, false, NOTE_QUIET, 0.0);
@@ -1753,8 +2001,9 @@ mod tests {
         assert!(!saved.refresh_due(gap) && !saved.refresh_due(gap + Duration::from_hours(1)), "still held");
     }
 
-    /// Sound alone holds no capture back (the engine queues audio ahead for the pause). Being
-    /// played still holds it back: the transport, a held note, a note-on's window, sound or not.
+    /// Sound alone holds no capture back (the engine queues audio ahead for the pause), and neither
+    /// does a playing transport. Being played still holds it back: a held note or a note-on's
+    /// window, sound or not.
     #[test]
     fn sound_holds_no_capture_back_and_playing_still_does() {
         let saved = SavedState::default();
@@ -1775,8 +2024,42 @@ mod tests {
         render(&saved, false, NOTE_QUIET, 0.5);
         assert_eq!(saved.capture_blocked_by(settled()), None);
         render(&saved, true, BLOCK, 0.0);
-        assert_eq!(saved.capture_blocked_by(settled()), Some("transport"));
-        assert_eq!(saved.capture_waits_for(settled()), Some("transport"));
+        assert_eq!(saved.capture_blocked_by(settled()), None, "the transport alone");
+        assert_eq!(saved.capture_waits_for(settled()), None);
+        assert!(saved.refresh_due(settled()), "due while the transport plays");
+        assert_eq!(saved.playing_reason(settled()), Some("transport"), "the read-back still waits for it");
+    }
+
+    /// A host whose transport runs all the time still gets its state saved: a change is captured
+    /// between the notes of a sequenced pattern, not during them. Held notes and the note-on window
+    /// keep captures off while the synth is played, and once the pattern stops and [`NOTE_QUIET`] of
+    /// audio was processed, the capture is due although the transport still plays.
+    #[test]
+    fn a_running_transport_alone_holds_no_capture_back() {
+        let saved = SavedState::default();
+        saved.note_midi(&[0xC0, 7]);
+        let later = || Instant::now() + SETTLE;
+        for _ in 0..4 {
+            saved.note_midi(&[0x90, 60, 100]);
+            render(&saved, true, Duration::from_millis(200), 0.2);
+            assert!(!saved.refresh_due(later()), "a note is held");
+            assert!(matches!(saved.capture_waits_for(later()), Some("held notes")), "held");
+            saved.note_midi(&[0x80, 60, 0]);
+            render(&saved, true, Duration::from_millis(300), 0.2);
+            assert!(!saved.refresh_due(later()), "the note-on's window is open");
+            assert!(matches!(saved.capture_waits_for(later()), Some("note-on")), "the note-on's window");
+        }
+
+        render(&saved, true, NOTE_QUIET, 0.0);
+        assert!(saved.refresh_due(later()), "due once the pattern stopped, the transport still plays");
+        assert_eq!(saved.capture_waits_for(later()), None);
+        assert!(saved.is_playing(later()), "the transport still counts for the read-back");
+        assert_eq!(saved.playing_reason(later()), Some("transport"));
+
+        saved.note_midi(&[0x90, 60, 100]);
+        assert_eq!(saved.capture_blocked_by(later()), Some("held notes"), "a held note still blocks");
+        assert!(!saved.refresh_due(later()));
+        saved.note_midi(&[0x80, 60, 0]);
     }
 
     /// An engine behind for a capture keeps the changes and waits longer each time in a row: 1 s,
@@ -2113,5 +2396,106 @@ mod tests {
         assert!(saved.text().is_empty());
         saved.store(&[1, 2, 3, 4]);
         assert_eq!(*saved.text(), encode_base64(&[1, 2, 3, 4]));
+    }
+
+    /// The clock stamp [`SavedState::note_change`] writes for `at`.
+    fn stamp(at: Instant) -> u64 {
+        ns_since_epoch(at).saturating_add(1)
+    }
+
+    /// A preset read is due a [`SETTLE`] after the last change, not before.
+    #[test]
+    fn preset_read_due_a_settle_after_the_last_change() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Edit);
+        let t0 = Instant::now();
+        assert!(!saved.preset_due(t0 + Duration::from_millis(900)), "not settled yet");
+        assert!(saved.preset_due(t0 + SETTLE), "due a second after the edit");
+    }
+
+    /// Changes that keep coming do not hold a preset read back past [`PRESET_CAP`] after the first
+    /// change not yet read: the read is due although the last change is 0.1 s old.
+    #[test]
+    fn preset_read_due_after_cap_even_while_changes_continue() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Edit);
+        let t0 = Instant::now();
+        saved.preset_first.store(stamp(t0), Ordering::Relaxed);
+        // An edit every 0.3 s, the last at 2.9 s: 0.1 s old at 3.0 s.
+        for ms in (200..=2900).step_by(300) {
+            saved.preset_last.store(stamp(t0 + Duration::from_millis(ms)), Ordering::Relaxed);
+        }
+        assert!(!saved.preset_due(t0 + Duration::from_millis(2950)), "cap not reached yet");
+        assert!(saved.preset_due(t0 + PRESET_CAP), "due at the cap, last change still recent");
+    }
+
+    /// A held note and a playing transport do not hold a preset read back: it is due a settle
+    /// after the change all the same.
+    #[test]
+    fn preset_read_ignores_held_notes_and_the_transport() {
+        let saved = SavedState::default();
+        saved.note_midi(&[0x90, 60, 100]);
+        saved.note_block(true, 64, 48_000.0, Instant::now());
+        saved.note_midi(&[0xC0, 7]);
+        let t0 = Instant::now();
+        assert_eq!(saved.held_notes(), 1);
+        assert!(saved.preset_due(t0 + SETTLE), "playing and a note held do not wait for quiet");
+    }
+
+    /// A preset read that failed is due again: the read took the pending stamp, and putting it
+    /// back makes the read due once settled.
+    #[test]
+    fn a_failed_preset_read_is_due_again() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Patch);
+        let t0 = Instant::now();
+        assert!(!saved.preset_due(t0 + Duration::from_millis(100)));
+        let taken = saved.begin_preset_read();
+        assert_ne!(taken, 0, "the read took the stamp of the first change");
+        assert!(!saved.preset_due(t0 + Duration::from_hours(1)), "taken, so not due");
+        saved.preset_read_failed(taken);
+        assert!(saved.preset_due(t0 + SETTLE), "due again once settled, after the failure");
+    }
+
+    /// A controller or any other change never makes a preset read due: a sustain pedal or a mod
+    /// wheel must not ask the engine for a preset every second. The full capture still saves them.
+    #[test]
+    fn controllers_and_other_changes_do_not_make_a_preset_read_due() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Controller);
+        saved.note_change(Change::Other);
+        let later = Instant::now() + Duration::from_hours(1);
+        assert!(!saved.preset_due(later), "no preset read for a controller or another change");
+        assert_eq!(saved.begin_preset_read(), 0, "no first change is pending for a read");
+        assert_ne!(saved.changes() & Change::Controller.bit(), 0, "the full capture still logs it");
+    }
+
+    /// A controller does not delay a preset read past its settle: the settle waits for patch, edit,
+    /// `SysEx` and disk changes only.
+    #[test]
+    fn a_controller_does_not_delay_a_preset_read_past_its_settle() {
+        let saved = SavedState::default();
+        let t0 = Instant::now();
+        saved.preset_first.store(stamp(t0), Ordering::Relaxed);
+        saved.preset_last.store(stamp(t0), Ordering::Relaxed);
+        // A controller 0.1 s before the settle is over.
+        saved.last_change.store(stamp(t0 + Duration::from_millis(900)), Ordering::Relaxed);
+        assert!(saved.preset_due(t0 + SETTLE + Duration::from_millis(50)), "due a settle after the edit");
+    }
+
+    /// Only a patch, an edit and a `SysEx` message count as patch inputs; a controller, the disk
+    /// and anything else do not.
+    #[test]
+    fn only_patch_edit_and_sysex_count_as_patch_inputs() {
+        let saved = SavedState::default();
+        assert_eq!(saved.patch_inputs(), 0);
+        for change in [Change::Controller, Change::Disk, Change::Other] {
+            saved.note_change(change);
+            assert_eq!(saved.patch_inputs(), 0, "{change:?} is not a patch input");
+        }
+        for (change, count) in [(Change::Patch, 1), (Change::Edit, 2), (Change::SysEx, 3)] {
+            saved.note_change(change);
+            assert_eq!(saved.patch_inputs(), count, "{change:?} is a patch input");
+        }
     }
 }
