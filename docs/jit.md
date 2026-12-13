@@ -26,10 +26,15 @@ exact but lets device events land up to one compiled unit late (see *Timing mode
   * `codegen.rs`: block functions, side exits, chaining, native loops, the two-pass emission.
   * `runtime.rs`: the step thunk, the wrapping bus with the exit rule, the chain trampoline.
   * `worker.rs`: the compile threads of the asynchronous mode (see *Asynchronous compilation*).
+  * `code_cache.rs`: the code cache file, its key, format, writer thread and compaction (see
+    *Code cache*).
+  * `saved.rs`: the saved form of one block's code, defined again in a later module.
   * `lib.rs`: the cache (`Jit`), keys, statistics, the profile report.
   * `tests.rs`: differential tests against the interpreter (fixed programs, directed family tests
     and random programs).
-* `sh4` stays safe. It provides `Cpu::step_at` and `sh4::cpu::jit_layout` (field offsets).
+* `sh4` stays safe. It provides `Cpu::step_at` and `sh4::cpu::jit_layout` (field offsets). Code
+  saved in the code cache relies on the layout fingerprint in its key (see *Code cache*), so a
+  change of those offsets must change the key.
 * `machine` stays safe. It owns the dispatcher (`run_unit`, `exec_block`, `next_block`) and the
   host hooks.
 
@@ -459,6 +464,52 @@ no JIT, `--jit`, and three runs of `--jit-async` give the same audio. Boot oracl
 `--jit-verify` over 300 000 units with `--jit-async` is identical. The play snapshot that the
 brief names no longer loads (the snapshot format changed), so the play oracle here starts from a
 fresh snapshot taken at 15 G cycles with `--jit`.
+
+## Code cache
+
+With the engine's `jit_code_cache` option on (the default), compiled blocks are kept in a file in
+the cache folder, so a later start defines them without compiling them again. The engine opens the
+file once at start, after the JIT is set up for play (`engine::worker::attach_code_cache`).
+
+* **Name.** `<hash>[-vc1|-vc2]-v<snapshot version>-jit-c<code format>-<key as 16 hex digits>.code`
+  (`engine::cache::code_cache_path`). Beside it: `.lock` (the writer's lock), `.new` (a compacted
+  copy waiting to replace the file) and `.new.tmp` (a compacted copy being written). A writable
+  start removes the code files of the same hash and card under other keys, with their leftovers.
+* **Key.** `code_key(block_timing)` hashes the code format, `SH4_JIT_SOURCE_HASH`, the Cranelift
+  version, target and flags, the optimisation level, the layout fingerprint and the timing mode.
+  A compiled block is a function of its steps (the guest instructions, and the key bits they were
+  compiled under) and of the generator that compiled them. The source hash covers the generator
+  (`crates/jit/build.rs` adds the output of `rustc -vV`). The layout fingerprint covers the size and
+  alignment of `sh4::Cpu` and each offset that generated code reads or writes directly. `Cpu` is
+  `repr(Rust)`, so a compiler can move its fields; the runtime's `BlockCtx` and `Link` are `repr(C)`
+  and are listed too. The test `layout_offsets_cover_codegen` fails when codegen uses an offset the
+  list lacks.
+  Each entry also stores its steps, and a lookup matches them exactly.
+* **Format.** A 32-byte header: `VXTJITC1`, the code format (`u32`), zeros, the key (`u64`). Then
+  entries, each a length (`u32`), a body and an FNV-1a checksum (`u64`). The body holds the block's
+  PC, key and steps, the code alignment, the code bytes and the relocations. The file is read
+  through a memory map.
+* **One writer.** The process that takes the exclusive lock on `.lock` is the only writer. Any other
+  open reads the file and writes nothing. The lock is held for the cache's life.
+* **Writer thread.** The writer appends the records it is sent, in batches, on a background thread
+  (`sh4-jit-cache-writer`). A record that would take the file past 256 MiB is dropped, and the thread
+  keeps running, so a queued compaction still runs and the queue still drains. On open, a torn tail
+  (a short or corrupt last entry) is cut before the first append.
+* **Compaction and the swap.** A file is worth compacting when it holds more than 1.5 times as many
+  entries as distinct blocks, or when it is full (within 1 MiB of its cap, or the writer has dropped
+  a record). The writer then writes one copy of each distinct block, the latest, the entries of the
+  blocks the session has warm first, into `.new.tmp`. It syncs and renames that to `.new` only when
+  complete. The session keeps its file. The next writable open with the same key renames `.new` over
+  the file; a `.new` with another key's header is removed.
+* **Failure.** Failures are silent. A file that cannot be read gives an empty cache. One that cannot
+  be locked gives a read-only cache. An I/O error while the file is read gives a read-only session
+  that truncates nothing. The JIT then compiles as it would without a cache.
+* **Deleting.** The `.code`, `.lock`, `.new` and `.new.tmp` files of the cache folder are safe to
+  delete. The next start compiles again and writes a new file. Delete them when no instance is
+  open: on Windows a file that an instance has mapped cannot be deleted until it closes.
+
+Tests: `cargo test -p sh4-jit code_cache:: saved::` (format, torn tails, compaction, the cap, the
+key and layout list); `cargo test -p vxt-engine --lib cache::` (paths and stale files).
 
 ## Host interface
 

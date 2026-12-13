@@ -12,15 +12,17 @@ use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cranelift_jit::JITModule;
-use cranelift_module::FuncId;
+use cranelift_module::{FuncId, Module};
 
+use crate::code_cache::{Record, SavedEntry, WriterMsg};
 use crate::codegen;
 use crate::region::Region;
+use crate::saved::{self, SavedCode};
 
 /// A finished function, as the worker hands it back.
 pub(crate) struct Built {
@@ -36,7 +38,12 @@ pub(crate) struct Built {
 
 /// Generate, define and finalize one function in `module`. The synchronous path and the worker
 /// both compile through this, so their code is the same. `block_timing` is the cache's timing mode
-/// (see `Jit::set_block_timing`).
+/// (see `Jit::set_block_timing`). With `keep`, the code is also returned as saved code (see
+/// [`saved::to_saved`]); `None` when it has a relocation the saved form cannot hold.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the region, the chain threshold, the timing, the counters and the keep flag"
+)]
 pub(crate) fn build(
     module: &mut JITModule,
     helper: FuncId,
@@ -45,13 +52,16 @@ pub(crate) fn build(
     hot: Option<u64>,
     profile: bool,
     block_timing: bool,
-) -> Result<Built, String> {
+    keep: bool,
+) -> Result<(Built, Option<SavedCode>), String> {
     let started = Instant::now();
-    let compiled = codegen::compile_region(module, helper, name, region, hot, profile, block_timing)?;
+    let code = codegen::compile_region_code(module, helper, name, region, hot, profile, block_timing)?;
+    let saved = if keep { saved::to_saved(&code, helper) } else { None };
+    module.define_function_bytes(code.func, code.alignment, &code.bytes, &code.relocs).map_err(|e| e.to_string())?;
     module.finalize_definitions().map_err(|e| e.to_string())?;
-    let func = module.get_finalized_function(compiled.func) as usize;
+    let func = module.get_finalized_function(code.func) as usize;
     let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    Ok(Built { func, counters: compiled.counters, kinds: compiled.kinds, nanos })
+    Ok((Built { func, counters: code.counters, kinds: code.kinds, nanos }, saved))
 }
 
 /// A request for the worker.
@@ -60,10 +70,23 @@ pub(crate) struct Job {
     pub id: u64,
     /// The block to compile (one unit).
     pub region: Region,
-    /// Whether to add profile counters.
-    pub profile: bool,
-    /// The timing mode to generate code for (see `Jit::set_block_timing`).
-    pub block_timing: bool,
+    /// Where the code comes from.
+    pub source: Source,
+}
+
+/// Where a job's code comes from.
+pub(crate) enum Source {
+    /// Compile the region. With `save`, the code is also sent to the code cache's writer.
+    Compile {
+        /// Whether to add profile counters.
+        profile: bool,
+        /// The timing mode to generate code for (see `Jit::set_block_timing`).
+        block_timing: bool,
+        /// The code cache's sink, when the compiled code is to be saved.
+        save: Option<SyncSender<WriterMsg>>,
+    },
+    /// Define the code saved in the cache, without compiling it.
+    Saved(SavedEntry),
 }
 
 /// A finished request: the region comes back with the result.
@@ -74,6 +97,12 @@ pub(crate) struct Done {
     pub region: Region,
     /// The code, or why it could not be made.
     pub result: Result<Built, String>,
+    /// The code came from the code cache.
+    pub from_cache: bool,
+    /// The compiled code was handed to the cache's writer.
+    pub saved: bool,
+    /// The compiled code could not be handed to the writer: its queue was full.
+    pub dropped: bool,
 }
 
 enum Msg {
@@ -159,6 +188,11 @@ impl Worker {
     pub(crate) fn recv_blocking(&self) -> Option<Done> {
         self.rx.recv().ok()
     }
+
+    /// Wait up to `d` for the next finished request.
+    pub(crate) fn recv_timeout(&self, d: Duration) -> Option<Done> {
+        self.rx.recv_timeout(d).ok()
+    }
 }
 
 impl Drop for Worker {
@@ -184,22 +218,23 @@ fn serve(jobs: &Receiver<Msg>, done: &Sender<Done>, stop: &AtomicBool) {
         match msg {
             Msg::Reset => module = codegen::new_module().ok(),
             Msg::Job(job) => {
-                let result = match module.as_mut() {
+                let Job { id, region, source } = job;
+                let from_cache = matches!(source, Source::Saved(_));
+                let (result, saved, dropped) = match module.as_mut() {
                     Some((m, helper)) => {
                         seq += 1;
                         let name = format!("sh4_async_{seq}");
                         let helper = *helper;
-                        let region = &job.region;
                         // A panic in code generation must not take the thread down: the request
                         // fails and its block stays interpreted.
-                        match catch_unwind(AssertUnwindSafe(|| build(m, helper, &name, region, None, job.profile, job.block_timing))) {
-                            Ok(r) => r,
-                            Err(_) => Err("code generation panicked".to_string()),
+                        match catch_unwind(AssertUnwindSafe(|| make(m, helper, &name, &region, source))) {
+                            Ok(made) => made,
+                            Err(_) => (Err("code generation panicked".to_string()), false, false),
                         }
                     }
-                    None => Err("no code generator on the compile thread".to_string()),
+                    None => (Err("no code generator on the compile thread".to_string()), false, false),
                 };
-                if done.send(Done { id: job.id, region: job.region, result }).is_err() {
+                if done.send(Done { id, region, result, from_cache, saved, dropped }).is_err() {
                     break;
                 }
             }
@@ -207,11 +242,55 @@ fn serve(jobs: &Receiver<Msg>, done: &Sender<Done>, stop: &AtomicBool) {
     }
 }
 
+/// Make the function of one job in `m`: defined from the cache's saved code, or compiled from the
+/// region (and handed to the cache's writer when it is to be saved). Returns the result, whether the
+/// code was saved, and whether it was dropped because the writer's queue was full.
+fn make(
+    m: &mut JITModule,
+    helper: FuncId,
+    name: &str,
+    region: &Region,
+    source: Source,
+) -> (Result<Built, String>, bool, bool) {
+    match source {
+        Source::Saved(entry) => (define_saved_entry(m, helper, name, &entry), false, false),
+        Source::Compile { profile, block_timing, save: None } => {
+            (build(m, helper, name, region, None, profile, block_timing, false).map(|(built, _)| built), false, false)
+        }
+        Source::Compile { profile, block_timing, save: Some(tx) } => {
+            match build(m, helper, name, region, None, profile, block_timing, true) {
+                Ok((built, Some(code))) => {
+                    let unit = &region.units[0];
+                    let rec = WriterMsg::Record(Record { pc: unit.pc, key: unit.key, steps: unit.steps.clone(), code });
+                    match tx.try_send(rec) {
+                        Ok(()) => (Ok(built), true, false),
+                        Err(TrySendError::Full(_)) => (Ok(built), false, true),
+                        Err(TrySendError::Disconnected(_)) => (Ok(built), false, false),
+                    }
+                }
+                Ok((built, None)) => (Ok(built), false, false),
+                Err(e) => (Err(e), false, false),
+            }
+        }
+    }
+}
+
+/// Define and finalize the saved code of `entry` as `name` in `m`. A malformed entry is an error.
+fn define_saved_entry(m: &mut JITModule, helper: FuncId, name: &str, entry: &SavedEntry) -> Result<Built, String> {
+    let started = Instant::now();
+    let code = entry.code().ok_or_else(|| "malformed code cache entry".to_string())?;
+    let func = saved::define_saved(m, helper, name, &code)?;
+    m.finalize_definitions().map_err(|e| e.to_string())?;
+    let func = m.get_finalized_function(func) as usize;
+    let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    Ok(Built { func, counters: Box::new([]), kinds: Vec::new(), nanos })
+}
+
 /// Put the calling compile thread in the utility `QoS` class (macOS), so compiling never competes
 /// with the host's audio threads or the emulation thread. A pending block simply runs in the
 /// interpreter a little longer. No effect elsewhere.
 #[cfg(target_os = "macos")]
-fn background_qos() {
+pub(crate) fn background_qos() {
     /// `QOS_CLASS_UTILITY` from `<sys/qos.h>`.
     const UTILITY: u32 = 0x11;
     unsafe extern "C" {
@@ -223,7 +302,7 @@ fn background_qos() {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn background_qos() {}
+pub(crate) fn background_qos() {}
 
 #[cfg(test)]
 mod tests {

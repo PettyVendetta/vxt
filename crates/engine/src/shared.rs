@@ -74,6 +74,12 @@ pub(crate) struct Shared {
     pub jit_block_steps: AtomicU64,
     pub jit_fallback_steps: AtomicU64,
     pub jit_compiled: AtomicU64,
+    /// Blocks the JIT installed from the code cache, and the length of the warm-up list (set once): the
+    /// scripted plus learned entry points, including those `precompile` skips as covered by a block already queued.
+    pub jit_cached: AtomicU64,
+    pub jit_warm_entries: AtomicU64,
+    /// JIT jobs sent to the compile worker and not yet installed (the warm-up burst draining).
+    pub jit_pending: AtomicU64,
     /// Native DSP counters, refreshed a few times a second: frames run by the interpreter and by
     /// kernels, kernel compiles and failed compiles. And the kernel gate's last decision.
     pub dsp_interpreted: AtomicU64,
@@ -171,6 +177,9 @@ impl Shared {
             jit_block_steps: AtomicU64::new(0),
             jit_fallback_steps: AtomicU64::new(0),
             jit_compiled: AtomicU64::new(0),
+            jit_cached: AtomicU64::new(0),
+            jit_warm_entries: AtomicU64::new(0),
+            jit_pending: AtomicU64::new(0),
             dsp_interpreted: AtomicU64::new(0),
             dsp_native: AtomicU64::new(0),
             dsp_compiles: AtomicU64::new(0),

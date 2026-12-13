@@ -2010,6 +2010,7 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "memmap2",
  "sh4",
 ]
 

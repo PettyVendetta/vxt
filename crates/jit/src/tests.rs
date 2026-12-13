@@ -4,8 +4,16 @@
 //! the JIT dispatch (lookup, run, and interpreter steps where no block applies). The final CPU
 //! state, cycle and step counts, and RAM must be identical.
 
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
 use sh4::{Bus, Cpu, RamRegion, cpu::sr};
 
+use crate::code_cache::{CodeCache, code_key};
 use crate::{Chain, Jit, JitHost, Key, MAX_BLOCK_STEPS, MAX_STEP_CYCLES, Start};
 
 /// Physical RAM of the test bus (addresses are masked with `0x00FF_FFFF`).
@@ -13,14 +21,14 @@ const RAM: usize = 16 << 20;
 
 /// A flat RAM bus with the same code-page protocol as the board: a page bitmap, cleared by the
 /// first write to a marked page, which is then reported as dirty.
-struct TestBus {
+pub(crate) struct TestBus {
     mem: Vec<u8>,
     code_bits: Vec<u64>,
     dirty: Vec<u32>,
 }
 
 impl TestBus {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { mem: vec![0; RAM], code_bits: vec![0; (1 << 16) / 64], dirty: Vec::new() }
     }
 
@@ -246,7 +254,7 @@ fn compare_async(program: &[(u32, Vec<u16>)], setup: impl Fn(&mut Cpu, &mut Test
 
 /// The start state of the differential tests: `program` loaded, PC at 0x10000, privileged mode,
 /// then `setup`.
-fn start_state(program: &[(u32, Vec<u16>)], setup: &impl Fn(&mut Cpu, &mut TestBus)) -> (Cpu, TestBus) {
+pub(crate) fn start_state(program: &[(u32, Vec<u16>)], setup: &impl Fn(&mut Cpu, &mut TestBus)) -> (Cpu, TestBus) {
     let mut bus = TestBus::new();
     for (addr, code) in program {
         bus.load(*addr, code);
@@ -295,10 +303,9 @@ const NOP: u16 = 0x0009;
 /// block that is entered twice a region, so the region code runs in most programs.
 const TEST_REGION_HOT: u64 = 1;
 
-#[test]
-fn alu_loop_matches_interpreter() {
-    // r0 = sum of 100 down to 1; then a self loop.
-    let code = vec![
+/// The program of `alu_loop_matches_interpreter`.
+pub(crate) fn alu_loop_program() -> Vec<u16> {
+    vec![
         0xE000, // mov #0,r0
         0xE164, // mov #100,r1
         0x301C, // add r1,r0          loop:
@@ -308,16 +315,21 @@ fn alu_loop_matches_interpreter() {
         0x8BFA, // bf loop            (target 0x10004)
         0xAFFE, // bra self
         NOP,
-    ];
+    ]
+}
+
+#[test]
+fn alu_loop_matches_interpreter() {
+    // r0 = sum of 100 down to 1; then a self loop.
+    let code = alu_loop_program();
     let (cpu, jit) = compare(&[(0x1_0000, code)], |_, _| {}, 5_000);
     assert_eq!(cpu.r[0], 5050);
     assert!(jit.stats.block_steps > 0, "blocks ran");
 }
 
-#[test]
-fn delayed_branch_and_subroutine_match_interpreter() {
-    // bsr to a routine that adds 3 to r0 in its slot, then returns through rts; repeated.
-    let code = vec![
+/// The program of `delayed_branch_and_subroutine_match_interpreter`.
+pub(crate) fn delayed_branch_program() -> Vec<u16> {
+    vec![
         0xE000, // mov #0,r0           0x10000
         0xB004, // bsr sub             0x10002 -> 0x1000C (pc+4+8)
         0x7001, // add #1,r0           slot of bsr: 0x10004
@@ -327,7 +339,13 @@ fn delayed_branch_and_subroutine_match_interpreter() {
         0x7003, // sub routine: add #3,r0   0x1000C
         0x000B, // rts                0x1000E
         NOP,    // slot of rts        0x10010
-    ];
+    ]
+}
+
+#[test]
+fn delayed_branch_and_subroutine_match_interpreter() {
+    // bsr to a routine that adds 3 to r0 in its slot, then returns through rts; repeated.
+    let code = delayed_branch_program();
     let (cpu, _) = compare(&[(0x1_0000, code)], |_, _| {}, 3_000);
     assert!(cpu.r[0] > 0);
 }
@@ -2502,4 +2520,178 @@ fn changing_the_timing_mode_flushes_the_cache() {
     assert!(jit.block_keys().is_empty());
     assert!(jit.lookup(&mut bus, 0x0001_0000, key).is_some());
     assert_eq!(jit.stats.compiled, 2, "the block is compiled again for the new mode");
+}
+
+/// A cache file under the temp directory, unique to one test. The file and its lock are removed when
+/// it is dropped.
+struct CacheFile(PathBuf);
+
+impl CacheFile {
+    fn new(name: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("sh4-jit-tests-{}-{name}-{n}.bin", process::id()));
+        let _ = fs::remove_file(&path);
+        Self(path)
+    }
+
+    /// The cache at this file, for the code of the given timing mode.
+    fn open(&self, block_timing: bool) -> CodeCache {
+        CodeCache::open(&self.0, code_key(block_timing).expect("code key"), block_timing)
+    }
+
+    fn len(&self) -> u64 {
+        fs::metadata(&self.0).map_or(0, |m| m.len())
+    }
+}
+
+impl Drop for CacheFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        let mut lock = self.0.as_os_str().to_owned();
+        lock.push(".lock");
+        let _ = fs::remove_file(lock);
+    }
+}
+
+/// Run `steps` steps of `program` from its start state through the async JIT with `file` attached,
+/// tiered by `hot_after`, then wait for the compiles in flight. With `profile`, the JIT profiles.
+/// The cache is dropped with the returned JIT.
+fn run_cached(
+    program: &[(u32, Vec<u16>)],
+    steps: u64,
+    file: &CacheFile,
+    hot_after: u32,
+    profile: bool,
+) -> (Cpu, TestBus, Totals, Jit) {
+    let (mut cpu, bus) = start_state(program, &|_, _: &mut TestBus| {});
+    let mut host = TestHost { bus, advances: Vec::new() };
+    let mut jit = Jit::new().expect("cranelift host");
+    jit.set_async(true).expect("compile worker");
+    jit.set_hot_after(hot_after);
+    jit.profile = profile;
+    jit.attach_code_cache(file.open(false));
+    let totals = run_jit_async(&mut cpu, &mut host, &mut jit, steps);
+    jit.wait_pending(&mut host.bus);
+    (cpu, host.bus, totals, jit)
+}
+
+/// The interpreter's CPU, RAM and totals after `steps` steps of `program` from its start state.
+fn interpret(program: &[(u32, Vec<u16>)], steps: u64) -> (Cpu, TestBus, Totals) {
+    let (mut cpu, mut bus) = start_state(program, &|_, _: &mut TestBus| {});
+    let totals = run_interpreter(&mut cpu, &mut bus, steps);
+    (cpu, bus, totals)
+}
+
+#[test]
+fn cached_code_matches_the_interpreter() {
+    const STEPS: u64 = 3_000;
+    let file = CacheFile::new("match");
+    let program = [(0x1_0000, alu_loop_program())];
+    let (_, _, _, first) = run_cached(&program, STEPS, &file, 1, false);
+    assert!(first.stats.cache_saved > 0, "the first run saved its blocks");
+    drop(first);
+    let (cpu, bus, totals, second) = run_cached(&program, STEPS, &file, 1, false);
+    let (cpu_i, bus_i, totals_i) = interpret(&program, STEPS);
+    assert_eq!(totals, totals_i, "cycles and steps differ");
+    assert_eq!(format!("{cpu:?}"), format!("{cpu_i:?}"), "CPU state differs");
+    assert!(bus.mem == bus_i.mem, "RAM differs");
+    assert!(second.stats.cache_installs > 0, "blocks were installed from the cache");
+    assert_eq!(second.stats.cache_rejects, 0);
+    assert_eq!(second.stats.async_installs, second.stats.cache_installs, "nothing was compiled again");
+}
+
+#[test]
+fn changed_guest_code_compiles_instead() {
+    const STEPS: u64 = 3_000;
+    let file = CacheFile::new("changed");
+    let program = [(0x1_0000, alu_loop_program())];
+    let (_, _, _, first) = run_cached(&program, STEPS, &file, 1, false);
+    drop(first);
+    // The loop body's `add r1,r0` (0x301C) becomes `sub r1,r0` (0x3018): the same layout, other steps.
+    let mut changed = alu_loop_program();
+    assert_eq!(changed[2], 0x301C);
+    changed[2] = 0x3018;
+    let program = [(0x1_0000, changed)];
+    let (cpu, bus, totals, second) = run_cached(&program, STEPS, &file, 1, false);
+    let (cpu_i, bus_i, totals_i) = interpret(&program, STEPS);
+    assert_eq!(totals, totals_i, "cycles and steps differ");
+    assert_eq!(format!("{cpu:?}"), format!("{cpu_i:?}"), "CPU state differs");
+    assert!(bus.mem == bus_i.mem, "RAM differs");
+    assert!(second.stats.cache_rejects > 0, "the entries of the changed blocks were rejected");
+}
+
+#[test]
+fn a_cache_hit_ignores_tiering() {
+    const STEPS: u64 = 3_000;
+    let file = CacheFile::new("tiering");
+    let program = [(0x1_0000, alu_loop_program())];
+    let (_, _, _, first) = run_cached(&program, STEPS, &file, 1, false);
+    let saved = first.stats.cache_saved;
+    assert!(saved > 0, "the first run saved its blocks");
+    drop(first);
+    let (_, _, _, second) = run_cached(&program, STEPS, &file, 50, false);
+    assert_eq!(second.stats.cache_installs, saved);
+}
+
+#[test]
+fn profiling_never_uses_the_cache() {
+    const STEPS: u64 = 3_000;
+    let file = CacheFile::new("profiling");
+    let program = [(0x1_0000, alu_loop_program())];
+    let (_, _, _, first) = run_cached(&program, STEPS, &file, 1, false);
+    assert!(first.stats.cache_saved > 0, "the first run saved its blocks");
+    drop(first);
+    let len = file.len();
+    let (_, _, _, profiled) = run_cached(&program, STEPS, &file, 1, true);
+    assert!(profiled.stats.async_installs > 0, "the profiled run compiled its blocks");
+    assert_eq!(profiled.stats.cache_installs, 0);
+    assert_eq!(profiled.stats.cache_saved, 0);
+    drop(profiled);
+    assert_eq!(file.len(), len, "the profiled run wrote nothing to the cache");
+}
+
+#[test]
+fn wait_installs_returns_when_saved_blocks_are_in() {
+    const STEPS: u64 = 3_000;
+    let file = CacheFile::new("wait");
+    let program = [(0x1_0000, alu_loop_program())];
+    let (_, _, _, first) = run_cached(&program, STEPS, &file, 1, false);
+    let keys = first.block_keys();
+    assert!(!keys.is_empty(), "the first run compiled blocks");
+    drop(first);
+    let (_, bus) = start_state(&program, &|_, _: &mut TestBus| {});
+    let mut host = TestHost { bus, advances: Vec::new() };
+    let mut jit = Jit::new().expect("cranelift host");
+    jit.set_async(true).expect("compile worker");
+    jit.attach_code_cache(file.open(false));
+    for (pc, key) in keys {
+        let _ = jit.lookup(&mut host.bus, pc, key);
+    }
+    assert!(jit.wait_installs(&mut host.bus, Duration::from_secs(2), &AtomicBool::new(false)));
+    assert_eq!(jit.warm_installs_in_flight(), 0);
+    assert!(jit.stats.cache_installs > 0, "blocks were installed from the cache");
+    assert_eq!(jit.stats.cache_installs, jit.stats.async_installs);
+}
+
+/// Dropping the JIT with compiles queued, each one to be saved, returns: the worker stops and drops its
+/// queued jobs (and the sink clones they hold) before the cache waits for its writer.
+#[test]
+fn dropping_the_jit_with_queued_saves_returns() {
+    let file = CacheFile::new("drop");
+    let mut bus = TestBus::new();
+    for i in 0..200u32 {
+        bus.load(0x0001_0000 + 0x100 * i, &[NOP, 0x000B, NOP]);
+    }
+    let mut host = TestHost { bus, advances: Vec::new() };
+    let mut jit = Jit::new().expect("cranelift host");
+    jit.set_async(true).expect("compile worker");
+    jit.attach_code_cache(file.open(false));
+    let mut cpu = Cpu::new();
+    cpu.set_sr(sr::MD);
+    for i in 0..200u32 {
+        cpu.pc = 0x0001_0000 + 0x100 * i;
+        assert!(jit.lookup(&mut host.bus, cpu.pc, Key::of_cpu(&cpu)).is_none());
+    }
+    drop(jit);
 }

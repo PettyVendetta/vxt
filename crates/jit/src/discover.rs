@@ -15,7 +15,7 @@ use crate::inline::branch_target;
 pub const MAX_BLOCK_STEPS: usize = 64;
 
 /// One step of a block: an instruction, or a delayed branch together with its slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StepInfo {
     /// PC of the step (of the branch, for a delayed branch).
     pub pc: u32,

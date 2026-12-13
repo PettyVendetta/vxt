@@ -1,7 +1,7 @@
 //! The worker thread: obtains a machine at the play screen (snapshot or boot), then keeps the
 //! ring filled with DSP frames and applies queued MIDI at the right cycle.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -149,10 +149,13 @@ pub(crate) fn run(
         } else {
             prepare(&mut m, &config.options)?;
         }
+        attach_code_cache(&mut m, config, &hash);
         // Only run V-Synth warm-up script for V-Synth 2.0 (VC-1 and VC-2 have distinct firmware code).
-        if config.card == CardMode::VSynth {
-            crate::warm::warm_up(&mut m, &config.options, &config.cache_dir, &hash, stop);
-        }
+        let warm = if config.card == CardMode::VSynth {
+            crate::warm::warm_up(&mut m, &config.options, &config.cache_dir, &hash, stop, shared)
+        } else {
+            HashSet::new()
+        };
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -166,6 +169,10 @@ pub(crate) fn run(
         state::prepare(&m, shared);
         shared.set_restore(report);
         shared.set_status(Status::Ready { from_cache, elapsed: started.elapsed() });
+        // Compact the code file after Ready, on its writer thread, when it holds many stale copies.
+        if let Some(cache) = m.jit.as_deref().and_then(|jit| jit.code_cache()).filter(|c| c.needs_compaction()) {
+            cache.compact_in_background(warm);
+        }
         let ring = Ring {
             capacity: ring_capacity,
             target: config.options.target_fill_frames,
@@ -415,6 +422,30 @@ fn boot(config: &Config, shared: &Shared, stop: &AtomicBool, snap: &Path) -> Res
     fs::rename(&tmp, snap).with_context(|| format!("renaming snapshot to {}", snap.display()))?;
     m.set_block_timing(opts.jit && opts.jit_block_timing);
     Ok(Some(m))
+}
+
+/// Open the JIT code file of this package, hash and card under the JIT's block-timing mode, and attach
+/// it to the machine's JIT (see [`sh4_jit::Jit::attach_code_cache`]). Called once at start, after the
+/// machine's JIT is set up for play, so the file is never opened during play. Nothing is attached
+/// unless the option is on and the JIT compiles on its worker. Errors are silent: the JIT then
+/// compiles as it would without a cache. Other code files of this hash and card are removed when the
+/// file can be written, since their keys no longer match this build.
+fn attach_code_cache(m: &mut Machine, config: &Config, hash: &str) {
+    if !config.options.jit_code_cache {
+        return;
+    }
+    let Some(jit) = m.jit.as_deref_mut() else { return };
+    if !jit.is_async() {
+        return;
+    }
+    let block_timing = jit.block_timing();
+    let Ok(key) = sh4_jit::code_cache::code_key(block_timing) else { return };
+    let path = cache::code_cache_path(&config.cache_dir, hash, config.card, key);
+    let code = sh4_jit::code_cache::CodeCache::open(&path, key, block_timing);
+    if code.is_writable() {
+        cache::remove_stale_code_caches(&config.cache_dir, hash, config.card, &path);
+    }
+    jit.attach_code_cache(code);
 }
 
 /// Configure a machine at the play screen the way the engine runs it: idle skipping, JIT, native
@@ -1173,6 +1204,9 @@ fn play(
                 shared.jit_block_steps.store(j.block_steps, Ordering::Relaxed);
                 shared.jit_fallback_steps.store(j.fallback_steps, Ordering::Relaxed);
                 shared.jit_compiled.store(j.compiled, Ordering::Relaxed);
+                shared.jit_cached.store(j.cache_installs, Ordering::Relaxed);
+                let pending = m.jit.as_deref().map_or(0, |jit| jit.pending_jobs() as u64);
+                shared.jit_pending.store(pending, Ordering::Relaxed);
             }
             #[cfg(feature = "profiling")]
             {
@@ -2607,5 +2641,28 @@ mod tests {
     #[test]
     fn no_assignments_means_none_sent() {
         assert!(!assignments_sent(&SysexOutbox::vsynth(), &[]));
+    }
+
+    /// The scripted session's fork (`warm::record`) must not carry the code cache: `Machine::fork`
+    /// drops the JIT (it is not serialized), and the fork's own JIT is a new one with no cache.
+    #[test]
+    fn a_fork_of_a_machine_carries_no_jit_and_so_no_code_cache() {
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        m.enable_jit().unwrap();
+        m.set_jit_async(true).unwrap();
+        let path = std::env::temp_dir().join(format!("vxt-fork-cache-{}.code", std::process::id()));
+        let key = sh4_jit::code_cache::code_key(false).unwrap();
+        let code = sh4_jit::code_cache::CodeCache::open(&path, key, false);
+        m.jit.as_deref_mut().unwrap().attach_code_cache(code);
+        let mut fork = m.fork().unwrap();
+        assert!(fork.jit.is_none());
+        fork.enable_jit().unwrap();
+        assert!(fork.jit.as_ref().is_some_and(|jit| !jit.is_async()));
+        drop(m);
+        drop(fork);
+        let _ = std::fs::remove_file(&path);
+        let mut lock = path.into_os_string();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(PathBuf::from(lock));
     }
 }

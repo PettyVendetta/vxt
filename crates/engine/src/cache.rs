@@ -1,10 +1,11 @@
 //! Boot snapshot cache: the file name is the package's SHA-256 and the snapshot format version.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use sh4_jit::code_cache::{CODE_FORMAT, CodeKey};
 use sha2::{Digest, Sha256};
 
 /// SHA-256 of a file as lowercase hex, read in streaming fashion.
@@ -47,5 +48,191 @@ pub fn snapshot_path_for(cache_dir: &Path, hash: &str, card: CardMode) -> PathBu
         CardMode::VSynth => cache_dir.join(format!("{hash}-v{}.snap", machine::SNAPSHOT_VERSION)),
         CardMode::Vc1 => cache_dir.join(format!("{hash}-vc1-v{}.snap", machine::SNAPSHOT_VERSION)),
         CardMode::Vc2 => cache_dir.join(format!("{hash}-vc2-v{}.snap", machine::SNAPSHOT_VERSION)),
+    }
+}
+
+/// The JIT code file for a package hash, V-Card mode and code key:
+/// `<cache>/<hash>[-vc1|-vc2]-v<snapshot version>-jit-c<code format>-<key:016x>.code`.
+#[must_use]
+pub fn code_cache_path(cache_dir: &Path, hash: &str, card: CardMode, key: CodeKey) -> PathBuf {
+    cache_dir.join(format!("{}-{:016x}.code", code_cache_stem(hash, card), key.0))
+}
+
+/// The part of a JIT code file name between the hash and the version, by V-Card mode.
+fn card_tag(card: CardMode) -> &'static str {
+    match card {
+        CardMode::VSynth => "",
+        CardMode::Vc1 => "-vc1",
+        CardMode::Vc2 => "-vc2",
+    }
+}
+
+/// The part of a JIT code file name that comes before its key, shared by all keys of one hash and card.
+fn code_cache_stem(hash: &str, card: CardMode) -> String {
+    format!("{hash}{}-v{}-jit-c{CODE_FORMAT}", card_tag(card), machine::SNAPSHOT_VERSION)
+}
+
+/// Whether `name` is a code file of `hash` and `card`, of any snapshot version, code format and key:
+/// `<hash><card>-v<digits>-jit-c<digits>-<16 hex>.code`. The card must match exactly, so `abc` does not
+/// match `abc-vc1` and `abcd` does not match `abc`.
+fn is_code_file(name: &str, hash: &str, card: CardMode) -> bool {
+    let Some(rest) = name.strip_prefix(hash).and_then(|rest| rest.strip_prefix(card_tag(card))) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix("-v").and_then(skip_digits) else { return false };
+    let Some(rest) = rest.strip_prefix("-jit-c").and_then(skip_digits) else { return false };
+    let Some(key) = rest.strip_prefix('-').and_then(|rest| rest.strip_suffix(".code")) else { return false };
+    key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `s` without its leading decimal digits, when there is at least one.
+fn skip_digits(s: &str) -> Option<&str> {
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
+    (n > 0).then(|| &s[n..])
+}
+
+/// The `.code` file name that a file name belongs to: the name itself, or the name without its `.new`,
+/// `.new.tmp` or `.lock` suffix (the compaction leftovers and the lock of a code file).
+fn code_file_of(name: &str) -> Option<&str> {
+    let base = [".new.tmp", ".new", ".lock"].iter().find_map(|suffix| name.strip_suffix(suffix)).unwrap_or(name);
+    Path::new(base).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("code")).then_some(base)
+}
+
+/// Delete the JIT code files of `hash` and `card` other than `keep`, of any snapshot version and code
+/// format, with their `.new` and `.new.tmp` copies. A `.lock` goes only with its `.code`, once that is
+/// removed. `keep` and its own siblings stay. Files of other hashes and cards, and the snapshot, are
+/// left alone. Errors are ignored.
+pub fn remove_stale_code_caches(cache_dir: &Path, hash: &str, card: CardMode, keep: &Path) {
+    let keep_name = keep.file_name().and_then(|name| name.to_str());
+    let Ok(entries) = fs::read_dir(cache_dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
+        let Some(code) = code_file_of(name) else { continue };
+        if !is_code_file(code, hash, card) || Some(code) == keep_name {
+            continue;
+        }
+        if code == name {
+            if fs::remove_file(&path).is_ok() {
+                let mut lock = path.clone().into_os_string();
+                lock.push(".lock");
+                let _ = fs::remove_file(PathBuf::from(lock));
+            }
+        } else if Path::new(name).extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("lock")) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use machine::SNAPSHOT_VERSION;
+
+    /// A fresh directory under the system temp dir, unique to this test run.
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vxt-code-cache-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    #[test]
+    fn code_cache_path_names_card_and_key() {
+        let dir = Path::new("/cache");
+        assert_eq!(
+            code_cache_path(dir, "abc", CardMode::VSynth, CodeKey(0xff)),
+            dir.join(format!("abc-v{SNAPSHOT_VERSION}-jit-c{CODE_FORMAT}-00000000000000ff.code"))
+        );
+        assert_eq!(
+            code_cache_path(dir, "abc", CardMode::Vc1, CodeKey(0xff)),
+            dir.join(format!("abc-vc1-v{SNAPSHOT_VERSION}-jit-c{CODE_FORMAT}-00000000000000ff.code"))
+        );
+        assert_eq!(
+            code_cache_path(dir, "abc", CardMode::Vc2, CodeKey(0xff)),
+            dir.join(format!("abc-vc2-v{SNAPSHOT_VERSION}-jit-c{CODE_FORMAT}-00000000000000ff.code"))
+        );
+    }
+
+    /// `path` with `suffix` added to its name.
+    fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    }
+
+    #[test]
+    fn stale_code_files_are_removed() {
+        let dir = temp_dir("stale");
+        let keep = code_cache_path(&dir, "abc", CardMode::VSynth, CodeKey(2));
+        let older = code_cache_path(&dir, "abc", CardMode::VSynth, CodeKey(1));
+        let other_card = code_cache_path(&dir, "abc", CardMode::Vc1, CodeKey(1));
+        let other_hash = code_cache_path(&dir, "abd", CardMode::VSynth, CodeKey(1));
+        let snapshot = snapshot_path_for(&dir, "abc", CardMode::VSynth);
+        // Files of an older snapshot version, an older code format, and of a hash that is a prefix of "abc".
+        let older_snapshot =
+            dir.join(format!("abc-v{}-jit-c{CODE_FORMAT}-0000000000000003.code", SNAPSHOT_VERSION - 1));
+        let older_format = dir.join(format!("abc-v{SNAPSHOT_VERSION}-jit-c0-0000000000000004.code"));
+        let longer_hash = dir.join(format!("abcd-v{SNAPSHOT_VERSION}-jit-c{CODE_FORMAT}-0000000000000001.code"));
+        let other_card_name = dir.join(format!("abc-vc2-v{SNAPSHOT_VERSION}-jit-c{CODE_FORMAT}-0000000000000001.code"));
+        // Names that are not code files of this key format.
+        let short_key = dir.join(format!("abc-v{SNAPSHOT_VERSION}-jit-c{CODE_FORMAT}-000000000000001.code"));
+        let no_format = dir.join(format!("abc-v{SNAPSHOT_VERSION}-jit-c-0000000000000001.code"));
+        // Compaction leftovers of the kept key stay; those of older keys go.
+        let keep_new = suffixed(&keep, ".new");
+        let older_new = suffixed(&older, ".new");
+        let older_tmp = suffixed(&older, ".new.tmp");
+        let older_snapshot_new = suffixed(&older_snapshot, ".new");
+        let older_format_tmp = suffixed(&older_format, ".new.tmp");
+        let files = [
+            &keep,
+            &older,
+            &other_card,
+            &other_hash,
+            &snapshot,
+            &older_snapshot,
+            &older_format,
+            &longer_hash,
+            &other_card_name,
+            &short_key,
+            &no_format,
+            &keep_new,
+            &older_new,
+            &older_tmp,
+            &older_snapshot_new,
+            &older_format_tmp,
+        ];
+        for file in files {
+            fs::write(file, b"fake").expect("write fake file");
+        }
+        let older_lock = suffixed(&older, ".lock");
+        let other_card_lock = suffixed(&other_card, ".lock");
+        let keep_lock = suffixed(&keep, ".lock");
+        fs::write(&older_lock, b"").expect("write fake lock");
+        fs::write(&other_card_lock, b"").expect("write fake lock");
+        fs::write(&keep_lock, b"").expect("write fake lock");
+
+        remove_stale_code_caches(&dir, "abc", CardMode::VSynth, &keep);
+
+        assert!(keep.is_file(), "the kept file stays");
+        assert!(keep_new.is_file(), "its own .new stays");
+        assert!(keep_lock.is_file(), "and its lock");
+        assert!(!older.exists(), "an older key of the same hash and card goes");
+        assert!(!older_lock.exists(), "and its lock goes with it");
+        assert!(!older_new.exists(), "an orphaned .new goes");
+        assert!(!older_tmp.exists(), "an orphaned .new.tmp goes");
+        assert!(!older_snapshot.exists(), "a file of an older snapshot version goes");
+        assert!(!older_snapshot_new.exists(), "and its .new");
+        assert!(!older_format.exists(), "a file of an older code format goes");
+        assert!(!older_format_tmp.exists(), "and its .new.tmp");
+        assert!(other_card.is_file(), "another card's file stays");
+        assert!(other_card_lock.is_file(), "and its lock");
+        assert!(other_card_name.is_file(), "another card's file in another name form stays");
+        assert!(longer_hash.is_file(), "a hash that starts with this hash stays");
+        assert!(other_hash.is_file(), "another hash's file stays");
+        assert!(snapshot.is_file(), "the snapshot stays");
+        assert!(short_key.is_file(), "a malformed name stays");
+        assert!(no_format.is_file(), "and so does a name with no code format");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
