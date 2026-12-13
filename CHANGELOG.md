@@ -20,6 +20,8 @@ Each release's notes. The section of a version also goes into its GitHub release
 - The PATCHES row (LOAD .SYX, LOAD .P00) is gone from SETUP → SOUNDS. LOAD PRESET… and LOAD PROJECT… load `.p00` files.
 - The output is silent while samples, a preset or a project load.
 - Opening SETUP closes the other panels open over the synth.
+- BUFFER's default is LOWEST, where it was NORMAL: about 23 ms instead of 93 ms, plus the converter at host rates other than 44.1 kHz. With host buffers larger than 128 frames LOWEST keeps about 17 ms more than one buffer, so a moment when the synth falls behind doesn't drop out: about 31 ms at 512 frames. A slow or busy computer may need LOW or NORMAL. A BUFFER you set before, or one saved in a project, is kept.
+- Release builds no longer write a `perf.log` or print diagnostics.
 - At host rates other than 44.1 kHz, converting the synth's 44.1 kHz audio adds 4.4 ms, where it added 15.7 ms at 48 and 96 kHz and 8.7 ms at 88.2 kHz. The new converter stays flat to 20 kHz, with images below -90 dB, and costs about ten times the CPU of the old one: about 2% of one core per instance at 48 kHz, 7% at 192 kHz.
 
 ### Fixed
