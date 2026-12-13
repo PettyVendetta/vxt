@@ -2032,6 +2032,7 @@ impl MidiGuard {
                 card.clear_controllers(shared);
                 self.clock_sent = None;
                 self.hang = MidiHangWatch::default();
+                self.notes_off_at_recovery = false;
             }
         }
     }
@@ -2079,6 +2080,8 @@ impl MidiGuard {
         shared.midi_hung.store(self.hang.refusing(), Ordering::Release);
         match hang_step {
             HangStep::Trip => {
+                // A note-off owed by an earlier relink is not due on this trip's recovery.
+                self.notes_off_at_recovery = false;
                 // Captures are refused from here on. The relay is the head once the list is relinked
                 // behind it, so the receiver's removal by the clock DT1 below is safe.
                 #[cfg(feature = "profiling")]
@@ -4151,7 +4154,7 @@ mod tests {
     fn an_at_read_trip_after_an_idle_spell_only_relinks() {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         m.board.xt_ram = hung_with_dt1();
-        synth_state::set_midi_ring(&mut m.board.xt_ram, 5, false);
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 4, false);
         let mut card = CardSync::new(CardMode::VSynth);
         card.clock_dt1_at = Some(0);
         card.clock_dt1_write = Some(synth_state::MIDI_RING_START_VA);
@@ -4162,7 +4165,7 @@ mod tests {
             m.cycles = k * MIDI_STALL_CYCLES;
             guard.watch(&mut m, &mut card, &shared, false, true);
         }
-        synth_state::set_midi_ring(&mut m.board.xt_ram, 5, true);
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 4, true);
         m.cycles = 6 * MIDI_STALL_CYCLES + 1;
         guard.watch(&mut m, &mut card, &shared, false, true);
         assert!(!guard.hang.tripped, "not yet: the entry has only just arrived");
@@ -4172,7 +4175,7 @@ mod tests {
         assert!(!synth_state::midi_list_hang_shape(&m.board.xt_ram), "relinked");
         assert_eq!(
             synth_state::midi_ring(&m.board.xt_ram).map(|r| r.read),
-            Some(synth_state::MIDI_RING_START_VA + 4 * 5),
+            Some(synth_state::MIDI_RING_START_VA + 4 * 4),
             "the backlog is not drained"
         );
         assert!(card.outbox.is_empty(), "no CC 123 and no clock source");
@@ -4272,6 +4275,31 @@ mod tests {
         m.cycles = first + 3 + MIDI_STALL_CYCLES;
         guard.watch(&mut m, &mut card, &shared, false, true);
         assert!(guard.hang.failed, "the rescue fails");
+    }
+
+    /// A trip clears the CC 123 owed by an earlier drain-less relink: the relink-only rescue that follows
+    /// sends none.
+    #[test]
+    fn a_trip_clears_the_notes_off_an_earlier_relink_owed() {
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        m.board.xt_ram = hung_with_dt1();
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 1, true);
+        let mut card = CardSync::new(CardMode::VSynth);
+        card.clock_dt1_at = Some(0);
+        card.clock_dt1_write = Some(synth_state::MIDI_RING_START_VA);
+        card.reply_until = u64::MAX;
+        let shared = Shared::new(0, 4096);
+        let mut guard = MidiGuard { notes_off_at_recovery: true, ..MidiGuard::default() };
+        m.cycles = 0;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        m.cycles = MIDI_STALL_CYCLES;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        assert!(guard.hang.relink_only, "an AtRead trip");
+        card.outbox.push(vec![0xF0, 0x7E, 0xF7]);
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 2, true);
+        m.cycles += 1;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        assert!(!card.outbox.contains(&[0xB0, 123, 0]), "no notes-off owed by the earlier relink");
     }
 
     /// A relink without a drain (the backlog left unread) also sends CC 123 on every channel, so a note

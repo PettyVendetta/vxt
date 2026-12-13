@@ -801,9 +801,9 @@ pub(crate) enum ClockDt1 {
     Unwritten,
     /// Written, and the read position is before its first body entry.
     Unread,
-    /// The read position is on one of its body entries or on its marker.
+    /// The read position is on one of its four body entries.
     AtRead,
-    /// The read position is past its marker.
+    /// The read position is past its last body entry.
     Passed,
 }
 
@@ -813,27 +813,29 @@ pub(crate) enum ClockDt1 {
 pub(crate) fn clock_dt1_state(ram: &[u8], written_at: u32) -> Option<ClockDt1> {
     /// Header and clock-source address of the DT1 as the ring holds it, from its first entry.
     const PREFIX: [u8; 10] = [0xF0, 0x41, 0x10, 0x00, 0x53, 0x12, 0x02, 0x00, 0x00, 0x08];
-    /// Bytes from a DT1's first entry to its marker: four body entries, the marker after them.
-    const TO_MARKER: u32 = 4 * 4;
+    /// Bytes from a DT1's first entry to its last body entry: the four body entries, and nothing after them
+    /// (the next message's type-01 entry follows at the fifth).
+    const TO_LAST_BODY: u32 = 4 * 3;
     let ring = midi_ring(ram)?;
     let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
     let wrap = |from: u32, by: u32| MIDI_RING_START_VA + (from - MIDI_RING_START_VA + by) % len;
     // Entries written since the push: from the one after the recorded write to the current write.
     let written = (ring.write + len - written_at) % len;
+    // The last DT1 pushed is the one the position is judged against: an earlier one still in the ring is
+    // superseded by it.
     let mut start = None;
     for by in (4..=written).step_by(4) {
         let at = wrap(written_at, by);
         if PREFIX.iter().enumerate().all(|(i, &b)| ram_byte(ram, wrap(at, i as u32)) == Some(b)) {
             start = Some(at);
-            break;
         }
     }
     let Some(start) = start else {
         return Some(ClockDt1::Unwritten);
     };
-    // The read position's distance past the DT1's first entry, when it is on the DT1 (body or marker).
+    // The read position's distance past the DT1's first entry, when it is on the DT1's body.
     let past = (ring.read + len - start) % len;
-    if past <= TO_MARKER {
+    if past <= TO_LAST_BODY {
         return Some(ClockDt1::AtRead);
     }
     // Ahead of the read and within what is written: not read yet. Otherwise the read is beyond it.
@@ -1337,17 +1339,19 @@ pub(crate) fn set_midi_ring(ram: &mut [u8], step: u32, pending: bool) {
     set_ram_u32(ram, MIDI_RING_VA + RING_WRITE, write).expect("in test RAM");
 }
 
-/// Write a clock-source `DT1` into the MIDI-in ring from entry `step`: its 13 bytes packed four to an
-/// entry (`f0 41 10 00 | 53 12 02 00 | 00 08 00 76 | f7`), then a type-01 marker entry.
+/// Write a clock-source `DT1` into the MIDI-in ring from entry `step`, as the OS's dump shows it: a
+/// type-01 entry before it (entry `step - 1`), then its 13 bytes packed four to an entry (`f0 41 10 00 |
+/// 53 12 02 00 | 00 08 00 76 | f7`), with nothing after the body.
 #[cfg(test)]
 pub(crate) fn put_clock_dt1(ram: &mut [u8], step: u32) {
-    let body = [0xF0, 0x41, 0x10, 0x00, 0x53, 0x12, 0x02, 0x00, 0x00, 0x08, 0x00, 0x76, 0xF7];
+    let bytes = [
+        0x01, 0x0F, 0x18, 0x03, 0xF0, 0x41, 0x10, 0x00, 0x53, 0x12, 0x02, 0x00, 0x00, 0x08, 0x00, 0x76, 0xF7, 0,
+        0, 0,
+    ];
     let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
-    let first = MIDI_RING_START_VA + 4 * step;
-    let bytes = body.iter().copied().chain([0; 3]).chain([0x01, 0, 0, 0]);
-    for (i, byte) in bytes.enumerate() {
-        let va = MIDI_RING_START_VA + (first - MIDI_RING_START_VA + i as u32) % len;
-        set_ram_byte(ram, va, byte).expect("in test RAM");
+    let first = (4 * step + len - 4) % len;
+    for (i, byte) in bytes.into_iter().enumerate() {
+        set_ram_byte(ram, MIDI_RING_START_VA + (first + i as u32) % len, byte).expect("in test RAM");
     }
 }
 
@@ -2314,10 +2318,21 @@ mod clock_dt1_ring_tests {
     }
 
     #[test]
-    fn a_read_on_its_body_or_marker_is_at_read() {
-        for read in 1..=5 {
-            assert_eq!(state(&ring(1, read, 5)), Some(ClockDt1::AtRead), "read on entry {read}");
+    fn a_read_on_its_body_is_at_read() {
+        for read in 1..=4 {
+            assert_eq!(state(&ring(1, read, 5)), Some(ClockDt1::AtRead), "read on body entry {read}");
         }
+        assert_eq!(state(&ring(1, 5, 5)), Some(ClockDt1::Passed), "the next message's entry is past the DT1");
+    }
+
+    #[test]
+    fn a_later_dt1_decides_over_an_earlier_one() {
+        let mut ram = hung_midi_ram();
+        put_clock_dt1(&mut ram, 1);
+        put_clock_dt1(&mut ram, 6);
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_READ, entry(5)).expect("in test RAM");
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_WRITE, entry(10)).expect("in test RAM");
+        assert_eq!(state(&ram), Some(ClockDt1::Unread), "the DT1 pushed last, not the earlier one");
     }
 
     #[test]
