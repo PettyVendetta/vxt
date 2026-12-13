@@ -27,13 +27,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use machine::Machine;
 use machine::dsp::CPU_HZ;
 use sh4_jit::Key;
 
-use crate::engine::Options;
+use crate::engine::{Options, Status};
 use crate::shared::Shared;
 
 /// File magic and format version of the entry-point cache.
@@ -209,12 +209,56 @@ pub(crate) fn save_learned(path: &Path, keys: Vec<(u32, Key)>) -> io::Result<()>
 /// Longest the start waits for warm-up blocks that come from the code cache to be installed.
 const CACHE_WAIT: Duration = Duration::from_secs(2);
 
+/// Longest a full compile may go without finishing a job before the start stops waiting for it.
+const COMPILE_STALL_START: Duration = Duration::from_secs(5);
+
+/// Whether a warm-up compiles at least half of its warm list, so the start shows `Status::Compiling`.
+fn is_full_compile(compiles: usize, entries: usize) -> bool {
+    entries > 0 && compiles * 2 >= entries
+}
+
+/// Progress of a full compile: the jobs still in flight, and when the count last went down.
+struct CompileWait {
+    total: usize,
+    progress: Instant,
+    left: usize,
+}
+
+impl CompileWait {
+    fn new(total: usize, now: Instant) -> Self {
+        Self { total, progress: now, left: total }
+    }
+
+    /// Records `left` jobs in flight at `now`. `None` once none are left or no job has finished
+    /// for [`COMPILE_STALL_START`]; otherwise the percent of the compile done.
+    #[allow(clippy::cast_precision_loss, reason = "job counts stay far below 2^24")]
+    fn step(&mut self, left: usize, now: Instant) -> Option<f32> {
+        if left == 0 {
+            return None;
+        }
+        if left < self.left {
+            self.progress = now;
+        }
+        self.left = left;
+        if now.duration_since(self.progress) >= COMPILE_STALL_START {
+            return None;
+        }
+        if self.total == 0 {
+            return Some(0.0);
+        }
+        let done = self.total - left.min(self.total);
+        Some(100.0 * done as f32 / self.total as f32)
+    }
+}
+
 /// Set up the live machine's JIT for the worker: tiered at `opts.jit_hot_after`, and, when
 /// `opts.warm_jit` is set, the blocks of the scripted session compiled before the worker starts
 /// producing audio. When a code cache is in use, the start then waits up to [`CACHE_WAIT`] for the
-/// blocks it installs from the cache (compiles are not waited for). A failure leaves the JIT to
-/// compile on demand, as before. Returns the warm list's entry points, which a compaction of the code
-/// cache keeps first.
+/// blocks it installs from the cache. When the warm list is mostly compiled rather than cached
+/// (see [`is_full_compile`]), the start also waits for the compile queue, reporting
+/// `Status::Compiling` until it drains or stalls for [`COMPILE_STALL_START`]. A failure leaves the
+/// JIT to compile on demand, as before. Returns the warm list's entry points, which a compaction of
+/// the code cache keeps first.
 pub(crate) fn warm_up(
     m: &mut Machine,
     opts: &Options,
@@ -249,18 +293,38 @@ pub(crate) fn warm_up(
     let found = started.elapsed();
     let queued = precompile(m, &keys, hot, stop);
     let Machine { board, jit, .. } = m;
+    let mut waited = None;
     if let Some(jit) = jit.as_deref_mut().filter(|jit| jit.has_code_cache()) {
         jit.wait_installs(board, CACHE_WAIT, stop);
+        let compiles = jit.pending_jobs().saturating_sub(jit.warm_installs_in_flight());
+        if is_full_compile(compiles, keys.len()) {
+            let since = Instant::now();
+            shared.set_status(Status::Compiling { percent: 0.0 });
+            let mut wait = CompileWait::new(jit.pending_jobs(), since);
+            while !stop.load(Ordering::Relaxed) {
+                let left = jit.drain_for(board, Duration::from_millis(50));
+                match wait.step(left, Instant::now()) {
+                    Some(percent) => shared.set_status(Status::Compiling { percent }),
+                    None => break,
+                }
+            }
+            waited = Some(since.elapsed());
+        }
     }
     // Debug and profiling builds only: a release build never reads the variable.
     if cfg!(any(debug_assertions, feature = "profiling")) && std::env::var_os("VXT_WARM_LOG").is_some() {
+        let wait = waited.map_or_else(
+            || "no full-compile wait".to_string(),
+            |d| format!("full-compile wait {:.2} s", d.as_secs_f64()),
+        );
         eprintln!(
-            "warm-up: {} entry points ({} learned, {} queued or compiled) found in {:.2} s, handed over in {:.3} s",
+            "warm-up: {} entry points ({} learned, {} queued or compiled) found in {:.2} s, handed over in {:.3} s, {}",
             keys.len(),
             added,
             queued,
             found.as_secs_f64(),
-            started.elapsed().saturating_sub(found).as_secs_f64()
+            started.elapsed().saturating_sub(found).as_secs_f64(),
+            wait
         );
     }
     keys.into_iter().collect()
@@ -313,5 +377,31 @@ mod tests {
         fs::write(&path, bytes).expect("write");
         assert!(read_keys(&path).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_compile_needs_half_the_warm_list() {
+        assert!(is_full_compile(11_000, 22_000));
+        assert!(!is_full_compile(10_999, 22_000));
+        assert!(!is_full_compile(300, 22_000));
+        assert!(!is_full_compile(0, 0));
+    }
+
+    #[test]
+    fn compile_wait_reports_progress_until_done() {
+        let t0 = Instant::now();
+        let mut w = CompileWait::new(200, t0);
+        assert_eq!(w.step(150, t0 + Duration::from_secs(1)), Some(25.0));
+        assert_eq!(w.step(250, t0 + Duration::from_secs(2)), Some(0.0));
+        assert_eq!(w.step(0, t0 + Duration::from_secs(3)), None);
+    }
+
+    #[test]
+    fn compile_wait_gives_up_after_a_stall() {
+        let t0 = Instant::now();
+        let mut w = CompileWait::new(100, t0);
+        assert_eq!(w.step(80, t0 + Duration::from_secs(1)), Some(20.0));
+        assert_eq!(w.step(80, t0 + Duration::from_millis(5_900)), Some(20.0));
+        assert_eq!(w.step(80, t0 + Duration::from_secs(6)), None);
     }
 }
