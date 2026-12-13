@@ -1884,7 +1884,9 @@ impl MidiHangWatch {
         // on its internal clock, so nothing trips. The list's shape alone decides (a SysEx byte left set
         // by the hang does not hold a trip back).
         let open_since = self.gate_open_since.unwrap_or(now);
-        let dt1_queued = self.clock_dt1_at.is_some_and(|at| at >= moved_at);
+        let dt1_queued = self
+            .clock_dt1_at
+            .is_some_and(|at| at >= moved_at && now.saturating_sub(at) >= MIDI_STALL_CYCLES);
         if gate
             && !self.tripped
             && now.saturating_sub(since) >= MIDI_STALL_CYCLES
@@ -3789,7 +3791,7 @@ mod tests {
         let mut watch = MidiHangWatch::default();
         assert_eq!(watch.step(&ram, 0, true), HangStep::None);
         watch.clock_dt1_at = Some(1);
-        assert_eq!(watch.step(&ram, MIDI_STALL_CYCLES, true), HangStep::Trip);
+        assert_eq!(watch.step(&ram, MIDI_STALL_CYCLES + 1, true), HangStep::Trip, "the DT1 is 3 s old");
     }
 
     /// A hang that leaves the `SysEx` byte set trips on the list's shape alone, with a clock `DT1` pushed.
@@ -3800,7 +3802,21 @@ mod tests {
         let mut watch = MidiHangWatch::default();
         assert_eq!(watch.step(&ram, 0, true), HangStep::None);
         watch.clock_dt1_at = Some(1);
-        assert_eq!(watch.step(&ram, MIDI_STALL_CYCLES, true), HangStep::Trip);
+        assert_eq!(watch.step(&ram, MIDI_STALL_CYCLES + 1, true), HangStep::Trip, "the DT1 is 3 s old");
+    }
+
+    /// A clock `DT1` pushed into a stall that is already three seconds long is not a hang at once: the DT1
+    /// must stand unread for the stall time too, and then the watch trips.
+    #[test]
+    fn a_dt1_pushed_into_a_long_stall_trips_only_once_it_has_stood_unread() {
+        let ram = midi_watch_ram(true, 0, true);
+        let mut watch = MidiHangWatch::default();
+        assert_eq!(watch.step(&ram, 0, true), HangStep::None);
+        let pushed = 3 * MIDI_STALL_CYCLES;
+        watch.clock_dt1_at = Some(pushed);
+        assert_eq!(watch.step(&ram, pushed, true), HangStep::None, "the DT1 is new");
+        assert_eq!(watch.step(&ram, pushed + MIDI_STALL_CYCLES - 1, true), HangStep::None, "not yet 3 s unread");
+        assert_eq!(watch.step(&ram, pushed + MIDI_STALL_CYCLES, true), HangStep::Trip, "3 s unread");
     }
 
     /// A clock `DT1` the ring has since read past is no hang cause: a later stall trips only once a new
@@ -3816,7 +3832,8 @@ mod tests {
         assert_eq!(watch.step(&moved, 2 + MIDI_STALL_CYCLES, true), HangStep::None, "no DT1 since the move");
         assert!(!watch.tripped, "not tripped");
         watch.clock_dt1_at = Some(2 + MIDI_STALL_CYCLES + 1);
-        assert_eq!(watch.step(&moved, 2 + 2 * MIDI_STALL_CYCLES, true), HangStep::Trip, "a DT1 since the move");
+        assert_eq!(watch.step(&moved, 2 + 2 * MIDI_STALL_CYCLES, true), HangStep::None, "the DT1 is not yet 3 s old");
+        assert_eq!(watch.step(&moved, 2 + 2 * MIDI_STALL_CYCLES + 1, true), HangStep::Trip, "a DT1 since the move, 3 s old");
     }
 
     /// Pumping a clock-source `DT1` into the guest records the cycle it was pushed at.
