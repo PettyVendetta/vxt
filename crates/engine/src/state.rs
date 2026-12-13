@@ -452,6 +452,17 @@ pub(crate) fn prepare(m: &Machine, shared: &Shared) {
     let mut buffer = Vec::with_capacity(len + len / 64 + (1 << 20));
     m.payload_into(&mut buffer);
     *spare_lock(&shared.state_buffer) = Some(buffer);
+    *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
+}
+
+/// An empty buffer for a preset copy, with its pages touched here rather than by the first copy on
+/// the worker: the copy writes 2.75 MB into it, and a fresh buffer's first touch of every page
+/// would be a stall in the audio.
+fn preset_spare_buffer() -> Vec<u8> {
+    let mut buffer = Vec::with_capacity(synth_state::PRESET_BYTES);
+    buffer.resize(synth_state::PRESET_BYTES, 0);
+    buffer.clear();
+    buffer
 }
 
 /// Answer every queued request with the machine's current state. Called by the worker between
@@ -1410,6 +1421,15 @@ mod tests {
         };
         assert_eq!(current_patch, Some(5));
         assert_eq!(raw.len(), synth_state::PRESET_BYTES);
+    }
+
+    /// The buffer prepared at the engine's start is empty and holds a whole copy, so the worker's
+    /// copy into it never reallocates (its pages are touched by the preparation, see `prepare`).
+    #[test]
+    fn the_preset_buffer_is_prepared_with_room_for_a_copy() {
+        let buffer = preset_spare_buffer();
+        assert!(buffer.is_empty());
+        assert!(buffer.capacity() >= synth_state::PRESET_BYTES);
     }
 
     /// A preset read while a flow runs is answered `Busy` at once, not as a failure.

@@ -421,8 +421,13 @@ pub struct SavedState {
     /// `last_change`; zero for none. Set only while zero, so it keeps the first change of a run.
     preset_first: AtomicU64,
     /// How many patch inputs (a [`Change::Patch`], [`Change::Edit`] or [`Change::SysEx`]) have
-    /// come since the engine started. Counted on the audio thread, read by the preset read.
+    /// come since the plugin was created. Never reset: a preset apply keeps the count it was armed
+    /// at and ends when it moves. Counted on the audio thread, read by the preset read.
     patch_inputs: AtomicU64,
+    /// How many changes of any kind have been logged, since the plugin was created (never reset).
+    /// A failed preset apply keeps the count it ended at, so any change logged after it lifts the
+    /// freeze on the stored preset.
+    logged: AtomicU64,
     /// One bit per (channel, note): set while the note is held. 16 channels x 128 notes.
     held: [AtomicU64; 32],
     /// How much audio the host has processed, in nanoseconds at the host's rate: the clock the
@@ -535,6 +540,7 @@ impl SavedState {
         self.changes.fetch_or(change.bit(), Ordering::Relaxed);
         let stamp = ns_since_epoch(Instant::now()).saturating_add(1);
         self.last_change.store(stamp, Ordering::Relaxed);
+        self.logged.fetch_add(1, Ordering::Relaxed);
         if matches!(change, Change::Patch | Change::Edit | Change::SysEx) {
             self.patch_inputs.fetch_add(1, Ordering::Relaxed);
         }
@@ -703,10 +709,16 @@ impl SavedState {
         last != 0 && Duration::from_nanos(ns_since_epoch(now).saturating_sub(last - 1)) < window
     }
 
-    /// How many patch inputs have come since the engine started (see `patch_inputs`).
+    /// How many patch inputs have come since the plugin was created (see `patch_inputs`).
     #[must_use]
     pub(crate) fn patch_inputs(&self) -> u64 {
         self.patch_inputs.load(Ordering::Relaxed)
+    }
+
+    /// How many changes of any kind have been logged (see `logged`).
+    #[must_use]
+    pub(crate) fn logged_changes(&self) -> u64 {
+        self.logged.load(Ordering::Relaxed)
     }
 
     /// Whether a preset read is due at `now`: a change not yet read is [`SETTLE`] old with no

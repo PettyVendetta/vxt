@@ -164,8 +164,11 @@ pub enum FlowRequest {
     /// [`FlowRequest::RestoreWork`] for the copy's slots, edit buffer and selected patch, with no
     /// sample import and no Save Project, whatever the copy says. `moved` maps a saved sample
     /// number to the number the OS gave that sample since the copy was made; the slots and the edit
-    /// buffer are pointed at those numbers. Refused, with nothing changed, as `RestoreWork` is.
-    RestorePreset { copy: Box<WorkCopy>, moved: BTreeMap<u16, u16> },
+    /// buffer are pointed at those numbers; `boot` is written as it is, after them: the boot
+    /// snapshot's bodies of the slots the machine changed and the preset does not list, which are
+    /// not the preset's own work and are not remapped. Refused, with nothing changed, as
+    /// `RestoreWork` is.
+    RestorePreset { copy: Box<WorkCopy>, moved: BTreeMap<u16, u16>, boot: Vec<(u16, [u8; BODY_LEN])> },
 }
 
 /// What [`FlowRequest::RestoreWork`] rebuilt.
@@ -1182,11 +1185,17 @@ fn prepare_preset(
     (copy, map)
 }
 
-/// The steps of [`FlowRequest::RestorePreset`]: the checks of [`restore_work`], then the patches
-/// put back as [`restore_patches`] does, with no import and no Save Project.
-fn restore_preset(copy: Box<WorkCopy>, moved: BTreeMap<u16, u16>) -> Vec<Step> {
+/// The steps of [`FlowRequest::RestorePreset`]: the checks of [`restore_work`], the boot bodies
+/// written as they are, then the preset's patches put back as [`restore_patches`] does, with no
+/// import and no Save Project. Only the preset's own bodies are remapped.
+fn restore_preset(copy: Box<WorkCopy>, moved: BTreeMap<u16, u16>, boot: Vec<(u16, [u8; BODY_LEN])>) -> Vec<Step> {
     vec![then(move |ctx, m, _| {
         let layout = restore_layout(m, &copy)?;
+        for (slot, body) in &boot {
+            if !synth_state::write_user_slot(&mut m.board.xt_ram, usize::from(*slot), body) {
+                return Err(DiskError::BadSlot(*slot));
+            }
+        }
         let (copy, map) = prepare_preset(*copy, moved);
         let report = WorkRestore {
             patches: 0,
@@ -1633,7 +1642,7 @@ fn steps(request: FlowRequest) -> Vec<Step> {
             steps
         }
         FlowRequest::RestoreWork(copy) => restore_work(copy),
-        FlowRequest::RestorePreset { copy, moved } => restore_preset(copy, moved),
+        FlowRequest::RestorePreset { copy, moved, boot } => restore_preset(copy, moved, boot),
     }
 }
 
