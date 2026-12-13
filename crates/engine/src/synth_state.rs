@@ -86,7 +86,7 @@ const NODE_VTABLE: u32 = 0x08;
 /// The OS's MIDI-in ring: 4-byte entries the receive interrupt writes and the MIDI task reads.
 const MIDI_RING_VA: u32 = 0x8988_1230;
 /// Ring fields (each a `u32` except `RING_SYSEX`): first entry, end (one past the last), the
-/// entry read last, the entry written last, and a byte that is non-zero while a SysEx is read.
+/// entry read last, the entry written last, and a byte that is non-zero while a `SysEx` is read.
 const RING_START: u32 = 0x14;
 const RING_END: u32 = 0x18;
 const RING_READ: u32 = 0x1C;

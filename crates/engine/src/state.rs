@@ -537,11 +537,12 @@ fn preset_spare_buffer() -> Vec<u8> {
 /// of emulated time and hands the card's changes to its file. That run is part of the emulation
 /// (as if the capture had come a little later) and stays when the capture then gives way.
 ///
-/// While `midi_hung` (the V-Synth OS's MIDI task is stuck: see `synth_state::midi_hang_shape`) every
-/// capture is answered [`Reply::Busy`] at once, as during a flow. A preset read is not affected.
+/// While `midi_hung` (the V-Synth OS's MIDI task is stuck: see `synth_state::midi_hang_shape`)
+/// every capture is answered [`Reply::Busy`] at once, as during a flow. A preset read is not
+/// affected.
 ///
 /// A request whose caller has stopped waiting is dropped unanswered.
-#[allow(clippy::too_many_arguments, reason = "the worker's four inputs: the flow and hang flags, captures and two closures")]
+#[allow(clippy::too_many_arguments, reason = "the worker's inputs: two flags, the captures queue and two closures")]
 pub(crate) fn serve(
     m: &mut Machine,
     queue: &StateQueue<'_>,
