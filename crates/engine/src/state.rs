@@ -880,15 +880,14 @@ impl StateRequester {
         // once while its deadline is ahead. Past it, the buffer was lost with its read (dropped
         // unanswered, or never returned), and a new one is made here, on the requesting thread.
         let taken = spare_lock(&self.shared.preset_buffer).take();
-        let buffer = match taken {
-            Some(buffer) => buffer,
-            None => {
-                let in_flight = self.shared.preset_read_until.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|t| now < t);
-                if in_flight {
-                    return Err(StateError::Busy);
-                }
-                preset_spare_buffer()
+        let buffer = if let Some(buffer) = taken {
+            buffer
+        } else {
+            let until = self.shared.preset_read_until.lock().unwrap_or_else(PoisonError::into_inner);
+            if until.is_some_and(|t| now < t) {
+                return Err(StateError::Busy);
             }
+            preset_spare_buffer()
         };
         let deadline = now + timeout;
         *self.shared.preset_read_until.lock().unwrap_or_else(PoisonError::into_inner) = Some(deadline);
