@@ -263,12 +263,17 @@ impl AudioPort {
             Shared::add(&self.shared.skips_forced, 1);
         }
         let fade = excess.min(XFADE);
+        // The skipped frames come off in one read: the first `fade` are heard in the crossfade, the rest are
+        // dropped. `excess` never exceeds the slots filled (the consumer is the only reader), so the read holds.
+        let Ok(chunk) = self.frames.read_chunk(excess) else {
+            return 0;
+        };
+        let (first, second) = chunk.as_slices();
+        let mut skipped = first.iter().chain(second.iter()).copied();
         for slot in &mut self.xfade[..fade] {
-            *slot = self.frames.pop().unwrap_or([0.0; 2]);
+            *slot = skipped.next().unwrap_or([0.0; 2]);
         }
-        for _ in fade..excess {
-            let _ = self.frames.pop();
-        }
+        chunk.commit_all();
         self.xfade_len = fade;
         self.xfade_pos = 0;
         self.consumed += excess as u64;

@@ -2181,6 +2181,10 @@ impl MidiGuard {
 
 /// Whether the guest's MIDI-in ring holds no unread entry (read == write). A layout that is not known
 /// counts as empty.
+///
+/// This is the loop model the relay rotation relies on: a MIDI broadcast remembers the node it started
+/// from, so moving the relay back to the head only changes where the next broadcast starts. The gate only
+/// keeps that move from happening while a broadcast is still reading the ring.
 fn guest_ring_empty(ram: &[u8]) -> bool {
     synth_state::midi_ring(ram).is_none_or(|ring| ring.read == ring.write)
 }
