@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -226,8 +227,27 @@ struct RestorePeek {
     gave_up_after: Option<Duration>,
 }
 
-/// Wall time a restore look may run before it is dropped, and the state left as it is.
+/// Wall time a restore look may run before it is dropped, and the state left as it is. A state saved
+/// on a DISK screen then stays on that screen (silent, and deaf to MIDI) until EXIT is pressed on the
+/// panel.
 const PEEK_GIVE_UP: Duration = Duration::from_secs(10);
+
+/// Take the look's answer once it is in, or once it has run out of time (see [`RestorePeek::poll_at`]).
+/// A look given up keeps its thread in `abandoned`, joined when the worker exits, never here.
+fn settle_peek(peek: &mut Option<RestorePeek>, now: Instant, abandoned: &mut Vec<JoinHandle<()>>) -> Option<Restored> {
+    let answer = peek.as_mut()?.poll_at(now)?;
+    if let Some(mut look) = peek.take()
+        && let Some(handle) = look.handle.take()
+    {
+        abandoned.push(handle);
+    }
+    Some(answer)
+}
+
+/// Whether captures and preset reads are held busy: a flow runs, or a restore look is in progress.
+fn flow_or_peek_busy(flow_busy: bool, peek: Option<&RestorePeek>) -> bool {
+    flow_busy || peek.is_some()
+}
 
 impl RestorePeek {
     /// Start the look, unless `m` runs a card OS (no DISK screens the flows know) or the thread
@@ -259,22 +279,21 @@ impl RestorePeek {
         let restored = match self.rx.try_recv() {
             Ok(restored) => restored,
             Err(mpsc::TryRecvError::Empty) if now.saturating_duration_since(self.started) >= PEEK_GIVE_UP => {
+                // Not joined here: the thread may be starved, and the worker must not wait for it.
                 self.cancel.store(true, Ordering::Relaxed);
                 self.gave_up_after = Some(now.saturating_duration_since(self.started));
-                Restored::Elsewhere
+                return Some(Restored::Elsewhere);
             }
             Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => Restored::Elsewhere,
         };
+        // The answer is sent last, so the thread is at its end: the join is quick.
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
         Some(restored)
     }
 
-    fn poll(&mut self) -> Option<Restored> {
-        self.poll_at(Instant::now())
-    }
 }
 
 impl Drop for RestorePeek {
@@ -289,7 +308,10 @@ impl Drop for RestorePeek {
 /// Restore `delta` again on a machine of its own and look where its OS is.
 fn peek_copy(delta: &[u8], hash: &str, snap: &Path, options: &Options, cancel: &AtomicBool) -> Restored {
     let Ok(mut copy) = state::restore(delta, hash, snap) else { return Restored::Elsewhere };
-    if state::resume(&mut copy, options).is_err() {
+    if cancel.load(Ordering::Relaxed) {
+        return Restored::Elsewhere;
+    }
+    if state::resume(&mut copy, options).is_err() || cancel.load(Ordering::Relaxed) {
         return Restored::Elsewhere;
     }
     // Its audio is never heard: none is kept.
@@ -958,6 +980,10 @@ fn play(
     mut peek: Option<RestorePeek>,
 ) {
     let Queues { frames, in_frames, midi, panel, state } = queues;
+    // Looks given up, whose threads are joined when the worker exits (see `settle_peek`).
+    let mut abandoned_looks: Vec<JoinHandle<()>> = Vec::new();
+    #[cfg(feature = "profiling")]
+    let mut abandoned_logged = 0usize;
     let opts = &config.options;
     let mut pending: VecDeque<Scheduled> = VecDeque::new();
     let mut last_fb: Option<Instant> = None;
@@ -995,12 +1021,12 @@ fn play(
     let mut patches_pending = false;
     while !stop.load(Ordering::Relaxed) {
         // A state saved on a DISK screen: back to PATCH PLAY first, under the load mute.
-        if let Some(restored) = peek.as_mut().and_then(RestorePeek::poll) {
+        if let Some(restored) = settle_peek(&mut peek, Instant::now(), &mut abandoned_looks) {
             #[cfg(feature = "profiling")]
-            if let Some(after) = peek.as_ref().and_then(|p| p.gave_up_after) {
-                guard_line(shared, format!("peek gave up after_ms={}", after.as_millis()));
+            if abandoned_looks.len() > abandoned_logged {
+                abandoned_logged = abandoned_looks.len();
+                guard_line(shared, format!("peek gave up after_ms={}", PEEK_GIVE_UP.as_millis()));
             }
-            peek = None;
             if restored != Restored::Elsewhere {
                 flows.submit_leave_restored(restored);
                 holds.begin(Load::Flow);
@@ -1214,7 +1240,7 @@ fn play(
             m,
             &state,
             card_slot,
-            flows.is_busy() || peek.is_some(),
+            flow_or_peek_busy(flows.is_busy(), peek.as_ref()),
             shared.midi_hung.load(Ordering::Acquire),
             &mut captures,
             &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
@@ -1299,7 +1325,7 @@ fn play(
                     m,
                     &state,
                     card_slot,
-                    flows.is_busy() || peek.is_some(),
+                    flow_or_peek_busy(flows.is_busy(), peek.as_ref()),
                     shared.midi_hung.load(Ordering::Acquire),
                     &mut captures,
                     &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
@@ -1340,7 +1366,7 @@ fn play(
                 m,
                 &state,
                 card_slot,
-                flows.is_busy() || peek.is_some(),
+                flow_or_peek_busy(flows.is_busy(), peek.as_ref()),
                 shared.midi_hung.load(Ordering::Acquire),
                 &mut captures,
                 &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
@@ -1388,6 +1414,9 @@ fn play(
     }
     if let Some(l) = learner {
         l.finish(m);
+    }
+    for handle in abandoned_looks {
+        let _ = handle.join();
     }
 }
 
@@ -3621,5 +3650,36 @@ mod tests {
         assert_eq!(peek.poll_at(t0 + Duration::from_secs(10)), Some(Restored::Elsewhere));
         assert_eq!(peek.gave_up_after, Some(Duration::from_secs(10)));
         drop(tx);
+    }
+
+    /// A look whose thread never answers is given up without waiting for the thread: the worker
+    /// keeps the handle for its exit, and captures stop being held busy for the look.
+    #[test]
+    fn a_look_that_never_answers_is_abandoned_without_blocking() {
+        let (release, released) = mpsc::channel::<()>();
+        let (_answers, rx) = mpsc::channel::<Restored>();
+        let t0 = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let _ = released.recv();
+        });
+        let mut peek = Some(RestorePeek {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            handle: Some(handle),
+            started: t0,
+            gave_up_after: None,
+        });
+        assert!(flow_or_peek_busy(false, peek.as_ref()), "a look in progress holds captures");
+        let mut abandoned = Vec::new();
+        let begun = Instant::now();
+        assert_eq!(settle_peek(&mut peek, t0 + PEEK_GIVE_UP, &mut abandoned), Some(Restored::Elsewhere));
+        assert!(begun.elapsed() < Duration::from_millis(100), "the worker does not wait for the thread");
+        assert!(peek.is_none(), "the look is gone");
+        assert!(!flow_or_peek_busy(false, peek.as_ref()), "captures and preset reads are answered again");
+        assert_eq!(abandoned.len(), 1, "its thread is kept for the worker's exit");
+        release.send(()).ok();
+        for handle in abandoned {
+            let _ = handle.join();
+        }
     }
 }
