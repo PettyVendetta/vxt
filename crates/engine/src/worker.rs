@@ -232,6 +232,19 @@ struct RestorePeek {
 /// panel.
 const PEEK_GIVE_UP: Duration = Duration::from_secs(10);
 
+/// The threads of looks given up, joined when the guard drops: at the worker's exit, and as `play`
+/// unwinds. A look is never joined where it is given up (see [`settle_peek`]).
+#[derive(Default)]
+struct AbandonedLooks(Vec<(Duration, JoinHandle<()>)>);
+
+impl Drop for AbandonedLooks {
+    fn drop(&mut self) {
+        for (_, handle) in self.0.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Take the look's answer once it is in, or once it has run out of time (see [`RestorePeek::poll_at`]).
 /// A look given up keeps its thread in `abandoned`, joined when the worker exits, never here.
 fn settle_peek(
@@ -985,7 +998,7 @@ fn play(
 ) {
     let Queues { frames, in_frames, midi, panel, state } = queues;
     // Looks given up, whose threads are joined when the worker exits (see `settle_peek`).
-    let mut abandoned_looks: Vec<(Duration, JoinHandle<()>)> = Vec::new();
+    let mut abandoned_looks = AbandonedLooks::default();
     #[cfg(feature = "profiling")]
     let mut abandoned_logged = 0usize;
     let opts = &config.options;
@@ -1022,11 +1035,11 @@ fn play(
     let mut patches_pending = false;
     while !stop.load(Ordering::Relaxed) {
         // A state saved on a DISK screen: back to PATCH PLAY first, under the load mute.
-        if let Some(restored) = settle_peek(&mut peek, Instant::now(), &mut abandoned_looks) {
+        if let Some(restored) = settle_peek(&mut peek, Instant::now(), &mut abandoned_looks.0) {
             #[cfg(feature = "profiling")]
-            if abandoned_looks.len() > abandoned_logged {
-                abandoned_logged = abandoned_looks.len();
-                if let Some((after, _)) = abandoned_looks.last() {
+            if abandoned_looks.0.len() > abandoned_logged {
+                abandoned_logged = abandoned_looks.0.len();
+                if let Some((after, _)) = abandoned_looks.0.last() {
                     guard_line(shared, format!("peek gave up after_ms={}", after.as_millis()));
                 }
             }
@@ -1330,9 +1343,6 @@ fn play(
     }
     if let Some(l) = learner {
         l.finish(m);
-    }
-    for (_, handle) in abandoned_looks {
-        let _ = handle.join();
     }
 }
 
@@ -3933,6 +3943,23 @@ mod tests {
         for (_, handle) in abandoned {
             let _ = handle.join();
         }
+    }
+
+    /// The threads of given-up looks are joined when the stack unwinds too, not only at a normal exit.
+    #[test]
+    fn abandoned_looks_are_joined_as_the_worker_unwinds() {
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut looks = AbandonedLooks::default();
+            looks.0.push((Duration::ZERO, std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                flag.store(true, Ordering::Relaxed);
+            })));
+            panic!("the worker unwinds");
+        }));
+        assert!(unwound.is_err());
+        assert!(done.load(Ordering::Relaxed), "the abandoned thread finished before the unwind went on");
     }
 
     /// A flow that ends unparks the clock at the top of the next pass, so a flow queued in that pass
