@@ -18,16 +18,20 @@
 //!   and neither does a playing transport. A capture then never raises the engine's pre-buffer
 //!   ([`vxt_engine::StateRequester::request_work_with_boost`]): it runs only when the audio already
 //!   queued covers its pause, and otherwise is answered `vxt_engine::StateError::Behind` and retried
-//!   after the wait for an engine behind. External input that is not silent (within the last
-//!   [`INPUT_QUIET`] of processed audio) holds the pre-buffer back the same way, since a raised one
-//!   would stamp the host's clock, notes and input late. A host whose transport runs all the time (VCV
-//!   Rack's VCV Host, a DAW looping while the user tweaks a patch) gets its state saved whenever the
-//!   audio queued covers the pause, one host callback's pull and the capture floor (no pre-buffer is
-//!   raised for it), and otherwise once the transport stops. The same holds for input, which counts
-//!   from [`INPUT_FLOOR`] (about -60 dBFS) up. Without either hold, the engine
-//!   keeps the host from running dry through the pause: it first queues enough audio for the pause
-//!   it expects (up to [`vxt_engine::PREBUFFER`] frames more than its fill, none at a large BUFFER
-//!   setting), so a note sent in that short window is heard up to about 100 ms late, never cut; and
+//!   after the wait for an engine behind. External input at or over [`INPUT_FLOOR`] (about -60 dBFS,
+//!   within the last [`INPUT_QUIET`] of processed audio) holds the pre-buffer back the same way, since
+//!   a raised one would stamp the host's clock, notes and input late. Under a playing transport or
+//!   input in use, a capture runs unboosted: the audio queued must cover one host callback's pull,
+//!   the fill's margin, the capture floor and its pause, and the first pause is estimated at 30 ms
+//!   (`vxt_engine::StateRequester`). So saves during playback happen only at roomy BUFFER settings
+//!   (Normal and up): at Low and Lowest the queue never covers the pause, and a host whose transport
+//!   runs all the time (VCV Rack's VCV Host, a DAW looping while the user tweaks a patch) gets its
+//!   full state saved only at those settings, and otherwise once the transport stops. The preset save
+//!   still covers the patch meanwhile. A fill that underruns chronically takes no unboosted capture.
+//!   Without either hold, the engine keeps the host from running dry through the pause: it first
+//!   queues enough audio for the pause it expects (its floor and the pause, up to
+//!   [`vxt_engine::PREBUFFER`] frames more than its fill), so a note sent in that short window is
+//!   heard up to about 100 ms late, never cut; and
 //!   if the audio queued still runs low, the capture gives way (`vxt_engine::StateError::Behind`)
 //!   and is tried again after a short wait, longer each time in a row up to 30 s
 //!   ([`BEHIND_RETRY`]); a new change starts the waits over. A capture also gives way to any MIDI
@@ -88,8 +92,9 @@ pub const NOTE_QUIET: Duration = Duration::from_secs(2);
 /// release or an effect tail that dies away is still sound, and a capture that pauses the engine
 /// would cut it.
 pub const SOUND_QUIET: Duration = Duration::from_millis(300);
-/// The peak of external input that counts as in use: about -60 dBFS. Quieter input (a noise floor
-/// of an interface with its gain up) does not hold the pre-buffer back.
+/// The peak of external input that counts as in use: about -60 dBFS (1e-3). Quieter input (a noise
+/// floor of an interface with its gain up, from -80 to -60 dBFS) does not hold the pre-buffer back,
+/// so a capture may then shift the input's alignment against the output for the length of the boost.
 pub const INPUT_FLOOR: f32 = 1e-3;
 /// External input counts as in use for this much processed audio after its last block that was not
 /// silent: while it does, a capture may not raise the engine's pre-buffer (see
@@ -469,8 +474,8 @@ pub struct SavedState {
     /// Where `processed` stood after the last block whose swing reached [`SOUND_FLOOR`], in the
     /// same form as `last_note_on`.
     last_sound: AtomicU64,
-    /// Where `processed` stood after the last block of external input that was not silent (its
-    /// peak reached [`SOUND_FLOOR`]), in the same form as `last_note_on`. See [`SavedState::note_input`].
+    /// Where `processed` stood after the last block of external input at or over [`INPUT_FLOOR`] (its
+    /// peak reached it), in the same form as `last_note_on`. See [`SavedState::note_input`].
     last_input: AtomicU64,
     /// Held while a refresh runs, so the refresher and a flush never ask the engine at once.
     turn: Mutex<()>,
@@ -1767,7 +1772,7 @@ mod tests {
     }
 
     /// A capture may not raise the engine's pre-buffer while the host's transport plays in the last
-    /// block, or while external input that is not silent came in the last [`INPUT_QUIET`] of
+    /// block, or while external input at or over [`INPUT_FLOOR`] came in the last [`INPUT_QUIET`] of
     /// processed audio. Neither holds a capture back: the boost is what is held.
     #[test]
     fn a_playing_transport_or_external_input_holds_the_boost() {

@@ -634,7 +634,7 @@ impl FillControl {
     /// is at most that late) and the ring. Saturates: any pause and pull give an answer.
     fn capture_boost(&self, pause: Duration, pull: usize) -> usize {
         // `as` saturates a float too large for the type.
-        capture_floor(pull, self.target, true)
+        capture_floor(pull, self.target, 0, true)
             .saturating_add(pause_frames(pause))
             .saturating_add(CAPTURE_SLACK)
             .saturating_sub(self.target)
@@ -643,6 +643,11 @@ impl FillControl {
     }
 
     /// The fill a capture waits for before it pauses the machine (see `capture_boost`).
+    /// How far the fill grew above its base: the margin the machine added after underruns.
+    fn margin(&self) -> usize {
+        self.target.saturating_sub(self.base)
+    }
+
     fn capture_goal(&self, pause: Duration, pull: usize) -> usize {
         self.target + self.capture_boost(pause, pull)
     }
@@ -1089,7 +1094,7 @@ fn play(
         card.pump(m, shared);
         // A capture waits until the ring holds what its pause needs, and gives way at `floor`.
         let pull = shared.host_pull.load(Ordering::Relaxed);
-        let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target);
+        let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target, fill.margin());
         state::serve(
             m,
             &state,
@@ -1173,7 +1178,7 @@ fn play(
                 origin += m.cycles - start;
                 card_slot.poll(m);
                 card_slot.publish(&shared.card_status, &shared.card_results);
-                let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target);
+                let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target, fill.margin());
                 state::serve(
                     m,
                     &state,
@@ -1213,7 +1218,7 @@ fn play(
             Shared::add(&shared.busy_nanos, busy.elapsed().as_nanos() as u64);
             card_slot.poll(m);
             card_slot.publish(&shared.card_status, &shared.card_results);
-            let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target);
+            let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target, fill.margin());
             state::serve(
                 m,
                 &state,
@@ -1631,21 +1636,23 @@ struct CaptureLook {
     first: Option<usize>,
     /// The fill the worker keeps without a capture (its chronic growth included).
     target: usize,
+    /// How far the fill grew above its base, which an unboosted capture keeps (see `capture_floor`).
+    margin: usize,
 }
 
 impl CaptureLook {
     /// For captures at machine cycle `now`, expected to pause the machine for `pause`.
-    fn new(now: u64, pause: Duration, target: usize) -> Self {
+    fn new(now: u64, pause: Duration, target: usize, margin: usize) -> Self {
         let pause = u64::try_from(pause.as_nanos().saturating_mul(u128::from(CPU_HZ)) / 1_000_000_000).unwrap_or(u64::MAX);
-        Self { due_by: now.saturating_add(pause), first: None, target }
+        Self { due_by: now.saturating_add(pause), first: None, target, margin }
     }
 
     /// Whether the capture must give way now, with `queued` frames of audio queued (see
     /// [`give_way`]); `start` for a capture's first look.
     ///
-    /// The floor (`capture_floor`) is at least the fill target, so a block larger than any before,
-    /// sent mid-capture, finds at least what it would have found without the capture: it plays if
-    /// it would have played anyway. The host's pull in it is read at every look, so a pull above
+    /// Boosted, the floor (`capture_floor`) is at least the fill target, so a block larger than any
+    /// before, sent mid-capture, finds at least what it would have found without the capture: it plays
+    /// if it would have played anyway. Unboosted, it is the pull plus the fill's margin. The host's pull in it is read at every look, so a pull above
     /// the target (a host's first blocks, before the fill follows them) ends the capture at the
     /// next look.
     ///
@@ -1668,7 +1675,7 @@ impl CaptureLook {
             self.first = None;
         }
         let pulled = queued < *self.first.get_or_insert(queued);
-        let floor = capture_floor(shared.host_pull.load(Ordering::Relaxed), self.target, boost);
+        let floor = capture_floor(shared.host_pull.load(Ordering::Relaxed), self.target, self.margin, boost);
         give_way(midi, pending, shared, queued, floor, pulled.then_some(self.due_by))
     }
 }
@@ -1693,7 +1700,7 @@ fn capture_need(fill: &FillControl, pause: Duration, pull: usize, boost: bool) -
     if boost {
         fill.capture_goal(pause, pull)
     } else {
-        capture_floor(pull, fill.target, false)
+        capture_floor(pull, fill.target, fill.margin(), false)
             .saturating_add(pause_frames(pause))
             .saturating_add(CAPTURE_SLACK)
     }
@@ -1706,33 +1713,38 @@ fn capture_need(fill: &FillControl, pause: Duration, pull: usize, boost: bool) -
 /// at once. Such a capture (a host pull far above what the fill and `PREBUFFER` can queue) is
 /// answered `Behind` after the wait, without pausing the machine and without queueing ahead for
 /// it.
+/// Unboosted (`boost` false), `pull` must be known, the fill not chronic, and the need (`capture_need`)
+/// within `max`; no pre-buffer is raised for it.
 fn capture_possible(fill: &FillControl, pause: Duration, pull: usize, boost: bool) -> bool {
     if boost {
-        pull > 0 && fill.capture_goal(pause, pull) >= capture_floor(pull, fill.target, true).saturating_add(CAPTURE_SLACK)
+        pull > 0 && fill.capture_goal(pause, pull) >= capture_floor(pull, fill.target, 0, true).saturating_add(CAPTURE_SLACK)
     } else {
-        pull > 0 && capture_need(fill, pause, pull, false) <= fill.max
+        pull > 0 && !fill.chronic && capture_need(fill, pause, pull, false) <= fill.max
     }
 }
 
 /// Whether a capture expected to pause the machine for `pause` may start with `queued` frames
 /// queued and the host pulling up to `pull` frames a callback: once it can at all
-/// (`capture_possible`) and `queued` reaches its goal (see `FillControl::capture_goal`).
+/// (`capture_possible`) and `queued` reaches its goal (see `FillControl::capture_goal`), or, unboosted,
+/// its need (`capture_need`).
 fn capture_ahead(fill: &FillControl, queued: usize, pause: Duration, pull: usize, boost: bool) -> bool {
     capture_possible(fill, pause, pull, boost) && queued >= capture_need(fill, pause, pull, boost)
 }
 
-/// The audio a capture never lets the queue fall below: what the worker keeps without a capture
-/// (the fill `target`, its growth after underruns included) or one host callback's `pull` if that
-/// is more, and `CAPTURE_FLOOR`. A capture thus never leaves the host less than it would have had
-/// without one: any block that would have played without a capture plays with one, a larger block
-/// than any before included.
-fn capture_floor(pull: usize, target: usize, boost: bool) -> usize {
-    if boost { pull.max(target) } else { pull }.saturating_add(CAPTURE_FLOOR)
+/// The audio a capture never lets the queue fall below, with `CAPTURE_FLOOR` on top. Boosted: the
+/// fill `target` (its growth after underruns included) or one host callback's `pull` if that is
+/// more. A capture then never leaves the host less than it would have had without one: any block
+/// that would have played without a capture plays with one, a larger block than any before included.
+/// Unboosted: `pull` plus the margin the fill grew above its base (`margin`), which the capture keeps.
+/// That guarantees one callback's pull and the margin, not the boosted headroom, and it is why an
+/// unboosted capture runs only where the fill is not chronic (see `capture_possible`).
+fn capture_floor(pull: usize, target: usize, margin: usize, boost: bool) -> usize {
+    if boost { pull.max(target) } else { pull.saturating_add(margin) }.saturating_add(CAPTURE_FLOOR)
 }
 
 /// Whether a capture must give way now (see `state::serve`): the audio `queued` has fallen below
-/// `floor` (see `capture_floor`; the capture ends there, so the host never has less queued than it
-/// would have had without the capture), or a message for the synth waits: from the host, queued,
+/// `floor` (see `capture_floor`; the capture ends there: boosted, the host never has less queued than it would
+/// have had without the capture), or a message for the synth waits: from the host, queued,
 /// or (with `due_by`) taken into `pending` for a cycle up to `due_by` but not yet played, or from
 /// the panel.
 fn give_way(
@@ -2345,7 +2357,7 @@ mod tests {
         let pause = Duration::from_millis(25);
         shared.host_pull.store(pull, Ordering::Relaxed);
         let mut queued = f.capture_goal(pause, pull);
-        let mut look = CaptureLook::new(0, pause, f.target);
+        let mut look = CaptureLook::new(0, pause, f.target, 0);
         let mut start = true;
         while look.give_way(std::mem::take(&mut start), true, &mut rx, &none, &shared, queued).is_none() {
             assert!(queued >= larger, "a {larger}-frame block now would find {queued} queued: the host would run dry");
@@ -2361,7 +2373,7 @@ mod tests {
     fn a_larger_block_than_ever_mid_capture_at_normal_does_not_run_dry() {
         let (normal, _) = fill(4096, 22_050);
         let left = run_capture(&normal, 512 + 256 + 64, 512, 2048);
-        assert!(left + 512 >= capture_floor(832, normal.target, true), "gave way within a block of its floor ({left})");
+        assert!(left + 512 >= capture_floor(832, normal.target, 0, true), "gave way within a block of its floor ({left})");
     }
 
     /// Tiny first blocks (64 frames; the pull without the plugin's 512-frame minimum), then a
@@ -2387,7 +2399,7 @@ mod tests {
             let (mut f, t0) = fill(target, 22_050);
             let goal = f.capture_goal(FIRST_PAUSE, pull);
             assert_eq!(goal, about, "{target}");
-            assert!(goal >= capture_floor(pull, target, true) + pause, "{target}: goal {goal} covers the floor and the pause");
+            assert!(goal >= capture_floor(pull, target, 0, true) + pause, "{target}: goal {goal} covers the floor and the pause");
             assert!(goal - target < PREBUFFER, "{target}: within the cover");
             f.prebuffer(Some(f.capture_boost(FIRST_PAUSE, pull)), t0);
             assert_eq!(f.goal(), goal, "{target}: the worker queues up to it");
@@ -2469,7 +2481,7 @@ mod tests {
         let after = VecDeque::from([Scheduled { cycle: at + CPU_HZ / 20, msg: note }]);
         // The floor: 812 + CAPTURE_FLOOR = 900.
         shared.host_pull.store(900 - CAPTURE_FLOOR, Ordering::Relaxed);
-        let mut look = CaptureLook::new(at, pause, 1024);
+        let mut look = CaptureLook::new(at, pause, 1024, 0);
         assert_eq!(look.give_way(true, true, &mut rx, &within, &shared, 3000), None, "a capture starts");
         for _ in 0..100 {
             assert_eq!(look.give_way(false, true, &mut rx, &within, &shared, 3000), None, "the host stopped");
@@ -2478,11 +2490,11 @@ mod tests {
         // The next capture looks afresh: what the last one saw pulled is not a pull for it.
         assert_eq!(look.give_way(true, true, &mut rx, &within, &shared, 2900), None, "the next capture starts");
         assert_eq!(look.give_way(false, true, &mut rx, &within, &shared, 2900), None, "nothing pulled since");
-        let mut look = CaptureLook::new(at, pause, 1024);
+        let mut look = CaptureLook::new(at, pause, 1024, 0);
         assert_eq!(look.give_way(true, true, &mut rx, &after, &shared, 3000), None);
         assert_eq!(look.give_way(false, true, &mut rx, &after, &shared, 2900), None, "pulled: due after the pause");
         assert_eq!(look.give_way(false, true, &mut rx, &after, &shared, 899), Some(GiveWay::Behind));
-        let mut far = CaptureLook::new(u64::MAX - 5, Duration::MAX, 1024);
+        let mut far = CaptureLook::new(u64::MAX - 5, Duration::MAX, 1024, 0);
         assert_eq!(far.give_way(true, true, &mut rx, &after, &shared, 3000), None, "no overflow");
     }
 
@@ -2495,7 +2507,7 @@ mod tests {
         let (_tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
         let none = VecDeque::new();
         shared.host_pull.store(512 + 256 + 64, Ordering::Relaxed);
-        let mut look = CaptureLook::new(0, Duration::from_millis(25), 1024);
+        let mut look = CaptureLook::new(0, Duration::from_millis(25), 1024, 0);
         assert_eq!(look.give_way(true, true, &mut rx, &none, &shared, 3000), None);
         assert_eq!(look.give_way(false, true, &mut rx, &none, &shared, 2500), None, "a 512-frame block pulled");
         shared.host_pull.store(4096 + 256 + 64, Ordering::Relaxed);
@@ -2764,11 +2776,11 @@ mod tests {
         let pending = VecDeque::new();
         let pause = Duration::from_millis(30);
         shared.host_pull.store(832, Ordering::Relaxed);
-        let mut look = CaptureLook::new(0, pause, 4096);
+        let mut look = CaptureLook::new(0, pause, 4096, 0);
         assert_eq!(look.give_way(true, false, &mut rx, &pending, &shared, 3000), None, "unboosted: above pull + floor");
-        let mut look = CaptureLook::new(0, pause, 4096);
+        let mut look = CaptureLook::new(0, pause, 4096, 0);
         assert_eq!(look.give_way(true, true, &mut rx, &pending, &shared, 3000), Some(crate::state::GiveWay::Behind), "boosted: below the target's floor");
-        let mut look = CaptureLook::new(0, pause, 4096);
+        let mut look = CaptureLook::new(0, pause, 4096, 0);
         assert_eq!(look.give_way(true, false, &mut rx, &pending, &shared, 800), Some(crate::state::GiveWay::Behind), "unboosted: below pull + floor");
     }
 
@@ -2778,5 +2790,44 @@ mod tests {
         let (f, _) = fill(1024, 8192);
         assert!(capture_prebuffer(&f, true, false, crate::state::FIRST_PAUSE, 832).is_some());
         assert_eq!(capture_prebuffer(&f, true, true, crate::state::FIRST_PAUSE, 832), None);
+    }
+
+    /// An unboosted capture keeps the margin the fill grew above its base: its floor is the pull, that
+    /// margin and `CAPTURE_FLOOR`, so a queue that underran at the grown fill is not taken below it.
+    #[test]
+    fn an_unboosted_capture_keeps_the_fill_margin_above_the_pull() {
+        let shared = Shared::new(0, 4096);
+        let (_tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
+        let pending = VecDeque::new();
+        let pause = Duration::from_millis(30);
+        shared.host_pull.store(832, Ordering::Relaxed);
+        // target 2048 grown from base 1024: the margin is 1024, the floor 832 + 1024 + 88 = 1944.
+        let mut look = CaptureLook::new(0, pause, 2048, 1024);
+        assert_eq!(look.give_way(true, false, &mut rx, &pending, &shared, 1900), Some(crate::state::GiveWay::Behind), "below the floor");
+        let mut look = CaptureLook::new(0, pause, 2048, 1024);
+        assert_eq!(look.give_way(true, false, &mut rx, &pending, &shared, 2000), None, "above the floor");
+    }
+
+    /// No unboosted capture while the fill is chronic: its underruns already need the margin.
+    #[test]
+    fn a_chronic_fill_takes_no_unboosted_capture() {
+        let (mut f, _) = fill(4096, 8192);
+        let pause = Duration::from_millis(30);
+        assert!(capture_ahead(&f, 4096, pause, 832, false), "not chronic: it runs");
+        f.chronic = true;
+        assert!(!capture_ahead(&f, 10_000, pause, 832, false), "chronic: no unboosted capture, however much is queued");
+        assert!(capture_ahead(&f, f.capture_goal(pause, 832), pause, 832, true), "boosted: unchanged");
+    }
+
+    /// A fresh control at Normal, with the 30 ms first estimate for an unboosted capture, runs on a
+    /// steady queue; the 80 ms default would not (its need is above the steady queue).
+    #[test]
+    fn a_fresh_unboosted_capture_runs_at_normal_with_a_steady_queue() {
+        let (normal, _) = fill(4096, 8192);
+        let estimate = crate::state::UNBOOSTED_FIRST_PAUSE;
+        assert!(capture_ahead(&normal, 4096, estimate, 832, false), "Normal: the first unboosted capture runs");
+        assert!(!capture_ahead(&normal, 4096, crate::state::FIRST_PAUSE, 832, false), "with the 80 ms default it would not");
+        let (lowest, _) = fill(1024, 8192);
+        assert!(!capture_ahead(&lowest, 1061, estimate, 832, false), "Lowest: Behind");
     }
 }

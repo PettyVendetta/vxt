@@ -221,6 +221,8 @@ pub const PREBUFFER_WAIT: Duration = Duration::from_secs(1);
 /// The pause a capture is expected to take before any was measured: the longest measured on a
 /// loaded machine (77 ms), rounded up.
 pub(crate) const FIRST_PAUSE: Duration = Duration::from_millis(80);
+/// The first pause an unboosted capture is sized for, before one was measured (see `Captures::expected_pause_for`).
+pub(crate) const UNBOOSTED_FIRST_PAUSE: Duration = Duration::from_millis(30);
 /// Pauses remembered: the next is expected to take as long as the longest of these.
 const PAUSES_KEPT: usize = 4;
 /// The longest pause noted. Past [`PREBUFFER`]'s 93 ms a longer one changes nothing (the cover is
@@ -252,6 +254,16 @@ impl Captures {
     /// or [`FIRST_PAUSE`] before any.
     pub(crate) fn expected_pause(&self) -> Duration {
         self.pauses.iter().copied().max().filter(|d| !d.is_zero()).unwrap_or(FIRST_PAUSE)
+    }
+
+    /// The pause a capture is admitted for: an unboosted one, before any was measured, is sized for
+    /// `UNBOOSTED_FIRST_PAUSE`; the rest use `expected_pause`.
+    pub(crate) fn expected_pause_for(&self, boost: bool) -> Duration {
+        if !boost && self.pauses.iter().all(Duration::is_zero) {
+            UNBOOSTED_FIRST_PAUSE
+        } else {
+            self.expected_pause()
+        }
     }
 
     fn note_pause(&mut self, pause: Duration) {
@@ -542,7 +554,7 @@ pub(crate) fn serve(
         } else if !request.boost {
             // It may not raise the audio queued: it runs only if the audio covers its pause already,
             // and never waits for a pre-buffer (see `StateRequest::boost`).
-            if ahead(captures.expected_pause(), false) {
+            if ahead(captures.expected_pause_for(false), false) {
                 capture(m, queue, card, request, captures, give_way);
             } else {
                 answer(queue, &request.reply, Reply::Behind(request.buffer));
@@ -631,7 +643,8 @@ fn capture(
         why.is_some()
     }) {
         let why = why.unwrap_or(GiveWay::Music);
-        if why == GiveWay::Behind {
+        // An unboosted capture that gave way sized nothing a boost would wait for: it leaves the expectation alone.
+        if why == GiveWay::Behind && boost {
             captures.note_behind(started.elapsed(), payload.len());
         }
         answer(queue, &request.reply, gave_way(why, payload));
@@ -812,8 +825,8 @@ impl StateRequester {
 
     /// [`request_work`](Self::request_work), where `boost` says whether the capture may raise the
     /// audio queued for its pause. With `false` the engine raises nothing: the capture runs only if
-    /// the audio queued already covers the pause, one host callback's pull and the capture floor
-    /// (`pull + CAPTURE_FLOOR`, no fill raised for it), and is otherwise answered
+    /// the audio queued already covers the pause, one host callback's pull, the fill's margin and the
+    /// capture floor (no fill raised for it; the first pause is estimated at 30 ms), and is otherwise answered
     /// [`StateError::Behind`] at once, never waiting for a pre-buffer. The plugin passes `false`
     /// while the host's transport plays or external input is in use, when a raised fill would delay
     /// the notes and the input.
@@ -1170,13 +1183,22 @@ mod tests {
         captures: &mut Captures,
         give_way: &mut dyn FnMut(bool, bool) -> Option<GiveWay>,
     ) -> (Option<Reply>, Option<Vec<u8>>) {
+        serve_one_as(true, until, captures, give_way)
+    }
+
+    fn serve_one_as(
+        boost: bool,
+        until: Instant,
+        captures: &mut Captures,
+        give_way: &mut dyn FnMut(bool, bool) -> Option<GiveWay>,
+    ) -> (Option<Reply>, Option<Vec<u8>>) {
         let (tx, rx) = mpsc::channel();
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
         let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
         let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let (reply, answer) = mpsc::channel();
-        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until, boost: true, kind: RequestKind::Capture }).expect("queued");
+        tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until, boost, kind: RequestKind::Capture }).expect("queued");
         serve(&mut m, &queue, &mut card, false, captures, &mut |_, _| true, give_way);
         (answer.try_recv().ok(), spare.into_inner().unwrap_or_else(PoisonError::into_inner))
     }
@@ -1637,5 +1659,47 @@ mod tests {
         }
         assert_eq!(threads.pending(), 1, "only the newest thread is still listed");
         threads.close_and_join();
+    }
+
+    /// The first unboosted request asks for a 30 ms pause, not the 80 ms default, and the first boosted
+    /// one keeps the default. Once a pause was measured, both use it.
+    #[test]
+    fn an_unboosted_first_capture_estimates_its_pause_at_30_ms() {
+        let (tx, rx) = mpsc::channel();
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        let mut card = CardSlot::new(None);
+        let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut captures = Captures::default();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut ahead = |pause, boost| {
+            seen.borrow_mut().push((pause, boost));
+            false
+        };
+        let (reply, _) = mpsc::channel();
+        tx.send(StateRequest { reply, buffer: Vec::new(), until, boost: false, kind: RequestKind::Capture }).expect("queued");
+        serve(&mut m, &queue, &mut card, false, &mut captures, &mut ahead, &mut |_, _| None);
+        assert_eq!(*seen.borrow(), vec![(UNBOOSTED_FIRST_PAUSE, false)], "unboosted: 30 ms");
+        let (reply, _) = mpsc::channel();
+        tx.send(StateRequest { reply, buffer: Vec::new(), until, boost: true, kind: RequestKind::Capture }).expect("queued");
+        serve(&mut m, &queue, &mut card, false, &mut captures, &mut ahead, &mut |_, _| None);
+        assert_eq!(seen.borrow()[1], (FIRST_PAUSE, true), "boosted: the 80 ms default");
+    }
+
+    /// An unboosted capture that gives way does not lengthen the expected pause (it sized nothing a
+    /// boost would wait for), so the next capture's estimate stays put.
+    #[test]
+    fn an_unboosted_give_way_does_not_lengthen_the_expected_pause() {
+        let mut captures = Captures::default();
+        let soon = Instant::now() + Duration::from_secs(5);
+        let mut looks = 0;
+        let (reply, _) = serve_one_as(false, soon, &mut captures, &mut |_, _| {
+            looks += 1;
+            (looks >= 3).then_some(GiveWay::Behind)
+        });
+        assert!(matches!(reply, Some(Reply::Behind(_))), "gave way");
+        assert!(captures.take_paused(), "it had paused");
+        assert_eq!(captures.expected_pause_for(false), UNBOOSTED_FIRST_PAUSE, "not lengthened by the unboosted give-way");
     }
 }

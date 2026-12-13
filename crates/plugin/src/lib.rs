@@ -601,7 +601,7 @@ impl Plugin for VxtEmulator {
         if let Some(a) = self.audio.as_mut() {
             // A note while a state capture's pre-buffer is queued, or a held pre-buffer (see above): the
             // engine drops the pre-buffer now, so the note is stamped at the normal fill and heard on time.
-            if self.relay.has_note_on() || held {
+            if wants_skip(self.relay.has_note_on(), held) {
                 a.skip_boost();
             }
             // Taken before the flush and the render of this block; it advances the resampler's
@@ -714,10 +714,26 @@ nih_export_vst3!(VxtEmulator);
 #[cfg(target_os = "macos")]
 clap_wrapper::export_auv2!();
 
+/// Whether a block acknowledges the engine's pre-buffer (`AudioPort::skip_boost`): when a note-on
+/// came in it, or the pre-buffer is held back (the transport plays or input is in use), so a queued
+/// boost is dropped at once and the clock and notes are stamped at the unboosted fill.
+fn wants_skip(note_on: bool, held: bool) -> bool {
+    note_on || held
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use nih_plug::params::persist::PersistentField;
+
+    /// A block skips the boost when a note-on came in it or the pre-buffer is held back.
+    #[test]
+    fn a_noted_or_held_block_skips_the_boost() {
+        assert!(wants_skip(true, false), "a note-on");
+        assert!(wants_skip(false, true), "the pre-buffer held");
+        assert!(wants_skip(true, true));
+        assert!(!wants_skip(false, false), "neither");
+    }
 
     /// A size left behind by an older build (760 x 700, or the framed 720 x 606) is replaced by the
     /// default size.

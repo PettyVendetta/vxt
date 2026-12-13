@@ -217,7 +217,9 @@ impl AudioPort {
     /// acknowledged. With no boost queued this does nothing.
     ///
     /// The trade-off: a note that comes while loud excess is still playing out is heard late by up to
-    /// the boost. A skip never cuts audible sound to make that note on time.
+    /// the boost, and so are the messages after it until the excess ends: they land together when it
+    /// does, so a note-off sent close to its note-on can collapse it. A skip never cuts audible sound to
+    /// make them on time.
     ///
     /// Returns the engine frames skipped: zero if none was taken. Wait-free and allocation-free.
     pub fn skip_boost(&mut self) -> usize {
@@ -478,20 +480,22 @@ mod tests {
         assert_eq!(port.target_fill(), 1000, "the worker has acted: the fill it keeps");
     }
 
-    /// A boost queued while the audio side holds it back is acknowledged by the skip the plugin
-    /// makes for a held boost even with no note, so the fill it reports is the unboosted one at once.
+    /// `skip_boost` acknowledges a boost with no note the same way whether or not the hold flag is
+    /// set: the hold is read by the worker, and the plugin calls the skip for it (see `wants_skip`).
     #[test]
-    fn a_held_boost_is_acknowledged_without_a_note() {
-        let (mut port, mut tx) = AudioPort::detached(2048);
-        push_silence(&mut tx, 0, 600);
-        push_indexed(&mut tx, 600, 1100);
-        port.shared.fill_live.store(1000, std::sync::atomic::Ordering::Relaxed);
-        port.shared.fill_boost.store(600, std::sync::atomic::Ordering::Relaxed);
-        port.set_boost_held(true);
-        assert_eq!(port.target_fill(), 1000, "held, not yet acknowledged");
-        assert_eq!(port.skip_boost(), 600, "no note: the held boost is still skipped");
-        assert_eq!(port.target_fill(), 400, "acknowledged: the fill reports unboosted");
-        assert_eq!(port.shared.boost_skips.load(std::sync::atomic::Ordering::Acquire), 1);
+    fn skip_boost_acknowledges_a_boost_with_no_note_held_or_not() {
+        for held in [false, true] {
+            let (mut port, mut tx) = AudioPort::detached(2048);
+            push_silence(&mut tx, 0, 600);
+            push_indexed(&mut tx, 600, 1100);
+            port.shared.fill_live.store(1000, std::sync::atomic::Ordering::Relaxed);
+            port.shared.fill_boost.store(600, std::sync::atomic::Ordering::Relaxed);
+            port.set_boost_held(held);
+            assert_eq!(port.target_fill(), 1000, "not yet acknowledged");
+            assert_eq!(port.skip_boost(), 600, "no note: the boost is still skipped (held {held})");
+            assert_eq!(port.target_fill(), 400, "acknowledged: the fill reports unboosted (held {held})");
+            assert_eq!(port.shared.boost_skips.load(std::sync::atomic::Ordering::Acquire), 1);
+        }
     }
 
     #[test]
