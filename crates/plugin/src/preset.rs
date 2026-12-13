@@ -46,9 +46,16 @@ use crate::work_copy::LOAD_FIELDS;
 /// read that waits this long is stalled. Only the refresher waits for it, never a host callback.
 pub(crate) const PRESET_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// How long a preset apply may hold the load mute. Whatever happens, the mute ends after this, so
-/// a decision that never comes cannot mute the output for good.
+/// How long a preset apply may hold the load mute while it is free to start: no rebuild pending, no
+/// host load starting and a ready engine. While one of those holds it back, the count restarts (see
+/// `Hub::tend_preset`). Whatever happens, the mute ends after this much free time, so a decision
+/// that never comes cannot mute the output for good.
 pub(crate) const PRESET_MUTE_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long a preset apply may stay pending from its arming, whatever holds it back. Past it the
+/// apply ends as cancelled: the mute ends, captures are allowed again, and the field keeps the
+/// preset the host set, not frozen.
+pub(crate) const PRESET_DEADLINE: Duration = Duration::from_mins(1);
 
 /// A preset apply in progress: what it has to write and where it stands.
 pub(crate) struct Pending {
@@ -408,19 +415,41 @@ impl Hub {
         }
     }
 
+    /// Whether a preset apply is held back from starting: a rebuild is pending, a host load is
+    /// starting, or no engine is ready to be asked. A test's stand-in answers for a ready engine.
+    fn apply_held_back(&self) -> bool {
+        #[cfg(test)]
+        if lock(&self.preset.stand_in).is_some() {
+            return self.rebuild_pending() || self.host_load_starting();
+        }
+        self.rebuild_pending() || self.host_load_starting() || !self.engine_ready()
+    }
+
     /// Each refresher tick (`now`, and whether the plugin is `parked`): the apply, if one is
-    /// pending. Its mute ends after [`PRESET_MUTE_LIMIT`], parked or not. Otherwise, and only when
-    /// not parked: a pending apply ends when its epoch moved (a clear or a newer load) or a newer
+    /// pending. An apply past [`PRESET_DEADLINE`] from its arming ends as cancelled. Its mute ends
+    /// after [`PRESET_MUTE_LIMIT`] of free time (see the constant), parked or not. Otherwise, and
+    /// only when not parked: a pending apply ends when its epoch moved (a clear or a newer load) or a newer
     /// patch input came before it was sent; the flow's answer is taken; and once the rebuild is
     /// idle, no host load is starting and the engine is ready, the machine is read and the
     /// preset written (`RestorePreset`), unless the machine already holds it.
     pub(crate) fn tend_preset(&self, now: Instant, parked: bool) {
+        // Read before the pending lock: these take other locks, which come first in the order.
+        let held_back = self.apply_held_back();
         {
             let mut pending = lock(&self.preset.pending);
-            if let Some(p) = pending.as_mut()
-                && p.hold.as_ref().is_some_and(|(_, at)| now.saturating_duration_since(*at) >= PRESET_MUTE_LIMIT)
-            {
-                p.hold = None;
+            if let Some(p) = pending.as_mut() {
+                if now.saturating_duration_since(p.armed_at) >= PRESET_DEADLINE {
+                    *pending = None;
+                    #[cfg(feature = "profiling")]
+                    note_apply("cancelled");
+                } else if let Some((_, at)) = p.hold.as_mut() {
+                    // The mute limit counts only while the apply is free to start.
+                    if held_back {
+                        *at = now;
+                    } else if now.saturating_duration_since(*at) >= PRESET_MUTE_LIMIT {
+                        p.hold = None;
+                    }
+                }
             }
         }
         if parked {
@@ -1065,12 +1094,73 @@ mod tests {
     #[test]
     fn preset_mute_ends_after_limit_even_when_parked() {
         let hub = vsynth_hub();
+        // A ready engine (the stand-in answers for it): the limit counts while the apply is free.
+        answer(&hub, Ok(Some(read(part(7, 4, Vec::new())))));
         hub.arm_preset(preset_from_part(&part(7, 4, Vec::new())));
         hub.tend_preset(Instant::now() + Duration::from_secs(9), true);
         assert!(hub.loading(), "muted within the limit");
         hub.tend_preset(Instant::now() + PRESET_MUTE_LIMIT, true);
         assert!(!hub.loading(), "unmuted at the limit, parked or not");
         assert!(hub.preset_pending(), "the pending stays");
+    }
+
+    /// A rebuild that holds the apply back (a pinned copy, its engine started) does not use up the
+    /// mute limit: the mute stays past the limit, and once the rebuild is over the apply goes ahead.
+    #[test]
+    fn a_rebuild_holding_the_apply_back_does_not_use_up_the_mute_limit() {
+        let hub = vsynth_hub();
+        hub.work.pin(true);
+        hub.force_started(hub.generation());
+        assert!(hub.rebuild_pending(), "a pinned copy with its engine started is a rebuild pending");
+        hub.arm_preset(preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])])));
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        let armed = lock(&hub.preset.pending).as_ref().map(|p| p.armed_at).expect("armed");
+        hub.tend_preset(armed + PRESET_MUTE_LIMIT + Duration::from_secs(1), false);
+        assert!(hub.loading(), "still muted past the limit while the rebuild holds the apply");
+        assert!(sent(&hub).is_empty(), "nothing is sent while the rebuild runs");
+        hub.work.pin(false);
+        hub.tend_preset(armed + PRESET_MUTE_LIMIT + Duration::from_secs(2), false);
+        assert_eq!(sent(&hub).len(), 1, "the apply goes ahead once the rebuild is over");
+        assert!(hub.preset_pending(), "pending until the flow answers");
+        assert!(hub.loading(), "still muted until then");
+    }
+
+    /// Without a ready engine the apply is held back too, so the mute limit does not run out there
+    /// either.
+    #[test]
+    fn the_mute_limit_counts_only_while_an_engine_is_ready() {
+        let hub = Arc::new(Hub::new());
+        hub.arm_preset(preset_from_part(&part(7, 4, Vec::new())));
+        let armed = lock(&hub.preset.pending).as_ref().map(|p| p.armed_at).expect("armed");
+        hub.tend_preset(armed + PRESET_MUTE_LIMIT + Duration::from_secs(1), false);
+        assert!(hub.loading(), "no engine is ready, so the limit does not run");
+        assert!(hub.preset_pending());
+    }
+
+    /// A pending apply that a rebuild holds back for good ends at `PRESET_DEADLINE` from its arming,
+    /// as cancelled: its mute ends, captures are allowed, and the field keeps the host's preset
+    /// without a freeze.
+    #[test]
+    fn a_pending_apply_ends_at_its_deadline_as_cancelled() {
+        let hub = vsynth_hub();
+        let patch = part(7, 4, vec![(16, [5; BODY_LEN])]);
+        hub.work.pin(true);
+        hub.force_started(hub.generation());
+        PresetField::new(Arc::clone(&hub)).set(encode_base64(&preset_from_part(&patch).encode()));
+        let armed = lock(&hub.preset.pending).as_ref().map(|p| p.armed_at).expect("armed");
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        hub.tend_preset(armed + Duration::from_secs(59), false);
+        assert!(hub.preset_pending(), "still pending a second before the deadline");
+        hub.tend_preset(armed + PRESET_DEADLINE, false);
+        assert!(!hub.preset_pending(), "the apply ends at its deadline");
+        assert!(!hub.loading(), "unmuted");
+        assert!(sent(&hub).is_empty(), "nothing is written");
+        assert_eq!(stored(&hub).current_patch, 7, "the field keeps the host's preset");
+        hub.work.pin(false);
+        let (epoch, generation) = (hub.work.epoch(), hub.generation());
+        let other = part(9, 3, Vec::new());
+        assert_eq!(hub.keep_preset(&other, epoch, generation), Kept::Changed, "captures allowed, not frozen");
+        assert_eq!(stored(&hub).current_patch, 9);
     }
 
     #[test]
