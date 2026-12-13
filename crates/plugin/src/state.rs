@@ -72,7 +72,6 @@ pub const REFRESH_TIMEOUT: Duration = Duration::from_millis(2500);
 pub const SETTLE: Duration = Duration::from_secs(1);
 /// A preset read is due at most this long after the first change not yet read, however the changes
 /// keep coming: a controller sweep or a run of `SysEx` must not hold the read back until it stops.
-#[allow(dead_code, reason = "the preset read that calls this comes in a later change")]
 pub const PRESET_CAP: Duration = Duration::from_secs(3);
 /// After any note-on (any channel), the synth counts as playing until this much audio has been
 /// processed, even when no note is held: a player or a sequencer pauses between notes, and a
@@ -706,7 +705,6 @@ impl SavedState {
 
     /// How many patch inputs have come since the engine started (see `patch_inputs`).
     #[must_use]
-    #[allow(dead_code, reason = "the preset read that calls this comes in a later change")]
     pub(crate) fn patch_inputs(&self) -> u64 {
         self.patch_inputs.load(Ordering::Relaxed)
     }
@@ -715,7 +713,6 @@ impl SavedState {
     /// newer one, or [`PRESET_CAP`] old whatever came since. Unlike [`SavedState::refresh_due`] it
     /// waits for no quiet: notes held, the transport playing and note-ons do not hold it back.
     #[must_use]
-    #[allow(dead_code, reason = "the preset read that calls this comes in a later change")]
     pub(crate) fn preset_due(&self, now: Instant) -> bool {
         let first = self.preset_first.load(Ordering::Relaxed);
         first != 0
@@ -726,14 +723,12 @@ impl SavedState {
     /// Takes the pending preset read: clears the first change not yet read and returns its stamp
     /// (zero when none was pending). A read that fails puts the stamp back with
     /// [`SavedState::preset_read_failed`].
-    #[allow(dead_code, reason = "the preset read that calls this comes in a later change")]
     pub(crate) fn begin_preset_read(&self) -> u64 {
         self.preset_first.swap(0, Ordering::Relaxed)
     }
 
     /// Puts back the stamp a failed preset read took, so it is due again, unless a change has
     /// since started a new one.
-    #[allow(dead_code, reason = "the preset read that calls this comes in a later change")]
     pub(crate) fn preset_read_failed(&self, taken: u64) {
         let _ = self.preset_first.compare_exchange(0, taken, Ordering::Relaxed, Ordering::Relaxed);
     }
@@ -954,8 +949,7 @@ impl SavedState {
         }
     }
 
-    /// Hold the refresh turn, as a refresh in progress does (tests only).
-    #[cfg(test)]
+    /// Hold the refresh turn, as a refresh in progress does: no two requests to the engine at once.
     pub(crate) fn hold_turn(&self) -> MutexGuard<'_, ()> {
         Self::lock(&self.turn)
     }
@@ -1013,6 +1007,8 @@ impl Hub {
         // one, so the project's copy, if it has one, is set next; a project saved before that
         // field existed has none, and must not keep this instance's.
         self.clear_work_copy();
+        // The `preset` field sorts after this one and is set next, if the project has one.
+        self.preset.clear();
         #[cfg(test)]
         self.run_point("host load cleared");
         match decoded {
@@ -1113,20 +1109,28 @@ impl Hub {
     /// the engine a reset replaces ([`Hub::replaced_by_reset`], marked before the reset's clear).
     /// Returns whether it was kept.
     pub(crate) fn keep_capture(&self, delta: &[u8], part: Option<&vxt_engine::PatchPart>, epoch: u64, generation: u64) -> bool {
-        let current = || {
-            self.work.epoch() == epoch
-                && self.generation() == generation
-                && !self.replaced_by_reset(generation)
-                && !self.host_load_starting()
-                && !self.rebuild_pending()
-        };
-        if !self.saved.store_if(delta, current) {
+        if !self.saved.store_if(delta, || self.capture_current(epoch, generation)) {
             return false;
         }
         if let Some(card) = self.engine_card() {
             self.keep_work_copy(part, card, epoch);
+            // The preset is written from the same patch part, so it is never older than the delta.
+            if let Some(part) = part {
+                self.keep_preset(part, epoch, generation);
+            }
         }
         true
+    }
+
+    /// Whether a capture (or a preset read) requested at the work copy's `epoch` from the engine of
+    /// `generation` is still the one to keep: the same epoch and engine, not replaced by a reset,
+    /// no host load's start pending, and no rebuild pending. See [`Hub::keep_capture`].
+    pub(crate) fn capture_current(&self, epoch: u64, generation: u64) -> bool {
+        self.work.epoch() == epoch
+            && self.generation() == generation
+            && !self.replaced_by_reset(generation)
+            && !self.host_load_starting()
+            && !self.rebuild_pending()
     }
 
     /// One refresh: take the change log, take a delta, and record how it went
@@ -1258,6 +1262,7 @@ impl Hub {
                 // finds the copy unpinned.
                 if !parked {
                     hub.tend_work_copy(now);
+                    hub.read_preset(now);
                 }
                 if !parked && hub.saved.refresh_due(now) {
                     hub.run_refresh(now);

@@ -25,6 +25,7 @@ pub mod native_ui;
 /// The audio-callback timing log (`perf.log`): profiling builds only.
 #[cfg(feature = "profiling")]
 mod perf;
+mod preset;
 mod settings;
 mod skin;
 mod state;
@@ -206,6 +207,10 @@ pub struct VxtParams {
     /// The emulator's state as a delta against the cached boot snapshot (base64). See `state`.
     #[persist = "machine-state"]
     pub machine_state: state::MachineState,
+    /// The selected patch, its edit buffer and the changed user slots, read after each change even
+    /// while the synth plays (base64; empty for none). See `preset`.
+    #[persist = "preset"]
+    pub preset: preset::PresetField,
     /// The user's patches and imported sample files, independent of the emulator version (base64;
     /// empty for none). See `work_copy`.
     #[persist = "work-copy"]
@@ -271,6 +276,7 @@ impl VxtEmulator {
                     EguiState::from_size(width, height)
                 },
                 machine_state: state::MachineState::new(Arc::clone(&hub)),
+                preset: preset::PresetField::new(Arc::clone(&hub)),
                 work_copy: work_copy::WorkCopyField::new(Arc::clone(&hub)),
                 settings: global,
             }),

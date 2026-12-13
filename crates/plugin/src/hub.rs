@@ -38,6 +38,7 @@ use vxt_engine::{
 use crate::config;
 use crate::state::Change;
 use crate::helpers::Helpers;
+use crate::preset::PresetState;
 use crate::state::SavedState;
 use crate::work_copy::{SampleStore, WorkCopyState};
 
@@ -240,6 +241,8 @@ pub struct Hub {
     /// The work copy: the sample store, the saved text, the pin, the rebuild and the read-back.
     /// See `work_copy`.
     pub(crate) work: WorkCopyState,
+    /// The preset: the selected patch and its edits, read after each change. See `preset`.
+    pub(crate) preset: PresetState,
     /// The engine's flow answers, and its disk answers, by sender (see [`Owner`]). Taken before
     /// the slot, never after it.
     flows: Mutex<Routed<FlowResult>>,
@@ -307,6 +310,7 @@ impl Hub {
                 SavedState::default()
             },
             work: WorkCopyState::default(),
+            preset: PresetState::default(),
             flows: Mutex::new(Routed::default()),
             disks: Mutex::new(Routed::default()),
             parked: AtomicBool::new(false),
@@ -679,6 +683,8 @@ impl Hub {
         self.clear_work_copy();
         // An empty delta restores as a fresh boot; the refresher takes a real one once it runs.
         self.saved.store(&[]);
+        // The preset goes with the user's work too.
+        self.preset.clear();
         #[cfg(test)]
         self.run_point("reset stored");
         self.set_package_and_card(&package, card, Start::Reset);
@@ -1527,6 +1533,7 @@ pub(crate) mod tests {
             pc_card: crate::state::PcCardField::new(Arc::clone(hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(hub)),
+            preset: crate::preset::PresetField::new(Arc::clone(hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(hub)),
             settings: crate::settings::Global::default(),
         }
