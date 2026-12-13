@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use machine::Machine;
 use sh4_jit::code_cache::{CODE_FORMAT, CodeKey};
 use sha2::{Digest, Sha256};
 
@@ -31,6 +32,8 @@ pub fn hash_file(path: &Path) -> io::Result<String> {
 }
 
 use crate::CardMode;
+use crate::machine_id::{KeyPurpose, cache_key};
+use crate::sealed;
 
 /// The snapshot file for a package hash (default V-Synth 2.0): `<cache>/<hash>-v<snapshot version>.snap`.
 #[must_use]
@@ -129,6 +132,76 @@ pub fn remove_stale_code_caches(cache_dir: &Path, hash: &str, card: CardMode, ke
                 let _ = fs::remove_file(PathBuf::from(lock));
             }
         } else if Path::new(name).extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("lock")) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// The key that seals the boot snapshot of a package hash, see [`save_snapshot`].
+fn snapshot_key(hash: &str) -> io::Result<[u8; 32]> {
+    cache_key(KeyPurpose::Snapshot, hash).ok_or_else(|| io::Error::other("no cache key on this computer"))
+}
+
+/// Write `m` to `path` as a boot snapshot sealed under this computer's and the firmware's key (see
+/// [`snapshot_key`]). The file is the plain snapshot bytes of [`Machine::snapshot_bytes`], encrypted.
+///
+/// # Errors
+/// Fails without a cache key on this computer, if the state cannot be encoded, or if the file cannot
+/// be written.
+pub fn save_snapshot(m: &Machine, path: &Path, hash: &str) -> io::Result<()> {
+    let key = snapshot_key(hash)?;
+    let sealed = sealed::seal(&key, &m.snapshot_bytes()?)?;
+    fs::write(path, sealed)
+}
+
+/// Load the boot snapshot that [`save_snapshot`] wrote to `path` for `hash`.
+///
+/// # Errors
+/// Fails if the file cannot be read or does not open with this computer's and the firmware's key
+/// (`InvalidData`, also for a plain snapshot of an older build), or if the state it holds is not
+/// loadable.
+pub fn load_snapshot(path: &Path, hash: &str) -> io::Result<Machine> {
+    let plain = open_snapshot(path, hash)?;
+    machine::snapshot::load_from(plain.as_slice())
+}
+
+/// The plain snapshot payload (the decompressed state, as `machine::delta` reads it) of the boot
+/// snapshot at `path` for `hash`. Errors as [`load_snapshot`].
+///
+/// # Errors
+/// As [`load_snapshot`], and `InvalidData` for a payload that is not of the current snapshot version.
+pub fn snapshot_payload(path: &Path, hash: &str) -> io::Result<Vec<u8>> {
+    let plain = open_snapshot(path, hash)?;
+    machine::delta::snapshot_payload_from(plain.as_slice())
+}
+
+/// The plain snapshot file bytes of a sealed snapshot at `path`.
+fn open_snapshot(path: &Path, hash: &str) -> io::Result<Vec<u8>> {
+    let key = snapshot_key(hash)?;
+    sealed::open(&key, &fs::read(path)?)
+}
+
+/// Whether `name` is a boot snapshot of `hash` and `card`, of any snapshot version, and optionally
+/// a `.tmp` leftover: `<hash><card>-v<digits>.snap[.tmp]`. The card must match exactly, as for code
+/// files.
+fn is_snapshot_file(name: &str, hash: &str, card: CardMode) -> bool {
+    let Some(rest) = name.strip_prefix(hash).and_then(|rest| rest.strip_prefix(card_tag(card))) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix("-v").and_then(skip_digits) else { return false };
+    matches!(rest, ".snap" | ".snap.tmp")
+}
+
+/// Delete the boot snapshots of `hash` and `card` other than `keep`: older snapshot versions and the
+/// `.snap.tmp` leftovers of interrupted writes. Other hashes and cards, and the code files, are left
+/// alone. Errors are ignored.
+pub fn remove_stale_snapshots(cache_dir: &Path, hash: &str, card: CardMode, keep: &Path) {
+    let keep_name = keep.file_name().and_then(|name| name.to_str());
+    let Ok(entries) = fs::read_dir(cache_dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
+        if is_snapshot_file(name, hash, card) && Some(name) != keep_name {
             let _ = fs::remove_file(&path);
         }
     }
@@ -244,5 +317,43 @@ mod tests {
         assert!(short_key.is_file(), "a malformed name stays");
         assert!(no_format.is_file(), "and so does a name with no code format");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_snapshots_are_removed() {
+        let dir = temp_dir("stale-snapshots");
+        let keep = snapshot_path_for(&dir, "abc", CardMode::VSynth);
+        let older = dir.join(format!("abc-v{}.snap", SNAPSHOT_VERSION - 1));
+        let leftover = dir.join(format!("abc-v{SNAPSHOT_VERSION}.snap.tmp"));
+        let other_card = snapshot_path_for(&dir, "abc", CardMode::Vc1);
+        let other_hash = snapshot_path_for(&dir, "abd", CardMode::VSynth);
+        let longer_hash = dir.join(format!("abcd-v{SNAPSHOT_VERSION}.snap"));
+        let code = code_cache_path(&dir, "abc", CardMode::VSynth, CodeKey(1));
+        let malformed = dir.join(format!("abc-v{SNAPSHOT_VERSION}.snap.new"));
+        let files = [&keep, &older, &leftover, &other_card, &other_hash, &longer_hash, &code, &malformed];
+        for file in files {
+            fs::write(file, b"fake").expect("write fake file");
+        }
+
+        remove_stale_snapshots(&dir, "abc", CardMode::VSynth, &keep);
+
+        assert!(keep.is_file(), "the kept snapshot stays");
+        assert!(!older.exists(), "an older snapshot version goes");
+        assert!(!leftover.exists(), "a .snap.tmp leftover goes");
+        assert!(other_card.is_file(), "another card's snapshot stays");
+        assert!(other_hash.is_file(), "another hash's snapshot stays");
+        assert!(longer_hash.is_file(), "a hash that starts with this hash stays");
+        assert!(code.is_file(), "a code file stays");
+        assert!(malformed.is_file(), "a name that is not a snapshot stays");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_card_matching_is_exact() {
+        assert!(is_snapshot_file(&format!("abc-v{SNAPSHOT_VERSION}.snap"), "abc", CardMode::VSynth));
+        assert!(!is_snapshot_file(&format!("abc-vc1-v{SNAPSHOT_VERSION}.snap"), "abc", CardMode::VSynth));
+        assert!(is_snapshot_file(&format!("abc-vc1-v{SNAPSHOT_VERSION}.snap"), "abc", CardMode::Vc1));
+        assert!(!is_snapshot_file(&format!("abc-v{SNAPSHOT_VERSION}.snap"), "abc", CardMode::Vc1));
+        assert!(!is_snapshot_file(&format!("abc-v{SNAPSHOT_VERSION}.code"), "abc", CardMode::VSynth));
     }
 }

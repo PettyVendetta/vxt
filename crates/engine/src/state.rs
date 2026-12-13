@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 use machine::Machine;
 use machine::delta::{self, DeltaError};
 
+use crate::cache;
 use crate::engine::Options;
 use crate::p00::BODY_LEN;
 use crate::patch_waves::PatchLayout;
@@ -60,12 +61,13 @@ fn base_lock() -> MutexGuard<'static, Option<CachedBase>> {
 ///
 /// # Errors
 /// Fails if the file cannot be read, or is not a snapshot of the current format version.
-pub(crate) fn base_payload(path: &Path) -> io::Result<Arc<Vec<u8>>> {
-    base_with_crc(path).map(|(payload, _)| payload)
+pub(crate) fn base_payload(path: &Path, hash: &str) -> io::Result<Arc<Vec<u8>>> {
+    base_with_crc(path, hash).map(|(payload, _)| payload)
 }
 
-/// The base payload at `path` and its checksum (see [`CachedBase`]).
-pub(crate) fn base_with_crc(path: &Path) -> io::Result<(Arc<Vec<u8>>, u32)> {
+/// The base payload at `path` and its checksum (see [`CachedBase`]). `hash` is the package hash the
+/// snapshot at `path` is sealed under (see [`cache::snapshot_payload`]).
+pub(crate) fn base_with_crc(path: &Path, hash: &str) -> io::Result<(Arc<Vec<u8>>, u32)> {
     let meta = fs::metadata(path)?;
     let stamp = (meta.len(), meta.modified().ok());
     let mut cached = base_lock();
@@ -75,7 +77,7 @@ pub(crate) fn base_with_crc(path: &Path) -> io::Result<(Arc<Vec<u8>>, u32)> {
     {
         return Ok((Arc::clone(&c.payload), c.crc));
     }
-    let payload = Arc::new(delta::snapshot_payload(path)?);
+    let payload = Arc::new(cache::snapshot_payload(path, hash)?);
     let crc = delta::checksum(&payload);
     *cached = Some(CachedBase { path: path.to_path_buf(), stamp, payload: Arc::clone(&payload), crc });
     Ok((payload, crc))
@@ -170,8 +172,8 @@ enum Reply {
     Captured(Captured),
     /// The patch memory copied for a preset request (see [`synth_state::copy_patch_memory`]): `raw`
     /// is the copy (empty when `current_patch` is `None`, which means the V-Synth OS is not
-    /// running), and `snap` the snapshot the copy is compared with.
-    Preset { raw: Vec<u8>, current_patch: Option<u16>, snap: Arc<Path>, copy: Duration },
+    /// running), `snap` the snapshot the copy is compared with, and `package` its package hash.
+    Preset { raw: Vec<u8>, current_patch: Option<u16>, snap: Arc<Path>, package: Arc<str>, copy: Duration },
     /// A flow is under way (see [`StateError::Busy`]); the request's buffer comes back unused.
     Busy(Vec<u8>),
     /// The capture gave way (see [`StateError::Yielded`]); the buffer comes back.
@@ -318,7 +320,7 @@ impl Captures {
 /// What the worker sends back: the state payload and the facts the delta needs.
 struct Captured {
     payload: Vec<u8>,
-    package: String,
+    package: Arc<str>,
     snap: Arc<Path>,
     /// How long the worker spent encoding the payload (its pause, apart from the chunk wait).
     encode: Duration,
@@ -460,7 +462,7 @@ pub(crate) fn patch_part_from_copy(current_patch: u16, raw: &[u8], base_xt_ram: 
 pub(crate) struct StateQueue<'a> {
     pub rx: &'a mpsc::Receiver<StateRequest>,
     /// Package identity the delta is tagged with (the package file's SHA-256, hex).
-    pub package: String,
+    pub package: Arc<str>,
     /// The cached boot snapshot the delta is made against (shared, so a reply takes a reference
     /// instead of a new path).
     pub snap: Arc<Path>,
@@ -613,7 +615,7 @@ fn serve_preset(m: &Machine, queue: &StateQueue<'_>, request: StateRequest, flow
         let started = Instant::now();
         let current_patch = synth_state::copy_patch_memory(&m.board.xt_ram, &mut raw);
         let copy = started.elapsed();
-        Reply::Preset { raw, current_patch, snap: Arc::clone(&queue.snap), copy }
+        Reply::Preset { raw, current_patch, snap: Arc::clone(&queue.snap), package: Arc::clone(&queue.package), copy }
     };
     // Never waits (see `answer`).
     if let Err(mpsc::TrySendError::Full(reply) | mpsc::TrySendError::Disconnected(reply)) = request.reply.try_send(reply) {
@@ -686,7 +688,7 @@ fn capture(
     captures.note_pause(started.elapsed());
     captures.last_len = payload.len();
     let state =
-        Captured { payload, package: queue.package.clone(), snap: Arc::clone(&queue.snap), encode: started.elapsed(), card_flushed };
+        Captured { payload, package: Arc::clone(&queue.package), snap: Arc::clone(&queue.snap), encode: started.elapsed(), card_flushed };
     // The caller may have timed out and gone; that is not an error for the worker.
     answer(queue, &request.reply, Reply::Captured(state));
 }
@@ -929,8 +931,8 @@ impl StateRequester {
                 }));
             }
         };
-        let (raw, current_patch, snap, copy) = match reply {
-            Reply::Preset { raw, current_patch, snap, copy } => (raw, current_patch, snap, copy),
+        let (raw, current_patch, snap, package, copy) = match reply {
+            Reply::Preset { raw, current_patch, snap, package, copy } => (raw, current_patch, snap, package, copy),
             Reply::Busy(buffer) => {
                 drop(keep_larger(&self.shared.preset_buffer, buffer));
                 return Err(StateError::Busy);
@@ -944,7 +946,7 @@ impl StateRequester {
             drop(keep_larger(&self.shared.preset_buffer, raw));
             return Ok(None);
         };
-        let read = base_payload(&snap)
+        let read = base_payload(&snap, &package)
             .map_err(|e| StateError::Failed(format!("reading the cached boot snapshot: {e}")))
             .and_then(|base| {
                 let boot = delta::payload_rams(&base).map_err(|e| StateError::Failed(format!("saved state: {e}")))?;
@@ -1013,7 +1015,7 @@ impl StateRequester {
             let _utility = crate::qos::set_utility();
             let started = std::time::Instant::now();
             let Captured { payload, package, snap, .. } = captured;
-            let outcome = base_with_crc(&snap).map_err(|e| format!("reading the cached boot snapshot: {e}")).map(|(base, crc)| {
+            let outcome = base_with_crc(&snap, &package).map_err(|e| format!("reading the cached boot snapshot: {e}")).map(|(base, crc)| {
                 let delta = delta::encode_delta_with_base_crc(&base, crc, &payload, &package);
                 let delta_time = started.elapsed();
                 let part = work.then(|| PatchPart::from_payloads(&payload, &base)).flatten();
@@ -1051,7 +1053,7 @@ pub(crate) fn restore(delta_bytes: &[u8], package: &str, snap: &Path) -> Result<
             machine::SNAPSHOT_VERSION
         ));
     }
-    let base = base_payload(snap).map_err(|e| format!("reading the cached boot snapshot: {e}"))?;
+    let base = base_payload(snap, package).map_err(|e| format!("reading the cached boot snapshot: {e}"))?;
     Machine::from_delta(&base, delta_bytes, package).map_err(|e| match e {
         DeltaError::BaseMismatch => "the saved state was made against a different boot snapshot".to_string(),
         other => format!("saved state: {other}"),

@@ -16,6 +16,7 @@ pub mod cache;
 pub mod hd_render;
 pub mod load_mute;
 mod machine_id;
+mod sealed;
 pub mod p00;
 pub mod pc_card;
 pub mod patch_waves;

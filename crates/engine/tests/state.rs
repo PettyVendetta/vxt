@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use machine::Machine;
-use machine::delta;
 use machine::dsp::DspEngine;
 use machine::panel::Switch;
 use vxt_engine::disk::{AudioFile, DiskTarget};
@@ -157,8 +156,8 @@ fn saved_state_resumes_exactly_and_the_engine_restores_it() {
     let package = vxt_engine::cache::hash_file(&zip).expect("hash package");
 
     // Stage 1: the same machine, run twice from the same base, must agree exactly after a save.
-    let base = delta::snapshot_payload(&snap).expect("base payload");
-    let mut original = Machine::load_state(&snap).expect("load boot snapshot");
+    let base = vxt_engine::cache::snapshot_payload(&snap, &package).expect("base payload");
+    let mut original = vxt_engine::cache::load_snapshot(&snap, &package).expect("load boot snapshot");
     prepare(&mut original);
     let origin = original.cycles;
     let mut audio_original = Vec::new();
@@ -437,7 +436,7 @@ fn no_state_is_taken_during_a_flow_and_the_one_after_it_restores_audible() {
     let saved = live.engine.request_state(Duration::from_secs(10)).expect("a state once the flow has ended");
     drop(live);
 
-    let base = delta::snapshot_payload(&snap).expect("base payload");
+    let base = vxt_engine::cache::snapshot_payload(&snap, &package).expect("base payload");
     let m = Machine::from_delta(&base, &saved, &package).expect("decode the saved state");
     assert!(
         synth_state::user_samples(&m.board.sdram).iter().any(|w| w.number == number),
@@ -493,9 +492,9 @@ fn capture_during(m: &mut Machine, request: FlowRequest, base: &[u8], package: &
 #[ignore = "runs flows on the user's OS package; see the module docs"]
 fn a_state_saved_on_a_disk_screen_comes_back_to_patch_play() {
     let Some((zip, cache, snap, package)) = firmware() else { return };
-    let base = delta::snapshot_payload(&snap).expect("base payload");
+    let base = vxt_engine::cache::snapshot_payload(&snap, &package).expect("base payload");
     let fresh = || {
-        let mut m = Machine::load_state(&snap).expect("load boot snapshot");
+        let mut m = vxt_engine::cache::load_snapshot(&snap, &package).expect("load boot snapshot");
         prepare(&mut m);
         run_for(&mut m, CPU_HZ / 2);
         m
@@ -580,7 +579,7 @@ fn a_state_saved_on_a_disk_screen_comes_back_to_patch_play() {
 #[ignore = "runs a flow on the user's OS package; see the module docs"]
 fn work_part_lists_the_written_slot_and_the_edit() {
     let Some((zip, cache, snap, package)) = firmware() else { return };
-    let boot = Machine::load_state(&snap).expect("load boot snapshot");
+    let boot = vxt_engine::cache::load_snapshot(&snap, &package).expect("load boot snapshot");
     let factory_18 = synth_state::user_slot(&boot.board.xt_ram, 18).expect("slot 18");
     assert_ne!(synth_state::user_slot(&boot.board.xt_ram, 17), Some(factory_18), "slots 17 and 18 differ at the boot");
     drop(boot);
@@ -619,7 +618,7 @@ fn work_part_lists_the_written_slot_and_the_edit() {
         part.project_saved,
         part.samples
     );
-    let base = delta::snapshot_payload(&snap).expect("base payload");
+    let base = vxt_engine::cache::snapshot_payload(&snap, &package).expect("base payload");
     let m = Machine::from_delta(&base, &saved, &package).expect("decode the saved state");
     let edit = synth_state::edit_buffer(&m.board.xt_ram).expect("edit buffer");
     assert_eq!(part.slots.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [17], "only the written slot differs from the boot");

@@ -266,8 +266,8 @@ fn second_start_installs_from_the_cache() {
 
 /// The machine at the play screen, with the asynchronous JIT (its blocks compile on the worker), as the
 /// engine runs it. `cache`, when given, is attached to the JIT (see `Jit::attach_code_cache`).
-fn machine(snap: &Path, cache: Option<&Path>) -> Machine {
-    let mut m = Machine::load_state(snap).expect("load snapshot");
+fn machine(snap: &Path, hash: &str, cache: Option<&Path>) -> Machine {
+    let mut m = vxt_engine::cache::load_snapshot(snap, hash).expect("load snapshot");
     m.idle_skip = true;
     m.idle_profile = false;
     m.enable_jit().expect("JIT");
@@ -324,15 +324,15 @@ fn cached_code_renders_the_same_audio() {
     let code = dir.join("audio.code");
 
     // A: compiled on the worker, no cache.
-    let a = render(&mut machine(&snap, None));
+    let a = render(&mut machine(&snap, &hash, None));
 
     // B1: the same run, saving its blocks to the code file.
-    let b1 = render(&mut machine(&snap, Some(&code)));
+    let b1 = render(&mut machine(&snap, &hash, Some(&code)));
     assert!(code.is_file(), "the first cached run writes the code file");
     assert_eq!(a.len(), b1.len());
 
     // B: the same run again, installing its blocks from the code file.
-    let mut m = machine(&snap, Some(&code));
+    let mut m = machine(&snap, &hash, Some(&code));
     let b = render(&mut m);
     let installs = m.jit.as_deref().expect("JIT").stats.cache_installs;
 

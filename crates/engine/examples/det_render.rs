@@ -20,7 +20,6 @@ use std::path::Path;
 use std::time::Instant;
 
 use machine::dsp::CPU_HZ;
-use machine::Machine;
 use sha2::{Digest, Sha256};
 use vxt_engine::{cache, setup, Options};
 
@@ -111,7 +110,7 @@ fn main() {
     }
     let hash = cache::hash_file(Path::new(package)).expect("hash package");
     let snap = cache::snapshot_path(Path::new(cache_dir), &hash);
-    let mut m = Machine::load_state(&snap).expect("load the cached snapshot (boot the package once first)");
+    let mut m = cache::load_snapshot(&snap, &hash).expect("load the cached snapshot (boot the package once first)");
     // The same setup as the engine worker's `prepare`.
     m.idle_skip = opts.idle_skip;
     m.idle_profile = false;

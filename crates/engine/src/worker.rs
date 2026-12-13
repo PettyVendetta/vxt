@@ -119,14 +119,17 @@ pub(crate) fn run(
         let restored = match config.restore.as_deref() {
             None => None,
             Some(delta) => {
-                if !snap.is_file() && boot_card(config, shared, stop, &base_snap, &snap)?.is_none() {
+                if !snap.is_file() && boot_card(config, shared, stop, &hash, &base_snap, &snap)?.is_none() {
                     return Ok(());
                 }
                 Some(state::restore(delta, &hash, &snap))
             }
         };
         let (mut m, from_cache, report) = match restored {
-            Some(Ok(m)) => (m, true, RestoreReport::Restored),
+            Some(Ok(m)) => {
+                cache::remove_stale_snapshots(&config.cache_dir, &hash, config.card, &snap);
+                (m, true, RestoreReport::Restored)
+            }
             other => {
                 let report = match other {
                     Some(Err(reason)) => RestoreReport::Fresh(reason),
@@ -134,13 +137,16 @@ pub(crate) fn run(
                 };
                 let cached = if snap.is_file() {
                     shared.set_status(Status::LoadingSnapshot);
-                    Machine::load_state(&snap).ok()
+                    cache::load_snapshot(&snap, &hash).ok()
                 } else {
                     None
                 };
                 match cached {
-                    Some(m) => (m, true, report),
-                    None => match boot_card(config, shared, stop, &base_snap, &snap)? {
+                    Some(m) => {
+                        cache::remove_stale_snapshots(&config.cache_dir, &hash, config.card, &snap);
+                        (m, true, report)
+                    }
+                    None => match boot_card(config, shared, stop, &hash, &base_snap, &snap)? {
                         Some(m) => (m, false, report),
                         None => return Ok(()),
                     },
@@ -187,7 +193,7 @@ pub(crate) fn run(
         };
         let state_queue = StateQueue {
             rx: inputs.state,
-            package: hash.clone(),
+            package: Arc::from(hash.as_str()),
             snap: Arc::from(snap.as_path()),
             spare: &shared.state_buffer,
             preset_spare: &shared.preset_buffer,
@@ -344,23 +350,27 @@ fn boot_card(
     config: &Config,
     shared: &Shared,
     stop: &AtomicBool,
+    hash: &str,
     base_snap: &Path,
     target_snap: &Path,
 ) -> Result<Option<Machine>> {
     if config.card == CardMode::VSynth {
-        return boot(config, shared, stop, target_snap);
+        return boot(config, shared, stop, hash, target_snap);
     }
     let mut m = if base_snap.is_file() {
         shared.set_status(Status::LoadingSnapshot);
-        match Machine::load_state(base_snap) {
-            Ok(m) => m,
-            Err(_) => match boot(config, shared, stop, base_snap)? {
+        match cache::load_snapshot(base_snap, hash) {
+            Ok(m) => {
+                cache::remove_stale_snapshots(&config.cache_dir, hash, CardMode::VSynth, base_snap);
+                m
+            }
+            Err(_) => match boot(config, shared, stop, hash, base_snap)? {
                 Some(m) => m,
                 None => return Ok(None),
             },
         }
     } else {
-        match boot(config, shared, stop, base_snap)? {
+        match boot(config, shared, stop, hash, base_snap)? {
             Some(m) => m,
             None => return Ok(None),
         }
@@ -449,16 +459,27 @@ fn boot_card(
         );
     }
 
-    let tmp = target_snap.with_extension("snap.tmp");
-    m.save_state(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, target_snap).with_context(|| format!("renaming snapshot to {}", target_snap.display()))?;
+    cache_snapshot(config, &m, hash, config.card, target_snap);
     m.set_block_timing(config.options.jit && config.options.jit_block_timing);
     Ok(Some(m))
 }
 
+/// Write a machine's boot snapshot to `target` for `hash` and `card`, sealed (see [`cache::save_snapshot`]),
+/// through a temp file, then rename it. A failed write removes its leftovers and does not fail the start:
+/// the machine runs on without a cache file. After a successful write, the other snapshots of this hash
+/// and card are removed.
+fn cache_snapshot(config: &Config, m: &Machine, hash: &str, card: CardMode, target: &Path) {
+    let tmp = target.with_extension("snap.tmp");
+    if cache::save_snapshot(m, &tmp, hash).and_then(|()| fs::rename(&tmp, target)).is_ok() {
+        cache::remove_stale_snapshots(&config.cache_dir, hash, card, target);
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
 /// Boot the package to the play screen and save the snapshot atomically (temp file, then rename).
 /// Returns `None` if stopped first.
-fn boot(config: &Config, shared: &Shared, stop: &AtomicBool, snap: &Path) -> Result<Option<Machine>> {
+fn boot(config: &Config, shared: &Shared, stop: &AtomicBool, hash: &str, snap: &Path) -> Result<Option<Machine>> {
     let opts = &config.options;
     let pkg = vsynth_pkg::load(&config.package)
         .with_context(|| format!("loading {}", config.package.display()))?;
@@ -484,9 +505,8 @@ fn boot(config: &Config, shared: &Shared, stop: &AtomicBool, snap: &Path) -> Res
         let percent = (m.cycles as f64 / total * 100.0).min(100.0) as f32;
         shared.set_status(Status::Booting { percent });
     }
-    let tmp = snap.with_extension("snap.tmp");
-    m.save_state(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, snap).with_context(|| format!("renaming snapshot to {}", snap.display()))?;
+    // A boot is always of V-Synth 2.0, whichever card is requested: a card's boot starts from this file.
+    cache_snapshot(config, &m, hash, CardMode::VSynth, snap);
     m.set_block_timing(opts.jit && opts.jit_block_timing);
     Ok(Some(m))
 }
@@ -496,9 +516,8 @@ fn boot(config: &Config, shared: &Shared, stop: &AtomicBool, snap: &Path) -> Res
 /// machine's JIT is set up for play, so the file is never opened during play. Nothing is attached
 /// unless the option is on and the JIT compiles on its worker. Errors are silent: the JIT then
 /// compiles as it would without a cache. Other code files of this hash and card are removed when the
-/// file can be written, since their keys no longer match this build. The key is bound to this computer
-/// and the firmware, so a copied file is never loaded, and without a machine ID no cache is used. Entries are
-/// signed with a key bound to this computer and the firmware.
+/// file can be written, since their keys no longer match this build. The file's key and each entry's MAC
+/// are bound to this computer and the firmware, so a file copied from elsewhere is never used.
 fn attach_code_cache(m: &mut Machine, config: &Config, hash: &str) {
     if !config.options.jit_code_cache {
         return;
