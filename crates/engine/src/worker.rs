@@ -1720,6 +1720,9 @@ impl OsWatch {
 /// Guest time the MIDI-in ring may hold unread entries without the read position moving before
 /// the MIDI task counts as hung (with `synth_state::midi_hang_shape`).
 const MIDI_STALL_CYCLES: u64 = CPU_HZ * 3;
+/// Guest time the MIDI-in ring may hold unread entries without the read position moving before
+/// captures are refused (the hang is not yet judged, see `MIDI_STALL_CYCLES`).
+const MIDI_REFUSE_CYCLES: u64 = CPU_HZ / 4;
 
 /// Watches the OS's MIDI-in ring for the clock-source hang (see `synth_state::midi_hang_shape`).
 #[derive(Default)]
@@ -1789,6 +1792,11 @@ impl MidiHangWatch {
             self.tripped = true;
             self.held = Some(ring.read);
             return HangStep::Trip;
+        }
+        // Refused at once, before any trip: a SysEx being read waits for its marker in the ring: that is no stall.
+        if !self.tripped && self.held.is_none() && !ring.sysex && now.saturating_sub(since) >= MIDI_REFUSE_CYCLES {
+            self.held = Some(ring.read);
+            return HangStep::None;
         }
         if self.tripped && !self.failed && let Some(at) = self.rescued_at && now.saturating_sub(at) >= MIDI_STALL_CYCLES {
             self.failed = true;
@@ -3413,5 +3421,49 @@ mod tests {
         assert!(!burst_clock(true, &park, true), "parked and busy: internal");
         assert_eq!(park.edge(look(1, FlowState::Idle, true, true, true)), ParkEdge::Unpark);
         assert!(burst_clock(true, &park, false), "unparked: the host's clock again");
+    }
+
+    /// A stall of a quarter second with entries pending refuses captures at once, without a trip.
+    #[test]
+    fn a_short_stall_refuses_captures_without_a_trip() {
+        let mut watch = MidiHangWatch::default();
+        let healthy = midi_watch_ram(false, 0, true);
+        assert_eq!(watch.step(&healthy, 0, true), HangStep::None);
+        assert_eq!(watch.step(&healthy, MIDI_REFUSE_CYCLES - 1, true), HangStep::None);
+        assert!(!watch.refusing(), "not yet");
+        assert_eq!(watch.step(&healthy, MIDI_REFUSE_CYCLES, true), HangStep::None);
+        assert!(watch.refusing(), "refused at a quarter second");
+        assert_eq!(watch.step(&healthy, 5 * MIDI_STALL_CYCLES, true), HangStep::None, "no trip without the shape");
+        assert!(watch.refusing());
+    }
+
+    /// The refusal lifts as soon as the read position moves, and a trip follows the stall time as before.
+    #[test]
+    fn the_short_refusal_lifts_on_movement_and_the_trip_keeps_its_time() {
+        let mut watch = MidiHangWatch::default();
+        let stalled = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&stalled, 0, true), HangStep::None);
+        assert_eq!(watch.step(&stalled, MIDI_REFUSE_CYCLES, true), HangStep::None);
+        assert!(watch.refusing());
+        let moved = midi_watch_ram(true, 1, true);
+        assert_eq!(watch.step(&moved, MIDI_REFUSE_CYCLES + 1, true), HangStep::None);
+        assert!(!watch.refusing(), "lifted by the move");
+        let again = MIDI_REFUSE_CYCLES + 2;
+        assert_eq!(watch.step(&stalled, again, true), HangStep::None, "a new stall starts");
+        assert!(!watch.refusing(), "not yet refused");
+        assert_eq!(watch.step(&stalled, again + MIDI_REFUSE_CYCLES, true), HangStep::None);
+        assert!(watch.refusing(), "refused again after a quarter second");
+        assert_eq!(watch.step(&stalled, again + MIDI_STALL_CYCLES, true), HangStep::Trip);
+    }
+
+    /// A SysEx being read (its body waits for the marker) is no stall.
+    #[test]
+    fn a_sysex_in_progress_is_no_stall() {
+        let mut watch = MidiHangWatch::default();
+        let mut ram = midi_watch_ram(false, 0, true);
+        crate::synth_state::set_midi_ring_sysex(&mut ram, true);
+        assert_eq!(watch.step(&ram, 0, true), HangStep::None);
+        assert_eq!(watch.step(&ram, 2 * MIDI_REFUSE_CYCLES, true), HangStep::None);
+        assert!(!watch.refusing());
     }
 }

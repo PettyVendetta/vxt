@@ -1215,6 +1215,12 @@ pub(crate) fn hung_midi_ram() -> Vec<u8> {
     ram
 }
 
+/// Set the MIDI-in ring's SysEx-in-progress byte.
+#[cfg(test)]
+pub(crate) fn set_midi_ring_sysex(ram: &mut [u8], sysex: bool) {
+    set_ram_byte(ram, MIDI_RING_VA + RING_SYSEX, u8::from(sysex)).expect("in test RAM");
+}
+
 /// Set the MIDI-in ring's read position to entry `step` and, when `pending`, its write position one
 /// entry on (otherwise both stay at the read).
 #[cfg(test)]
