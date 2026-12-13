@@ -315,7 +315,8 @@ impl VxtEmulator {
     /// XT should take its tempo from them. With DAW SYNC off, or a host that reports no tempo, the
     /// XT keeps its own clock and a running receiver is stopped. Also tells the refresher that a
     /// block of `samples` came at `at` (the processed audio its playing windows count) and whether
-    /// the host plays: no state is captured while it does.
+    /// the host plays: a playing transport alone holds no capture back (a host whose transport runs
+    /// all the time still gets its state saved), but the work copy's read-back waits for it.
     #[allow(clippy::cast_possible_truncation, reason = "a block is far below 2^32 frames")]
     fn prepare_clock(&mut self, transport: &Transport, samples: usize, at: std::time::Instant) {
         self.hub.saved.note_block(transport.playing, samples, self.sample_rate, at);
