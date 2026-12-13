@@ -2042,20 +2042,27 @@ mod tests {
     #[test]
     fn unknown_layout_is_never_touched() {
         let desc0 = (DESC_TABLE_VA - XT_RAM_BASE) as usize + 0x0103 * 12;
-        let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+        // (why, ram, whether the layout itself is unknown)
+        let mut cases: Vec<(&str, Vec<u8>, bool)> = Vec::new();
         let mut vtable = midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA]);
         set_ram_u32(&mut vtable, MIDI_RELAY_NODE_VA + NODE_VTABLE, 0).expect("in test RAM");
-        cases.push(("relay vtable changed", vtable));
+        cases.push(("relay vtable changed", vtable, true));
         let mut bounds = midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA]);
         set_ram_u32(&mut bounds, MIDI_RING_VA + RING_END, MIDI_RING_END_VA + 4).expect("in test RAM");
-        cases.push(("ring bounds changed", bounds));
+        cases.push(("ring bounds changed", bounds, true));
         let mut os = midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA]);
         os[desc0] = 0;
-        cases.push(("OS not resident", os));
-        cases.push(("third node on the port", midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA, 0x8990_0000])));
-        cases.push(("receiver alone", midi_ram(&[CLOCK_RX_NODE_VA])));
-        for (why, mut ram) in cases {
+        cases.push(("OS not resident", os, true));
+        cases.push(("third node on the port", midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA, 0x8990_0000]), false));
+        cases.push(("receiver alone", midi_ram(&[CLOCK_RX_NODE_VA]), false));
+        for (why, mut ram, unknown_layout) in cases {
             let before = ram.clone();
+            if unknown_layout {
+                assert!(!midi_layout_known(&ram), "{why}: not the known layout");
+                assert_eq!(midi_ring(&ram), None, "{why}: no ring reading");
+                assert_eq!(clock_rx_subscribed(&ram), None, "{why}: no subscription reading");
+                assert!(!drain_midi_ring(&mut ram), "{why}");
+            }
             assert!(!keep_midi_relay_first(&mut ram), "{why}");
             assert!(!rescue_midi_hang(&mut ram), "{why}");
             assert_eq!(ram, before, "{why}: unchanged");
