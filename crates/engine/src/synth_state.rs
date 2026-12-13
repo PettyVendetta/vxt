@@ -800,6 +800,16 @@ pub(crate) fn midi_hang_shape(ram: &[u8]) -> bool {
         && midi_ring(ram).is_some_and(|ring| !ring.sysex)
 }
 
+/// Drop the MIDI-in backlog a hang left unread: the read position moves to the write position. Only
+/// when the layout is known and no `SysEx` is being read (its body waits for the marker). Returns
+/// whether it drained.
+pub(crate) fn drain_midi_ring(ram: &mut [u8]) -> bool {
+    match midi_ring(ram) {
+        Some(ring) if !ring.sysex => set_ram_u32(ram, MIDI_RING_VA + RING_READ, ring.write).is_some(),
+        _ => false,
+    }
+}
+
 /// Relink the clock receiver behind the relay (see [`rescue_midi_hang`]). `None` when a write falls
 /// outside `ram`, which a checked shape never does.
 fn relink_clock_receiver(ram: &mut [u8]) -> Option<()> {
@@ -1986,6 +1996,20 @@ mod tests {
     /// The two listener nodes' links, in the order `[clock receiver, relay]`.
     fn node_links(ram: &[u8]) -> [(Option<u32>, Option<u32>); 2] {
         [CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA].map(|node| (node_u32(ram, node, NODE_PREV), node_u32(ram, node, NODE_NEXT)))
+    }
+
+    #[test]
+    fn the_backlog_is_drained_unless_a_sysex_is_being_read() {
+        let mut ram = healthy_midi_ram();
+        set_midi_ring(&mut ram, 2, true);
+        set_midi_ring_sysex(&mut ram, true);
+        assert!(!drain_midi_ring(&mut ram), "a SysEx body waits for its marker");
+        assert_eq!(midi_ring(&ram).map(|r| r.read), Some(MIDI_RING_START_VA + 8));
+        set_midi_ring_sysex(&mut ram, false);
+        assert!(drain_midi_ring(&mut ram));
+        let ring = midi_ring(&ram).expect("the ring is known");
+        assert_eq!(ring.read, ring.write);
+        assert!(!drain_midi_ring(&mut vec![0; 0x20000]), "an unknown layout is never touched");
     }
 
     #[test]
