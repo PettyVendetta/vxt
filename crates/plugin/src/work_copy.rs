@@ -796,7 +796,6 @@ impl Hub {
         matches!(lock(&self.work.rebuild).phase, Phase::Loaded)
     }
 
-
     /// Make the phase wait for the engine of `generation` (tests only).
     #[cfg(test)]
     pub(crate) fn force_started(&self, generation: u64) {

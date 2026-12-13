@@ -127,7 +127,7 @@ fn ns_since_epoch(at: Instant) -> u64 {
 
 /// Wall-clock seconds, for perf.log. Profiling builds only.
 #[cfg(feature = "profiling")]
-fn wall_secs() -> f64 {
+pub(crate) fn wall_secs() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 /// How often the background refresher looks at the clock.

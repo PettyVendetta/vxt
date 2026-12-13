@@ -36,6 +36,8 @@ use vxt_engine::flow::{FlowReply, FlowRequest, FlowResult};
 use vxt_engine::{CardMode, LoadHold, PatchPart, PresetRead, StateError, WorkCopy};
 
 use crate::hub::{Hub, Owner};
+#[cfg(feature = "profiling")]
+use crate::state::wall_secs;
 use crate::state::{BUSY_RETRY, Change, FAILED_RETRY, decode_base64, encode_base64};
 
 /// How long a preset read may wait for the engine. The copy takes well under a millisecond, so a
@@ -96,6 +98,35 @@ pub(crate) struct PresetState {
     /// The `RestorePreset` requests the hub sent, instead of the engine (tests only).
     #[cfg(test)]
     pub(crate) sent: Mutex<Vec<(WorkCopy, BTreeMap<u16, u16>)>>,
+}
+
+/// A perf.log line for a preset read that changed the stored preset. Profiling builds only.
+#[cfg(feature = "profiling")]
+fn note_read(wall: Duration, read: &PresetRead) {
+    crate::perf::note_line(format!(
+        "t={:.3} preset read wall={:.3}ms copy={:.3}ms slots={} changed=true",
+        wall_secs(),
+        wall.as_secs_f64() * 1e3,
+        read.copy.as_secs_f64() * 1e3,
+        read.part.slots.len(),
+    ));
+}
+
+/// A perf.log line for a preset read that failed. Profiling builds only.
+#[cfg(feature = "profiling")]
+fn note_read_failed(wall: Duration, error: &StateError) {
+    crate::perf::note_line(format!(
+        "t={:.3} preset read wall={:.3}ms failed ({error})",
+        wall_secs(),
+        wall.as_secs_f64() * 1e3,
+    ));
+}
+
+/// A perf.log line for an apply decision (`matched`, `sent`, `cancelled`, `failed`, `done`).
+/// Profiling builds only.
+#[cfg(feature = "profiling")]
+fn note_apply(what: &str) {
+    crate::perf::note_line(format!("t={:.3} preset apply {what}", wall_secs()));
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -283,7 +314,10 @@ impl Hub {
 
     /// Drop the apply and its mute without writing anything (a card or package switch).
     pub(crate) fn cancel_preset(&self) {
-        *lock(&self.preset.pending) = None;
+        if lock(&self.preset.pending).take().is_some() {
+            #[cfg(feature = "profiling")]
+            note_apply("cancelled");
+        }
     }
 
     /// Keep what a rebuild moved at the current epoch, for an apply to follow: the sample numbers
@@ -314,6 +348,8 @@ impl Hub {
         }
         *pending = None;
         let back = matches!(result, Ok(FlowReply::WorkRestored(_)));
+        #[cfg(feature = "profiling")]
+        note_apply(if back { "done" } else { "failed" });
         if !back {
             *frozen = Some(self.saved.patch_inputs());
             if cfg!(any(debug_assertions, feature = "profiling")) {
@@ -370,6 +406,8 @@ impl Hub {
             let Some(p) = pending.as_ref() else { return };
             if self.work.epoch() != p.epoch || (p.running.is_none() && self.saved.patch_inputs() != p.inputs) {
                 *pending = None;
+                #[cfg(feature = "profiling")]
+                note_apply("cancelled");
                 return;
             }
             if p.running.is_some() {
@@ -385,6 +423,8 @@ impl Hub {
         let Some(card) = self.engine_card() else { return };
         if card != CardMode::VSynth {
             self.drop_preset_if(serial);
+            #[cfg(feature = "profiling")]
+            note_apply("cancelled");
             return;
         }
         let Some((answer, generation)) = self.ask_preset() else { return };
@@ -392,6 +432,8 @@ impl Hub {
             Ok(Some(read)) => read,
             Ok(None) => {
                 self.drop_preset_if(serial);
+                #[cfg(feature = "profiling")]
+                note_apply("cancelled");
                 return;
             }
             Err(StateError::Busy) => return,
@@ -403,6 +445,8 @@ impl Hub {
         let moved = lock(&self.preset.moved).as_ref().filter(|(e, _)| *e == epoch).map(|(_, m)| m.clone());
         if moved.is_none() && machine_holds(&preset, &read) {
             self.drop_preset_if(serial);
+            #[cfg(feature = "profiling")]
+            note_apply("matched");
             return;
         }
         let writes = preset_writes(&preset, &read);
@@ -423,6 +467,8 @@ impl Hub {
                 if let Some(p) = lock(&self.preset.pending).as_mut().filter(|p| p.serial == serial) {
                     p.running = Some(g);
                 }
+                #[cfg(feature = "profiling")]
+                note_apply("sent");
             }
             None => self.finish_preset(serial, &Err(DiskError::Internal)),
         }
@@ -484,13 +530,25 @@ impl Hub {
         // Taken only once the read is asked, so a read held back keeps its change due.
         let taken = if due { self.saved.begin_preset_read() } else { 0 };
         let epoch = self.work.epoch();
+        #[cfg(feature = "profiling")]
+        let started = Instant::now();
         let Some((answer, generation)) = self.ask_preset() else {
             self.saved.preset_read_failed(taken);
             return;
         };
+        #[cfg(feature = "profiling")]
+        let wall = started.elapsed();
+        #[cfg(feature = "profiling")]
+        if let Err(error) = &answer {
+            note_read_failed(wall, error);
+        }
         match answer {
             Ok(Some(read)) => {
                 let changed = self.keep_preset(&read.part, epoch, generation);
+                #[cfg(feature = "profiling")]
+                if changed {
+                    note_read(wall, &read);
+                }
                 state.confirm.store(changed, Ordering::Relaxed);
             }
             // No preset to confirm (not the V-Synth OS): later ticks ask only when a change is due.
