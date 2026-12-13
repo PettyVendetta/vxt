@@ -1204,6 +1204,12 @@ impl Hub {
         self.host_pull.store(frames, Ordering::Relaxed);
     }
 
+    /// The least fill the host is kept at (the BUFFER floor with its stall margin): an unboosted state
+    /// capture keeps it queued (see `AudioPort::set_fill_floor`).
+    pub fn least_fill(&self) -> usize {
+        self.buffer.floor()
+    }
+
     /// Record the host's block size as a floor under the BUFFER choice (see `buffer::fill_floor`).
     pub fn set_fill_floor(&self, frames: usize) {
         self.buffer.set_floor(frames);

@@ -140,6 +140,10 @@ pub(crate) struct Shared {
     /// what the rate converter pulls ahead), as the plugin knows it. A capture keeps at least this,
     /// and at least the fill target, queued throughout its pause.
     pub host_pull: AtomicUsize,
+    /// The least fill the plugin keeps for the host (its BUFFER floor, with the late-thread stall margin;
+    /// see `vxt_plugin`'s `fill_floor`), as the audio side says it. An unboosted capture keeps the larger of
+    /// this and `host_pull` queued, plus the fill's margin. Zero says it is not known. Lock-free.
+    pub fill_floor: AtomicUsize,
     /// The buffer the worker encodes a state payload into: filled once before the engine reports
     /// ready (so its pages are resident), and handed back after every request. Kept here, not in
     /// a requester, because the plugin makes a new requester for each save.
@@ -241,6 +245,7 @@ impl Shared {
             #[cfg(feature = "profiling")]
             capture_boost_raised: AtomicU64::new(0),
             host_pull: AtomicUsize::new(DEFAULT_HOST_PULL),
+            fill_floor: AtomicUsize::new(0),
             state_buffer: Mutex::new(None),
             preset_buffer: Mutex::new(None),
             delta_threads: DeltaThreads::default(),

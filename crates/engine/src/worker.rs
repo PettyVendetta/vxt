@@ -1101,7 +1101,7 @@ fn play(
             card_slot,
             flows.is_busy() || peek.is_some(),
             &mut captures,
-            &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, shared.host_pull.load(Ordering::Relaxed), boost),
+            &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
             &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
         );
         // The patches' Program Change has gone out once the outbox is empty.
@@ -1185,7 +1185,7 @@ fn play(
                     card_slot,
                     flows.is_busy() || peek.is_some(),
                     &mut captures,
-                    &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, shared.host_pull.load(Ordering::Relaxed), boost),
+                    &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
                     &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
                 );
                 card.pump(m, shared);
@@ -1225,7 +1225,7 @@ fn play(
                 card_slot,
                 flows.is_busy() || peek.is_some(),
                 &mut captures,
-                &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, shared.host_pull.load(Ordering::Relaxed), boost),
+                &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
                 &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
             );
             card.pump(m, shared);
@@ -1675,7 +1675,7 @@ impl CaptureLook {
             self.first = None;
         }
         let pulled = queued < *self.first.get_or_insert(queued);
-        let floor = capture_floor(shared.host_pull.load(Ordering::Relaxed), self.target, self.margin, boost);
+        let floor = capture_floor(pull_for(shared, boost), self.target, self.margin, boost);
         give_way(midi, pending, shared, queued, floor, pulled.then_some(self.due_by))
     }
 }
@@ -1685,6 +1685,18 @@ impl CaptureLook {
 /// that cannot start however much is queued (see `capture_possible`).
 fn capture_prebuffer(fill: &FillControl, waiting: bool, held: bool, pause: Duration, pull: usize) -> Option<usize> {
     (waiting && !held && capture_possible(fill, pause, pull, true)).then(|| fill.capture_boost(pause, pull))
+}
+
+/// The pull a capture keeps queued (see `capture_floor`): the host's for a boosted one; for an
+/// unboosted one, at least the least fill the plugin keeps (`fill_floor`), so the margin the plugin
+/// adds for a late engine thread is kept too. Zero (not known) stays zero.
+fn pull_for(shared: &Shared, boost: bool) -> usize {
+    let host = shared.host_pull.load(Ordering::Relaxed);
+    if boost || host == 0 {
+        host
+    } else {
+        host.max(shared.fill_floor.load(Ordering::Relaxed))
+    }
 }
 
 /// `pause` in engine frames, rounded up.
@@ -2829,5 +2841,39 @@ mod tests {
         assert!(!capture_ahead(&normal, 4096, crate::state::FIRST_PAUSE, 832, false), "with the 80 ms default it would not");
         let (lowest, _) = fill(1024, 8192);
         assert!(!capture_ahead(&lowest, 1061, estimate, 832, false), "Lowest: Behind");
+    }
+
+    /// An unboosted capture keeps at least the plugin's least fill (its BUFFER floor with the stall
+    /// margin, `fill_floor`) and the fill's margin, plus `CAPTURE_FLOOR`; a boosted one keeps the host's
+    /// pull as before. A host pull of zero (not known) stays zero.
+    #[test]
+    fn an_unboosted_floor_is_the_least_fill_plus_the_margin_and_the_capture_floor() {
+        let shared = Shared::new(0, 4096);
+        shared.host_pull.store(832, Ordering::Relaxed);
+        shared.fill_floor.store(1377, Ordering::Relaxed);
+        assert_eq!(pull_for(&shared, false), 1377, "unboosted: the least fill");
+        assert_eq!(pull_for(&shared, true), 832, "boosted: the host's pull");
+        shared.host_pull.store(0, Ordering::Relaxed);
+        assert_eq!(pull_for(&shared, false), 0, "not known: zero");
+        // The floor with a margin of 0: 1377 + 88 = 1465.
+        shared.host_pull.store(832, Ordering::Relaxed);
+        let (_tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
+        let pending = VecDeque::new();
+        let pause = Duration::from_millis(30);
+        let mut look = CaptureLook::new(0, pause, 4096, 0);
+        assert_eq!(look.give_way(true, false, &mut rx, &pending, &shared, 1400), Some(crate::state::GiveWay::Behind), "below the least fill's floor");
+        let mut look = CaptureLook::new(0, pause, 4096, 0);
+        assert_eq!(look.give_way(true, false, &mut rx, &pending, &shared, 1500), None, "above it");
+    }
+
+    /// The 30 ms first estimate admits an unboosted capture at Normal with a small host block (its
+    /// least fill about 1,377 frames at 512-frame blocks), and not with a host block of about 2,048
+    /// frames (least fill about 2,970), which needs more than a Normal queue holds.
+    #[test]
+    fn a_30_ms_first_pause_admits_at_normal_with_a_small_host_block_only() {
+        let (normal, _) = fill(4096, 8192);
+        let estimate = crate::state::UNBOOSTED_FIRST_PAUSE;
+        assert!(capture_ahead(&normal, 4096, estimate, 1377, false), "512-frame blocks: it runs");
+        assert!(!capture_ahead(&normal, 4096, estimate, 2970, false), "about 2,048-frame blocks: Behind");
     }
 }

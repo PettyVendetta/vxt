@@ -241,6 +241,9 @@ pub(crate) struct Captures {
     pauses: [Duration; PAUSES_KEPT],
     /// Bytes of the last whole payload, to tell how long a capture that gave way would have taken.
     last_len: usize,
+    /// The longest pause an unboosted capture gave way after, doubled: it raises the unboosted
+    /// estimate (see `expected_pause_for`). Zero until one did; kept apart from `pauses`.
+    unboosted: Duration,
 }
 
 impl Captures {
@@ -259,10 +262,19 @@ impl Captures {
     /// The pause a capture is admitted for: an unboosted one, before any was measured, is sized for
     /// `UNBOOSTED_FIRST_PAUSE`; the rest use `expected_pause`.
     pub(crate) fn expected_pause_for(&self, boost: bool) -> Duration {
-        if !boost && self.pauses.iter().all(Duration::is_zero) {
-            UNBOOSTED_FIRST_PAUSE
-        } else {
-            self.expected_pause()
+        if boost {
+            return self.expected_pause();
+        }
+        let base = if self.pauses.iter().all(Duration::is_zero) { UNBOOSTED_FIRST_PAUSE } else { self.expected_pause() };
+        base.max(self.unboosted.min(self.expected_pause()))
+    }
+
+    /// An unboosted capture gave way after `so_far`: when that is longer than the unboosted estimate,
+    /// the estimate becomes twice it, capped at `MAX_PAUSE`. The boosted expectation is not touched.
+    fn note_unboosted_behind(&mut self, so_far: Duration) {
+        let so_far = so_far.min(MAX_PAUSE);
+        if so_far > self.expected_pause_for(false) {
+            self.unboosted = so_far.saturating_mul(2).min(MAX_PAUSE);
         }
     }
 
@@ -643,9 +655,13 @@ fn capture(
         why.is_some()
     }) {
         let why = why.unwrap_or(GiveWay::Music);
-        // An unboosted capture that gave way sized nothing a boost would wait for: it leaves the expectation alone.
-        if why == GiveWay::Behind && boost {
-            captures.note_behind(started.elapsed(), payload.len());
+        // An unboosted capture that gave way raises only its own estimate (see `note_unboosted_behind`).
+        if why == GiveWay::Behind {
+            if boost {
+                captures.note_behind(started.elapsed(), payload.len());
+            } else {
+                captures.note_unboosted_behind(started.elapsed());
+            }
         }
         answer(queue, &request.reply, gave_way(why, payload));
         return;
@@ -1701,5 +1717,26 @@ mod tests {
         assert!(matches!(reply, Some(Reply::Behind(_))), "gave way");
         assert!(captures.take_paused(), "it had paused");
         assert_eq!(captures.expected_pause_for(false), UNBOOSTED_FIRST_PAUSE, "not lengthened by the unboosted give-way");
+    }
+
+    /// After an unboosted capture gives way after a pause longer than the estimate, the next unboosted
+    /// request needs the longer one: the estimate grows, to twice the time it reached, capped at the
+    /// expected pause. The boosted expectation is untouched.
+    #[test]
+    fn an_unboosted_give_way_raises_the_unboosted_estimate() {
+        let mut captures = Captures::default();
+        let soon = Instant::now() + Duration::from_secs(5);
+        let mut looks = 0;
+        let (reply, _) = serve_one_as(false, soon, &mut captures, &mut |_, _| {
+            looks += 1;
+            std::thread::sleep(Duration::from_millis(20));
+            (looks >= 3).then_some(GiveWay::Behind)
+        });
+        assert!(matches!(reply, Some(Reply::Behind(_))), "gave way");
+        assert!(captures.take_paused(), "it had paused");
+        let grown = captures.expected_pause_for(false);
+        assert!(grown > UNBOOSTED_FIRST_PAUSE, "the next unboosted request needs the longer pause: {grown:?}");
+        assert!(grown <= FIRST_PAUSE, "capped at the expected pause: {grown:?}");
+        assert_eq!(captures.expected_pause(), FIRST_PAUSE, "the boosted expectation is untouched");
     }
 }

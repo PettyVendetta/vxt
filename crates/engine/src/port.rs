@@ -187,6 +187,19 @@ impl AudioPort {
         self.shared.host_pull.store(frames, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The least fill the host is kept at (the plugin's BUFFER floor with its stall margin): an unboosted
+    /// capture keeps this much queued, plus the fill's margin, through its pause. Zero says it is not
+    /// known, and such a capture keeps only the host's pull. Lock-free.
+    pub fn set_fill_floor(&self, frames: usize) {
+        self.shared.fill_floor.store(frames, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The last [`set_fill_floor`](Self::set_fill_floor), zero before any.
+    #[must_use]
+    pub fn fill_floor(&self) -> usize {
+        self.shared.fill_floor.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The last [`set_host_pull`](Self::set_host_pull), or `Options::host_pull_frames` before any.
     #[must_use]
     pub fn host_pull(&self) -> usize {
