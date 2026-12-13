@@ -1093,14 +1093,6 @@ fn play(
                     let stall_ms = (m.cycles - since) * 1000 / CPU_HZ;
                     guard_line(shared, format!("trip stall_ms={stall_ms} read={read:x} write={write:x}"));
                 }
-                let rescued = synth_state::rescue_midi_hang(&mut m.board.xt_ram);
-                debug_assert!(rescued, "a tripped hang has the shape the rescue checks");
-                #[cfg(feature = "profiling")]
-                guard_line(shared, String::from("rescue relinked"));
-                hang_watch.rescued_at = Some(m.cycles);
-                hang_watch.begin_drain(m.cycles);
-                card.set_clock_source(m, clock_external);
-                clock_sent = Some(clock_external);
             }
             HangStep::Recovered => {
                 #[cfg(feature = "profiling")]
@@ -1113,17 +1105,21 @@ fn play(
             }
             HangStep::None => {}
         }
-        match hang_watch.drain(&mut m.board.xt_ram, m.cycles, m.cycles >= card.reply_until) {
-            DrainStep::Drained => {
+        match hang_watch.rescue(&mut m.board.xt_ram, m.cycles, m.cycles >= card.reply_until) {
+            RescueStep::Drained => {
+                card.set_clock_source(m, clock_external);
+                clock_sent = Some(clock_external);
                 resume_after_drain(m, card);
                 #[cfg(feature = "profiling")]
-                guard_line(shared, String::from("drained"));
+                guard_line(shared, String::from("rescue drained and relinked"));
             }
-            #[cfg(feature = "profiling")]
-            DrainStep::Skipped => guard_line(shared, String::from("drain skipped")),
-            #[cfg(not(feature = "profiling"))]
-            DrainStep::Skipped => {}
-            DrainStep::None => {}
+            RescueStep::Relinked => {
+                card.set_clock_source(m, clock_external);
+                clock_sent = Some(clock_external);
+                #[cfg(feature = "profiling")]
+                guard_line(shared, String::from("rescue relinked without a drain"));
+            }
+            RescueStep::None => {}
         }
         let hd_on = shared.hd_enabled.load(Ordering::Relaxed);
         if hd_on != synth_sync.was_hd {
@@ -1816,21 +1812,21 @@ struct MidiHangWatch {
     rescued_at: Option<u64>,
     /// A rescue did not get the ring moving: stays hung, no further rescue.
     failed: bool,
-    /// The cycle a rescued backlog's drain started at, while it waits for an idle input.
-    drain_from: Option<u64>,
+    /// The cycle of a trip whose rescue waits for an idle input (see [`MidiHangWatch::rescue`]).
+    pending_rescue: Option<u64>,
     /// The cycle of the trip, for the recovery's log line (profiling builds only).
     #[cfg(feature = "profiling")]
     tripped_at: u64,
 }
 
-/// What a drain attempt did (see [`MidiHangWatch::drain`]).
+/// What a rescue attempt did (see [`MidiHangWatch::rescue`]).
 #[derive(Debug, PartialEq, Eq)]
-enum DrainStep {
+enum RescueStep {
     None,
-    /// The backlog is dropped: the read position is at the write position.
+    /// The backlog was dropped and the receiver relinked, in the same call.
     Drained,
-    /// The input stayed busy for `DRAIN_WAIT`: the backlog is left unread.
-    Skipped,
+    /// The receiver was relinked without a drain: the input stayed busy for `DRAIN_WAIT`.
+    Relinked,
 }
 
 /// What the watch saw at one check (see [`MidiHangWatch::step`]).
@@ -1852,30 +1848,37 @@ impl MidiHangWatch {
         self.held.is_some()
     }
 
-    /// Start draining the backlog a rescue left (see [`MidiHangWatch::drain`]).
-    fn begin_drain(&mut self, now: u64) {
-        self.drain_from = Some(now);
-    }
-
-    /// One drain attempt at guest cycle `now`: the backlog is dropped once the MIDI input is idle
-    /// (`input_idle`) and no `SysEx` is being read, and held moves to the drained position. Gives up
-    /// after `DRAIN_WAIT`.
-    fn drain(&mut self, ram: &mut [u8], now: u64, input_idle: bool) -> DrainStep {
-        let Some(from) = self.drain_from else {
-            return DrainStep::None;
+    /// The rescue of a trip, judged at each pass: when the MIDI input is idle and no `SysEx` is being
+    /// read, the backlog is dropped and the receiver relinked in the same call; otherwise the rescue
+    /// waits (the hang stays refused) and relinks without a drain once `DRAIN_WAIT` has passed.
+    fn rescue(&mut self, ram: &mut [u8], now: u64, input_idle: bool) -> RescueStep {
+        let Some(since) = self.pending_rescue else {
+            return RescueStep::None;
         };
         if input_idle && synth_state::drain_midi_ring(ram) {
-            self.drain_from = None;
-            if let (Some(ring), Some(_)) = (synth_state::midi_ring(ram), self.held) {
-                self.held = Some(ring.read);
-            }
-            return DrainStep::Drained;
+            return self.relink(ram, now, RescueStep::Drained);
         }
-        if now.saturating_sub(from) >= DRAIN_WAIT {
-            self.drain_from = None;
-            return DrainStep::Skipped;
+        if now.saturating_sub(since) >= DRAIN_WAIT {
+            return self.relink(ram, now, RescueStep::Relinked);
         }
-        DrainStep::None
+        RescueStep::None
+    }
+
+    /// Relink the receiver and note the rescue; the watch follows the drained read position when the
+    /// backlog was dropped. A relink that is refused leaves the hang as a failed rescue.
+    fn relink(&mut self, ram: &mut [u8], now: u64, done: RescueStep) -> RescueStep {
+        self.pending_rescue = None;
+        if !synth_state::rescue_midi_hang(ram) {
+            self.failed = true;
+            return RescueStep::None;
+        }
+        self.rescued_at = Some(now);
+        if done == RescueStep::Drained
+            && let (Some(ring), Some(_)) = (synth_state::midi_ring(ram), self.held)
+        {
+            self.held = Some(ring.read);
+        }
+        done
     }
 
     /// One check at guest cycle `now`. `gate` says the conditions of the watch's gate hold (no flow,
@@ -1891,6 +1894,7 @@ impl MidiHangWatch {
             let tripped = std::mem::take(&mut self.tripped);
             self.held = None;
             self.rescued_at = None;
+            self.pending_rescue = None;
             self.failed = false;
             self.last_read = Some((ring.read, now));
             return if tripped { HangStep::Recovered } else { HangStep::None };
@@ -1908,6 +1912,7 @@ impl MidiHangWatch {
         if !self.tripped && now.saturating_sub(since) >= MIDI_STALL_CYCLES && synth_state::midi_hang_shape(ram) {
             self.tripped = true;
             self.held = Some(ring.read);
+            self.pending_rescue = Some(now);
             return HangStep::Trip;
         }
         // Refused at once, before any trip: a SysEx being read waits for its marker in the ring: that is no stall.
@@ -3602,34 +3607,52 @@ mod tests {
         assert!(!watch.refusing());
     }
 
-    /// A rescued backlog is drained only once the input is idle and no `SysEx` is being read; the drain
-    /// gives up after `DRAIN_WAIT`.
-    #[test]
-    fn a_rescued_backlog_is_drained_once_the_input_is_idle() {
-        let mut ram = synth_state::hung_midi_ram();
-        synth_state::set_midi_ring(&mut ram, 3, true);
-        let mut watch = MidiHangWatch { held: Some(0), ..MidiHangWatch::default() };
-        watch.begin_drain(0);
-        assert_eq!(watch.drain(&mut ram, 1, false), DrainStep::None, "the input is busy");
-        synth_state::set_midi_ring_sysex(&mut ram, true);
-        assert_eq!(watch.drain(&mut ram, 2, true), DrainStep::None, "a SysEx is being read");
-        synth_state::set_midi_ring_sysex(&mut ram, false);
-        assert_eq!(watch.drain(&mut ram, 3, true), DrainStep::Drained);
-        let ring = synth_state::midi_ring(&ram).expect("the ring is known");
-        assert_eq!(ring.read, ring.write);
-        assert_eq!(watch.held, Some(ring.write), "held at the drained position");
-        assert_eq!(watch.drain(&mut ram, 4, true), DrainStep::None, "nothing is left to drain");
+    /// Tripped on a hang with entries pending, with the given input state at the trip pass.
+    fn tripped_watch(ram: &mut [u8]) -> (MidiHangWatch, u64) {
+        synth_state::set_midi_ring(ram, 3, true);
+        let mut watch = MidiHangWatch::default();
+        assert_eq!(watch.step(ram, 0, true), HangStep::None);
+        let trip = MIDI_STALL_CYCLES;
+        assert_eq!(watch.step(ram, trip, true), HangStep::Trip);
+        (watch, trip)
     }
 
+    /// Idle at the trip: the backlog is drained and the receiver relinked in one pass.
     #[test]
-    fn a_drain_that_never_gets_idle_gives_up_after_two_seconds() {
+    fn idle_at_the_trip_drains_and_relinks_in_one_call() {
         let mut ram = synth_state::hung_midi_ram();
-        synth_state::set_midi_ring(&mut ram, 3, true);
-        let mut watch = MidiHangWatch { held: Some(0), ..MidiHangWatch::default() };
-        watch.begin_drain(0);
-        assert_eq!(watch.drain(&mut ram, DRAIN_WAIT - 1, false), DrainStep::None);
-        assert_eq!(watch.drain(&mut ram, DRAIN_WAIT, false), DrainStep::Skipped);
-        assert_eq!(watch.drain(&mut ram, DRAIN_WAIT + 1, true), DrainStep::None, "given up for good");
+        let (mut watch, trip) = tripped_watch(&mut ram);
+        assert_eq!(watch.rescue(&mut ram, trip, true), RescueStep::Drained);
+        let ring = synth_state::midi_ring(&ram).expect("the ring is known");
+        assert_eq!(ring.read, ring.write, "the backlog is dropped");
+        assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(true), "the receiver is relinked");
+        assert_eq!(watch.held, Some(ring.write), "held at the drained position");
+        assert_eq!(watch.rescue(&mut ram, trip + 1, true), RescueStep::None, "nothing is left to do");
+    }
+
+    /// Busy at the trip: nothing is touched until the input is idle, and the hang stays refused.
+    #[test]
+    fn busy_at_the_trip_leaves_the_hang_untouched_until_idle() {
+        let mut ram = synth_state::hung_midi_ram();
+        let (mut watch, trip) = tripped_watch(&mut ram);
+        let before = ram.clone();
+        assert_eq!(watch.rescue(&mut ram, trip, false), RescueStep::None);
+        assert_eq!(ram, before, "no drain, no relink");
+        assert!(watch.refusing(), "captures stay refused");
+        assert_eq!(watch.rescue(&mut ram, trip + 1, true), RescueStep::Drained, "drained once idle");
+        assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(true));
+    }
+
+    /// Still busy after `DRAIN_WAIT`: the receiver is relinked without a drain, the backlog left unread.
+    #[test]
+    fn still_busy_after_two_seconds_relinks_without_a_drain() {
+        let mut ram = synth_state::hung_midi_ram();
+        let (mut watch, trip) = tripped_watch(&mut ram);
+        let read_before = synth_state::midi_ring(&ram).expect("the ring is known").read;
+        assert_eq!(watch.rescue(&mut ram, trip + DRAIN_WAIT - 1, false), RescueStep::None);
+        assert_eq!(watch.rescue(&mut ram, trip + DRAIN_WAIT, false), RescueStep::Relinked);
+        assert_eq!(synth_state::clock_rx_subscribed(&ram), Some(true), "relinked");
+        assert_eq!(synth_state::midi_ring(&ram).expect("the ring is known").read, read_before, "not drained");
     }
 
     /// Resuming after a drain re-sends the kept controller setup and resets every channel's CC 123.
