@@ -7,18 +7,25 @@ use sha2::{Digest, Sha256};
 
 static BINDING: OnceLock<Option<[u8; 32]>> = OnceLock::new();
 
-/// SHA-256 of this computer's ID, read once. `None` when the ID cannot be read or is empty.
+/// SHA-256 of this computer's ID, read once. Without a readable ID (a Linux system with no machine-id
+/// file, say) it is the hash of the user's home folder path instead, which still differs between
+/// computers and users: saved projects need the boot snapshot, so a computer without an ID must still
+/// keep one. `None` only when neither can be read.
 pub(crate) fn machine_binding() -> Option<[u8; 32]> {
     *BINDING.get_or_init(|| {
-        let raw = machine_uid::get().ok()?;
-        let id = raw.trim();
-        if id.is_empty() {
-            return None;
+        let hash = |label: &[u8], id: &str| -> [u8; 32] {
+            let mut hasher = Sha256::new();
+            hasher.update(label);
+            hasher.update(id.as_bytes());
+            hasher.finalize().into()
+        };
+        if let Ok(raw) = machine_uid::get()
+            && !raw.trim().is_empty()
+        {
+            return Some(hash(b"vxt-code-cache-machine-v1:", raw.trim()));
         }
-        let mut hasher = Sha256::new();
-        hasher.update(b"vxt-code-cache-machine-v1:");
-        hasher.update(id.as_bytes());
-        Some(hasher.finalize().into())
+        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok()?;
+        (!home.trim().is_empty()).then(|| hash(b"vxt-cache-home-v1:", home.trim()))
     })
 }
 
