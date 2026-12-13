@@ -492,6 +492,9 @@ file once at start, after the JIT is set up for play (`engine::worker::attach_co
   and are listed too. The test `layout_offsets_cover_codegen` fails when codegen uses an offset the
   list lacks.
   Each entry also stores its steps, and a lookup matches them exactly.
+  The engine also binds the key to a hash of this computer's ID and the firmware hash, so a cache
+  copied to another computer or used with other firmware is never loaded, and without a machine ID
+  no cache is used.
 * **Format.** A 32-byte header: `VXTJITC1`, the code format (`u32`), zeros, the key (`u64`). Then
   entries, each a length (`u32`), a body and an FNV-1a checksum (`u64`). The body holds the block's
   PC, key and steps, the code alignment, the code bytes and the relocations. The file is read

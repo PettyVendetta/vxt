@@ -86,6 +86,21 @@ fn key_from_parts(isa: &[u8], layout: &[u8], block_timing: bool) -> CodeKey {
     CodeKey(fnv(&bytes))
 }
 
+impl CodeKey {
+    /// Binds the key to the machine and the firmware, so a copied cache file has a different key and is
+    /// never loaded. Each part is length-prefixed, so no two splits of the parts hash alike.
+    #[must_use]
+    pub fn bound_to(self, parts: &[&[u8]]) -> CodeKey {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&self.0.to_le_bytes());
+        for part in parts {
+            bytes.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(part);
+        }
+        CodeKey(fnv(&bytes))
+    }
+}
+
 /// The layout of the structs compiled code addresses by offset: the size and alignment of `sh4::Cpu`,
 /// and each offset in [`layout_offsets`], as bytes. It is part of the key, so a compiler that moves a
 /// field (`Cpu` is `repr(Rust)`) gives a new key and no stale code.
@@ -1232,6 +1247,38 @@ mod tests {
         drop(cache);
         assert!(!tmp.exists());
         assert_eq!(CodeCache::open(&dir.file(), key, true).len(), 3);
+    }
+
+    #[test]
+    fn a_bound_key_is_deterministic() {
+        let key = CodeKey(0x1234);
+        let parts = [b"firmware".as_slice(), b"machine".as_slice()];
+        assert_eq!(key.bound_to(&parts), key.bound_to(&parts));
+    }
+
+    #[test]
+    fn a_bound_key_changes_when_any_part_changes() {
+        let key = CodeKey(0x1234);
+        let base = key.bound_to(&[b"firmware".as_slice(), b"machine".as_slice()]);
+        assert_ne!(base, key.bound_to(&[b"other".as_slice(), b"machine".as_slice()]));
+        assert_ne!(base, key.bound_to(&[b"firmware".as_slice(), b"other".as_slice()]));
+        assert_ne!(base, key.bound_to(&[b"firmware".as_slice()]));
+    }
+
+    #[test]
+    fn a_bound_key_keeps_part_boundaries() {
+        let key = CodeKey(0x1234);
+        assert_ne!(
+            key.bound_to(&[b"ab".as_slice(), b"c".as_slice()]),
+            key.bound_to(&[b"a".as_slice(), b"bc".as_slice()])
+        );
+    }
+
+    #[test]
+    fn a_bound_key_differs_from_the_unbound_key() {
+        let key = CodeKey(0x1234);
+        assert_ne!(key, key.bound_to(&[]));
+        assert_ne!(key, key.bound_to(&[b"firmware".as_slice()]));
     }
 
     #[test]
