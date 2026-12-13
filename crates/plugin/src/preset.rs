@@ -90,6 +90,9 @@ pub(crate) struct Pending {
     /// When the apply was armed, and whether the load's `work-copy` set has run for it (see
     /// [`Hub::restamp_pending_preset`]). Until one of them, no decision is made (see `tend_preset`).
     armed_at: Instant,
+    /// When the deadline's count started: the arming, or the last tick the plugin was parked (the deadline
+    /// runs from the unpark, see `PRESET_DEADLINE`).
+    deadline_from: Instant,
     copy_set: bool,
     /// The short failures so far (see [`PRESET_TRIES`]).
     tries: u8,
@@ -368,6 +371,7 @@ impl Hub {
     /// docs). Replaces any older apply, whose mute drops with it.
     pub(crate) fn arm_preset(&self, copy: WorkCopy) {
         let serial = self.preset.serial.fetch_add(1, Ordering::Relaxed) + 1;
+        let armed = Instant::now();
         let pending = Pending {
             preset: copy,
             epoch: self.work.epoch(),
@@ -376,7 +380,8 @@ impl Hub {
             running: None,
             flow_at: None,
             serial,
-            armed_at: Instant::now(),
+            armed_at: armed,
+            deadline_from: armed,
             copy_set: false,
             tries: 0,
         };
@@ -560,13 +565,13 @@ impl Hub {
         {
             let mut pending = lock(&self.preset.pending);
             if let Some(p) = pending.as_mut() {
-                // Parked, the apply's arming restarts as its mute's count does, so the deadline runs from
-                // the unpark (see `PRESET_DEADLINE`).
+                // Parked, the deadline's count restarts as the mute's does, so the deadline runs from the
+                // unpark (see `PRESET_DEADLINE`). `armed_at` keeps the arming time.
                 if parked {
-                    p.armed_at = now;
+                    p.deadline_from = now;
                 }
                 // A flow that runs is not cut: its answer, or an engine swap, ends the apply.
-                let deadline = p.running.is_none() && now.saturating_duration_since(p.armed_at) >= PRESET_DEADLINE;
+                let deadline = p.running.is_none() && now.saturating_duration_since(p.deadline_from) >= PRESET_DEADLINE;
                 // The mute limit cancels an apply not yet sent (see `tick_mute`).
                 let muted_out = !deadline && tick_mute(p, now, held_back || parked);
                 if deadline || muted_out {
