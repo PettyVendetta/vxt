@@ -20,6 +20,7 @@ rubato = "5.1"
 audioadapter-buffers = "5.2"
 ab_glyph = "0.2.32"
 machine-uid = "0.6"
+hmac = "0.12"
 
 [features]
 # Dispatch counters for the cpu-profile CI workflow; off by default and never enabled for releases.

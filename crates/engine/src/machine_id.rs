@@ -1,5 +1,5 @@
-//! This computer's ID, hashed, to bind the JIT code cache to it. The raw ID is never stored, logged or
-//! returned from this module.
+//! This computer's ID, hashed, and the cache keys derived from it, which bind the JIT code cache and
+//! the boot snapshots to this computer and the firmware. The raw ID is never stored, logged or returned.
 
 use std::sync::OnceLock;
 
@@ -20,4 +20,49 @@ pub(crate) fn machine_binding() -> Option<[u8; 32]> {
         hasher.update(id.as_bytes());
         Some(hasher.finalize().into())
     })
+}
+
+/// What a key derived by [`cache_key`] protects. Each purpose gets its own key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyPurpose {
+    /// The HMAC key that signs each entry of a JIT code cache file.
+    CodeCache,
+    /// The encryption key of a boot snapshot file.
+    Snapshot,
+}
+
+impl KeyPurpose {
+    fn label(self) -> &'static [u8] {
+        match self {
+            Self::CodeCache => b"vxt-code-cache-mac-v1",
+            Self::Snapshot => b"vxt-snapshot-seal-v1",
+        }
+    }
+}
+
+/// A 32-byte key for `purpose`, bound to this computer and to the firmware whose package hash is
+/// `firmware_hash`: HMAC-SHA256 keyed with [`machine_binding`] over the purpose's label, a zero byte
+/// and the hash. `None` without a machine ID, so the caller keeps no cache file.
+pub(crate) fn cache_key(purpose: KeyPurpose, firmware_hash: &str) -> Option<[u8; 32]> {
+    use hmac::{Hmac, Mac};
+    let machine = machine_binding()?;
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&machine).ok()?;
+    mac.update(purpose.label());
+    mac.update(&[0]);
+    mac.update(firmware_hash.as_bytes());
+    Some(mac.finalize().into_bytes().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_differ_by_purpose_and_firmware() {
+        let Some(code) = cache_key(KeyPurpose::CodeCache, "abc") else { return };
+        assert_eq!(Some(code), cache_key(KeyPurpose::CodeCache, "abc"));
+        assert_ne!(Some(code), cache_key(KeyPurpose::Snapshot, "abc"));
+        assert_ne!(Some(code), cache_key(KeyPurpose::CodeCache, "abd"));
+        assert_ne!(Some(code), machine_binding());
+    }
 }
