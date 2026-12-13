@@ -3456,7 +3456,7 @@ mod tests {
         assert_eq!(watch.step(&stalled, again + MIDI_STALL_CYCLES, true), HangStep::Trip);
     }
 
-    /// A SysEx being read (its body waits for the marker) is no stall.
+    /// A `SysEx` being read (its body waits for the marker) is no stall.
     #[test]
     fn a_sysex_in_progress_is_no_stall() {
         let mut watch = MidiHangWatch::default();
