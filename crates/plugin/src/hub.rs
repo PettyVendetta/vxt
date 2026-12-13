@@ -964,6 +964,15 @@ impl Hub {
         self.all_notes_off.swap(false, Ordering::AcqRel)
     }
 
+    /// Forget the analog values sent so far. An editor that opens again starts its panel at the
+    /// power-on values, so its first value for each channel is its position, not a move (see
+    /// [`Hub::panel_input`]).
+    pub(crate) fn forget_analog_sent(&self) {
+        for sent in &self.analog_sent {
+            sent.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// Queue an input for the front-panel model. `false` when no engine is running.
     pub fn panel_input(&self, input: PanelInput) -> bool {
         // An analog value already sent changes nothing: the editor sends them all again to each
