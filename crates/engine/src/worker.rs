@@ -991,10 +991,11 @@ fn play(
         match os_watch.step(os_active, m.cycles) {
             OsEdge::None => {}
             OsEdge::Assign => {
+                let clock = burst_clock(clock_external, &clock_park, flows.is_busy());
                 let mut setup = crate::controllers::setup_messages();
-                setup.push(crate::controllers::clock_source_message(clock_external));
+                setup.push(crate::controllers::clock_source_message(clock));
                 card.assign_controllers(m, setup);
-                clock_sent = Some(clock_external);
+                clock_sent = Some(clock);
             }
             OsEdge::Clear => {
                 card.clear_controllers(shared);
@@ -1828,6 +1829,12 @@ struct ParkLook {
     rx_off: bool,
     /// No message waits in the card's outbox.
     outbox_empty: bool,
+}
+
+/// The clock source a setup burst sends: the host's, unless a flow has the clock parked, then internal
+/// until the park ends (the resync then sends the host's).
+fn burst_clock(external: bool, park: &ClockPark, flow_busy: bool) -> bool {
+    external && !park.keeps_clock_parked(flow_busy)
 }
 
 /// The clock park's look at the machine now.
@@ -3394,5 +3401,17 @@ mod tests {
         assert_eq!(park.edge(look(9, FlowState::Idle, true, true, true)), ParkEdge::Unpark, "the queue emptied");
         assert!(!park.keeps_clock_parked(false));
         assert_eq!(park.edge(look(10, FlowState::Idle, true, true, true)), ParkEdge::None);
+    }
+
+    /// A setup burst while a flow has the clock parked keeps the clock internal; otherwise it sends the
+    /// host's clock.
+    #[test]
+    fn a_setup_burst_during_a_park_keeps_the_clock_internal() {
+        let mut park = ClockPark::default();
+        assert!(burst_clock(true, &park, false), "no park: the host's clock");
+        assert_eq!(park.edge(look(0, FlowState::Queued, true, false, false)), ParkEdge::Park);
+        assert!(!burst_clock(true, &park, true), "parked and busy: internal");
+        assert_eq!(park.edge(look(1, FlowState::Idle, true, true, true)), ParkEdge::Unpark);
+        assert!(burst_clock(true, &park, false), "unparked: the host's clock again");
     }
 }
