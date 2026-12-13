@@ -52,6 +52,11 @@ pub(crate) const PRESET_TIMEOUT: Duration = Duration::from_millis(500);
 /// that never comes cannot mute the output for good.
 pub(crate) const PRESET_MUTE_LIMIT: Duration = Duration::from_secs(10);
 
+/// How many times a preset apply is tried in all: a read that times out, or a flow the engine swap
+/// refused, is tried again on a later tick, and the last try's short failure ends the apply failed
+/// (frozen, as a flow's own failure is). A busy answer is not a try: it is asked again as before.
+pub(crate) const PRESET_TRIES: u8 = 3;
+
 /// How long a preset apply may stay pending from its arming, whatever holds it back. Past it the
 /// apply ends as cancelled: the mute ends, captures are allowed again, and the field keeps the
 /// preset the host set, not frozen.
@@ -77,6 +82,19 @@ pub(crate) struct Pending {
     /// [`Hub::restamp_pending_preset`]). Until one of them, no decision is made (see `tend_preset`).
     armed_at: Instant,
     copy_set: bool,
+    /// The short failures so far (see [`PRESET_TRIES`]).
+    tries: u8,
+}
+
+/// A freeze: the apply did not put the preset back, so the project's preset stays as the host set
+/// it, and no read replaces it (see `Hub::keep_preset`).
+#[derive(Debug)]
+pub(crate) struct Freeze {
+    /// The logged-changes count the apply ended at: a user change logged after it lifts the freeze.
+    logged: u64,
+    /// The preset part the first full capture after the freeze recorded. A later full capture that
+    /// differs from it lifts the freeze (the user changed the patch by some means).
+    baseline: Option<WorkCopy>,
 }
 
 /// The preset's state, kept by the hub. The text is the field's saved text; `current` is the same
@@ -89,10 +107,8 @@ pub(crate) struct PresetState {
     current: Mutex<Option<WorkCopy>>,
     /// Set when the last read changed the stored preset: the next read confirms it.
     confirm: AtomicBool,
-    /// The logged changes ([`SavedState::logged_changes`](crate::state::SavedState::logged_changes))
-    /// when a preset apply last ended without the preset back: a read is not kept until another
-    /// change is logged (see `Hub::keep_preset`).
-    frozen: Mutex<Option<u64>>,
+    /// Set when a preset apply last ended without the preset back (see [`Freeze`]).
+    frozen: Mutex<Option<Freeze>>,
     /// When the engine last answered busy, and when a read last failed.
     last_busy: Mutex<Option<Instant>>,
     last_failed: Mutex<Option<Instant>>,
@@ -112,6 +128,10 @@ pub(crate) struct PresetState {
     /// The `RestorePreset` requests the hub sent, instead of the engine (tests only).
     #[cfg(test)]
     pub(crate) sent: Mutex<Vec<(WorkCopy, BTreeMap<u16, u16>)>>,
+    /// Set to refuse the next `RestorePreset` send, as an engine swapped since the request would
+    /// (tests only).
+    #[cfg(test)]
+    pub(crate) refuse_send: AtomicBool,
 }
 
 /// A perf.log line for a preset read that changed the stored preset. Profiling builds only.
@@ -211,6 +231,27 @@ pub(crate) fn machine_holds(target: &WorkCopy, machine: &PresetRead) -> bool {
     same_preset(target, &preset_from_part(&machine.part))
 }
 
+/// Whether the freeze in `frozen` lifts for a preset read or a full capture (`capture`) of `copy`,
+/// with `logged` user changes logged so far. A user change logged since the freeze lifts it. A
+/// full capture lifts it once its preset differs from the baseline, which the first full capture
+/// after the freeze records (and which keeps the freeze). Nothing frozen: nothing to lift.
+fn freeze_lifts(frozen: &mut Option<Freeze>, logged: u64, capture: bool, copy: &WorkCopy) -> bool {
+    let Some(freeze) = frozen.as_mut() else { return true };
+    if freeze.logged != logged {
+        return true;
+    }
+    if !capture {
+        return false;
+    }
+    match &freeze.baseline {
+        None => {
+            freeze.baseline = Some(copy.clone());
+            false
+        }
+        Some(baseline) => !same_preset(baseline, copy),
+    }
+}
+
 /// What a preset read came to (see [`Hub::keep_preset`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kept {
@@ -303,6 +344,7 @@ impl Hub {
             serial,
             armed_at: Instant::now(),
             copy_set: false,
+            tries: 0,
         };
         *lock(&self.preset.pending) = Some(pending);
     }
@@ -384,7 +426,7 @@ impl Hub {
         #[cfg(feature = "profiling")]
         note_apply(if back { "done" } else { "failed" });
         if !back {
-            *frozen = Some(self.saved.logged_changes());
+            *frozen = Some(Freeze { logged: self.saved.logged_changes(), baseline: None });
             if cfg!(any(debug_assertions, feature = "profiling")) {
                 log::warn!("VXT Emulator: the saved preset could not be put back ({result:?})");
             }
@@ -400,18 +442,37 @@ impl Hub {
     /// finished with it. An engine replaced since the send answers nothing, so its apply fails.
     fn collect_preset_answer(&self) {
         let Some(sent) = *lock(&self.preset.flight) else { return };
+        // An engine replaced since the send answers nothing: the flow's result is lost.
         let answer = if sent == self.generation() {
             match self.take_flow(Owner::Preset) {
-                Some(answer) => answer,
+                Some(answer) => Some(answer),
                 None => return,
             }
         } else {
-            Err(DiskError::Internal)
+            None
         };
         *lock(&self.preset.flight) = None;
         let running = lock(&self.preset.pending).as_ref().and_then(|p| p.running.map(|_| p.serial));
-        if let Some(serial) = running {
-            self.finish_preset(serial, &answer);
+        let Some(serial) = running else { return };
+        match answer {
+            Some(answer) => self.finish_preset(serial, &answer),
+            None => self.short_failure(serial, DiskError::Internal),
+        }
+    }
+
+    /// A short failure of the apply `serial` (a read that timed out or failed, a flow the engine
+    /// swap refused, or a lost answer): the apply is tried again on a later tick, unless its tries
+    /// ([`PRESET_TRIES`]) are used up, when it ends failed with `error` (see `finish_preset`).
+    fn short_failure(&self, serial: u64, error: DiskError) {
+        let spent = {
+            let mut pending = lock(&self.preset.pending);
+            let Some(p) = pending.as_mut().filter(|p| p.serial == serial) else { return };
+            p.running = None;
+            p.tries = p.tries.saturating_add(1);
+            p.tries >= PRESET_TRIES
+        };
+        if spent {
+            self.finish_preset(serial, &Err(error));
         }
     }
 
@@ -504,7 +565,7 @@ impl Hub {
             }
             Err(StateError::Busy) => return,
             Err(e) => {
-                self.finish_preset(serial, &Err(DiskError::Os(e.to_string())));
+                self.short_failure(serial, DiskError::Os(e.to_string()));
                 return;
             }
         };
@@ -523,7 +584,7 @@ impl Hub {
         #[cfg(test)]
         let sent = {
             let _ = &request;
-            Some(generation)
+            (!self.preset.refuse_send.swap(false, Ordering::Relaxed)).then_some(generation)
         };
         #[cfg(not(test))]
         let sent = self.send_flow(Owner::Preset, Some(generation), None, request);
@@ -536,7 +597,7 @@ impl Hub {
                 #[cfg(feature = "profiling")]
                 note_apply("sent");
             }
-            None => self.finish_preset(serial, &Err(DiskError::Internal)),
+            None => self.short_failure(serial, DiskError::Internal),
         }
     }
 
@@ -546,6 +607,17 @@ impl Hub {
     /// A part an apply has just written is not kept either, until another change is logged after
     /// the apply ended (`frozen`). See [`Kept`] for the answer.
     pub(crate) fn keep_preset(&self, part: &PatchPart, epoch: u64, generation: u64) -> Kept {
+        self.keep_preset_from(part, epoch, generation, false)
+    }
+
+    /// Keep the preset of a full capture (see [`Hub::keep_preset`]). Besides a read's rules, the
+    /// first full capture after a freeze records its part as the freeze's baseline, and a later one
+    /// that differs from the baseline lifts the freeze (see [`freeze_lifts`]).
+    pub(crate) fn keep_capture_preset(&self, part: &PatchPart, epoch: u64, generation: u64) -> Kept {
+        self.keep_preset_from(part, epoch, generation, true)
+    }
+
+    fn keep_preset_from(&self, part: &PatchPart, epoch: u64, generation: u64, capture: bool) -> Kept {
         if self.engine_card() != Some(CardMode::VSynth) {
             return Kept::Unchanged;
         }
@@ -566,7 +638,7 @@ impl Hub {
         if lock(&state.pending).is_some() || self.work.epoch() != epoch {
             return Kept::Refused;
         }
-        if *frozen == Some(logged) {
+        if !freeze_lifts(&mut frozen, logged, capture, &copy) {
             return Kept::Unchanged;
         }
         *frozen = None;
@@ -1338,5 +1410,94 @@ mod tests {
         PresetField::new(Arc::clone(&hub)).set("@@not base64".to_owned());
         assert!(!hub.preset_pending(), "the host replaced the preset");
         assert!(!hub.loading());
+    }
+
+    /// A read that times out during an apply is tried again on a later tick, not frozen: the apply
+    /// goes ahead once the engine answers.
+    #[test]
+    fn a_timed_out_read_during_an_apply_is_retried_not_frozen() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])])));
+        answer(&hub, Err(StateError::Failed("the engine did not pause in time".into())));
+        tend(&hub);
+        assert!(hub.preset_pending(), "still pending after a short failure");
+        assert!(lock(&hub.preset.frozen).is_none(), "not frozen");
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        tend(&hub);
+        assert_eq!(sent(&hub).len(), 1, "the retry sends the apply");
+    }
+
+    /// A flow send the engine swap refused is tried again on a later tick, not frozen.
+    #[test]
+    fn a_refused_send_during_an_apply_is_retried_not_frozen() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])])));
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        hub.preset.refuse_send.store(true, Ordering::Relaxed);
+        tend(&hub);
+        assert!(hub.preset_pending(), "still pending after a refused send");
+        assert!(lock(&hub.preset.frozen).is_none(), "not frozen");
+        tend(&hub);
+        assert_eq!(sent(&hub).len(), 2, "the second try is sent");
+        assert!(hub.preset_pending(), "running now");
+    }
+
+    /// An apply whose tries run out ends failed: after `PRESET_TRIES` short failures in all it is
+    /// frozen and unmuted, the same as a flow's own failure.
+    #[test]
+    fn an_apply_whose_tries_run_out_ends_failed() {
+        let hub = vsynth_hub();
+        let patch = part(7, 4, vec![(16, [5; BODY_LEN])]);
+        hub.arm_preset(preset_from_part(&patch));
+        for attempt in 1..PRESET_TRIES {
+            answer(&hub, Err(StateError::Failed("the engine did not pause in time".into())));
+            tend(&hub);
+            assert!(hub.preset_pending(), "try {attempt} of {PRESET_TRIES} is retried");
+        }
+        answer(&hub, Err(StateError::Failed("the engine did not pause in time".into())));
+        tend(&hub);
+        assert!(!hub.preset_pending(), "the last try ends the apply");
+        assert!(!hub.loading(), "unmuted");
+        let (epoch, generation) = (hub.work.epoch(), hub.generation());
+        assert_eq!(hub.keep_preset(&patch, epoch, generation), Kept::Unchanged, "frozen");
+    }
+
+    /// After a freeze, the first full capture records its preset part as the baseline and keeps the
+    /// freeze; a later full capture that differs from the baseline lifts it, and is kept.
+    #[test]
+    fn a_full_capture_differing_from_the_freeze_baseline_lifts_the_freeze() {
+        let hub = vsynth_hub();
+        let patch = part(7, 4, vec![(16, [5; BODY_LEN])]);
+        PresetField::new(Arc::clone(&hub)).set(encode_base64(&preset_from_part(&patch).encode()));
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        tend(&hub);
+        hub.plant_flow_answer(Owner::Preset, Err(DiskError::NotVSynth));
+        tend(&hub);
+        assert!(lock(&hub.preset.frozen).is_some(), "frozen");
+        let machine = part(3, 1, Vec::new());
+        assert!(hub.keep_capture(&[1, 2, 3], Some(&machine), hub.work.epoch(), hub.generation()));
+        assert!(lock(&hub.preset.frozen).is_some(), "the first capture records the baseline and keeps the freeze");
+        assert_eq!(stored(&hub).current_patch, 7, "the host's preset is still the stored one");
+        let later = part(9, 2, Vec::new());
+        assert!(hub.keep_capture(&[4, 5, 6], Some(&later), hub.work.epoch(), hub.generation()));
+        assert!(lock(&hub.preset.frozen).is_none(), "a capture that differs from the baseline lifts the freeze");
+        assert_eq!(stored(&hub).current_patch, 9, "and the preset is kept from it");
+    }
+
+    /// A full capture that matches the freeze baseline keeps the freeze.
+    #[test]
+    fn a_full_capture_matching_the_freeze_baseline_keeps_the_freeze() {
+        let hub = vsynth_hub();
+        let patch = part(7, 4, vec![(16, [5; BODY_LEN])]);
+        PresetField::new(Arc::clone(&hub)).set(encode_base64(&preset_from_part(&patch).encode()));
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        tend(&hub);
+        hub.plant_flow_answer(Owner::Preset, Err(DiskError::NotVSynth));
+        tend(&hub);
+        let machine = part(3, 1, Vec::new());
+        assert!(hub.keep_capture(&[1, 2, 3], Some(&machine), hub.work.epoch(), hub.generation()));
+        assert!(hub.keep_capture(&[1, 2, 4], Some(&machine), hub.work.epoch(), hub.generation()));
+        assert!(lock(&hub.preset.frozen).is_some(), "the same preset keeps the freeze");
+        assert_eq!(stored(&hub).current_patch, 7);
     }
 }

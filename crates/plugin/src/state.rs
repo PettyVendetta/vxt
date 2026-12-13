@@ -1198,7 +1198,7 @@ impl Hub {
             self.keep_work_copy(part, card, epoch);
             // The preset is written from the same patch part, so it is never older than the delta.
             if let Some(part) = part {
-                self.keep_preset(part, epoch, generation);
+                self.keep_capture_preset(part, epoch, generation);
             }
         }
         true
