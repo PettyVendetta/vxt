@@ -1000,6 +1000,8 @@ fn play(
             OsEdge::Clear => {
                 card.clear_controllers(shared);
                 clock_sent = None;
+                // The OS is gone or restarting: its RAM, and any hang in it, goes with it.
+                hang_watch = MidiHangWatch::default();
             }
         }
         if clock_parked && !flows.is_busy() {
@@ -1032,11 +1034,12 @@ fn play(
             && shared.file_pending_in.load(Ordering::Acquire) == 0
             && !card_slot.is_busy()
             && shared.card_pending_in.load(Ordering::Acquire) == 0;
-        match hang_watch.step(&m.board.xt_ram, m.cycles, gate) {
+        let hang_step = hang_watch.step(&m.board.xt_ram, m.cycles, gate);
+        shared.midi_hung.store(hang_watch.refusing(), Ordering::Release);
+        match hang_step {
             HangStep::Trip => {
                 // Captures are refused from here on. The relay is the head once the list is relinked
                 // behind it, so the receiver's removal by the clock DT1 below is safe.
-                shared.midi_hung.store(true, Ordering::Release);
                 #[cfg(feature = "profiling")]
                 {
                     hang_watch.tripped_at = m.cycles;
@@ -1055,7 +1058,6 @@ fn play(
                 }
             }
             HangStep::Recovered => {
-                shared.midi_hung.store(false, Ordering::Release);
                 #[cfg(feature = "profiling")]
                 guard_line(shared, format!("recovered after_ms={}", (m.cycles - hang_watch.tripped_at) * 1000 / CPU_HZ));
             }
@@ -1731,6 +1733,8 @@ struct MidiHangWatch {
     last_read: Option<(u32, u64)>,
     /// Tripped and not yet recovered.
     tripped: bool,
+    /// The read position the hang was seen at: captures are refused until it moves away from here.
+    held: Option<u32>,
     /// The cycle of the rescue, while its effect is awaited.
     rescued_at: Option<u64>,
     /// A rescue did not get the ring moving: stays hung, no further rescue.
@@ -1753,37 +1757,45 @@ enum HangStep {
 }
 
 impl MidiHangWatch {
+    /// Whether captures are refused: the MIDI task is held as hung, until its read position moves
+    /// away from the one the hang was seen at.
+    fn refusing(&self) -> bool {
+        self.held.is_some()
+    }
+
     /// One check at guest cycle `now`. `gate` says the conditions of the watch's gate hold (no flow,
     /// no load, the setup sent): while it does not, the stall timer restarts when it opens again.
     fn step(&mut self, ram: &[u8], now: u64, gate: bool) -> HangStep {
-        let Some(ring) = synth_state::midi_ring(ram).filter(|_| gate) else {
+        let Some(ring) = synth_state::midi_ring(ram) else {
             self.last_read = None;
             return HangStep::None;
         };
-        if self.last_read.is_none_or(|(read, _)| read != ring.read) {
+        // A move away from the read position the hang was seen at: the MIDI task runs again. This is
+        // judged whatever the gate says, so a recovery is seen during a flow too.
+        if self.held.is_some_and(|held| held != ring.read) {
+            let tripped = std::mem::take(&mut self.tripped);
+            self.held = None;
+            self.rescued_at = None;
+            self.failed = false;
             self.last_read = Some((ring.read, now));
-            if self.tripped {
-                self.tripped = false;
-                self.rescued_at = None;
-                self.failed = false;
-                return HangStep::Recovered;
-            }
+            return if tripped { HangStep::Recovered } else { HangStep::None };
+        }
+        if !gate {
+            // A shut gate restarts the stall timer and nothing else.
+            self.last_read = None;
             return HangStep::None;
         }
-        if ring.write == ring.read {
+        if self.last_read.is_none_or(|(read, _)| read != ring.read) || ring.write == ring.read {
             self.last_read = Some((ring.read, now));
             return HangStep::None;
         }
         let since = self.last_read.map_or(now, |(_, at)| at);
         if !self.tripped && now.saturating_sub(since) >= MIDI_STALL_CYCLES && synth_state::midi_hang_shape(ram) {
             self.tripped = true;
+            self.held = Some(ring.read);
             return HangStep::Trip;
         }
-        if self.tripped
-            && !self.failed
-            && let Some(at) = self.rescued_at
-            && now.saturating_sub(at) >= MIDI_STALL_CYCLES
-        {
+        if self.tripped && !self.failed && let Some(at) = self.rescued_at && now.saturating_sub(at) >= MIDI_STALL_CYCLES {
             self.failed = true;
             return HangStep::RescueFailed;
         }
@@ -3191,5 +3203,56 @@ mod tests {
         assert_eq!(taken.len(), GUARD_LINES);
         assert_eq!(taken.first().map(String::as_str), Some("line 0"));
         assert!(requester.take_guard_lines().is_empty());
+    }
+
+    /// A rescue that does not get the ring moving stays refused through a gate cycle: nothing but a
+    /// move of the read position from the trip clears the hang.
+    #[test]
+    fn a_failed_rescue_stays_refused_through_a_gate_cycle() {
+        let mut watch = MidiHangWatch::default();
+        let stalled = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&stalled, 0, true), HangStep::None);
+        assert_eq!(watch.step(&stalled, MIDI_STALL_CYCLES, true), HangStep::Trip);
+        watch.rescued_at = Some(MIDI_STALL_CYCLES);
+        assert_eq!(watch.step(&stalled, 2 * MIDI_STALL_CYCLES, true), HangStep::RescueFailed);
+        assert_eq!(watch.step(&stalled, 3 * MIDI_STALL_CYCLES, false), HangStep::None, "gate shut");
+        assert_eq!(watch.step(&stalled, 4 * MIDI_STALL_CYCLES, true), HangStep::None, "gate open again");
+        assert!(watch.refusing(), "still refused");
+        assert_eq!(watch.step(&stalled, 5 * MIDI_STALL_CYCLES, true), HangStep::None, "no second rescue");
+    }
+
+    /// Without a rescue, a gate cycle with the ring still at the trip position is no recovery.
+    #[test]
+    fn a_gate_cycle_after_a_trip_is_no_recovery() {
+        let mut watch = MidiHangWatch::default();
+        let stalled = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&stalled, 0, true), HangStep::None);
+        assert_eq!(watch.step(&stalled, MIDI_STALL_CYCLES, true), HangStep::Trip);
+        assert_eq!(watch.step(&stalled, 2 * MIDI_STALL_CYCLES, false), HangStep::None);
+        assert_eq!(watch.step(&stalled, 3 * MIDI_STALL_CYCLES, true), HangStep::None);
+        assert!(watch.refusing());
+    }
+
+    /// A move of the read position while the gate is shut still counts as a recovery.
+    #[test]
+    fn a_move_during_a_shut_gate_is_a_recovery() {
+        let mut watch = MidiHangWatch::default();
+        let stalled = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&stalled, 0, true), HangStep::None);
+        assert_eq!(watch.step(&stalled, MIDI_STALL_CYCLES, true), HangStep::Trip);
+        let moved = midi_watch_ram(true, 1, true);
+        assert_eq!(watch.step(&moved, MIDI_STALL_CYCLES + 1, false), HangStep::Recovered);
+        assert!(!watch.refusing());
+    }
+
+    /// A fresh watch, as after the OS went away, refuses nothing.
+    #[test]
+    fn a_reset_watch_refuses_nothing() {
+        let mut watch = MidiHangWatch::default();
+        let stalled = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&stalled, 0, true), HangStep::None);
+        assert_eq!(watch.step(&stalled, MIDI_STALL_CYCLES, true), HangStep::Trip);
+        watch = MidiHangWatch::default();
+        assert!(!watch.refusing());
     }
 }
