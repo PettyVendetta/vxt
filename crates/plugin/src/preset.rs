@@ -337,7 +337,8 @@ impl PersistentField<'_, String> for PresetField {
 /// from its send; the apply itself stays pending until the answer or an engine swap. Otherwise the
 /// mute limit counts only while the apply is free to start. Returns `true` when that limit runs out
 /// on an apply not yet sent: the caller cancels it, since ending the mute with the apply still
-/// pending would let the loaded state sound before the preset is written.
+/// pending would let the loaded state sound before the preset is written. Whoever holds the apply
+/// back (`held_back`, which includes a parked plugin) restarts the count instead.
 fn tick_mute(p: &mut Pending, now: Instant, held_back: bool) -> bool {
     let Some((_, at)) = p.hold.as_mut() else { return false };
     if p.running.is_some() {
@@ -543,8 +544,9 @@ impl Hub {
     /// Each refresher tick (`now`, and whether the plugin is `parked`): the apply, if one is
     /// pending. An apply not yet sent that is past [`PRESET_DEADLINE`] from its arming ends as
     /// cancelled; a sent one (its flow running) is not cut. Its mute ends after
-    /// [`PRESET_MUTE_LIMIT`] of free time (see the constant), parked or not, and an apply not yet sent
-    /// is cancelled with it. A running flow holds the mute for [`PRESET_FLOW_MUTE`] from its send,
+    /// [`PRESET_MUTE_LIMIT`] of free time (see the constant), which does not run while parked: a parked
+    /// apply is never cancelled by the limit, and an apply not yet sent that runs out of free time is
+    /// cancelled with its mute. A running flow holds the mute for [`PRESET_FLOW_MUTE`] from its send,
     /// then the mute ends while the apply stays pending.
     /// Otherwise, and only when not parked: a pending apply ends when its
     /// epoch moved (a clear or a newer load) or a newer patch input came before it was sent; the
@@ -560,7 +562,7 @@ impl Hub {
                 // A flow that runs is not cut: its answer, or an engine swap, ends the apply.
                 let deadline = p.running.is_none() && now.saturating_duration_since(p.armed_at) >= PRESET_DEADLINE;
                 // The mute limit cancels an apply not yet sent (see `tick_mute`).
-                let muted_out = !deadline && tick_mute(p, now, held_back);
+                let muted_out = !deadline && tick_mute(p, now, held_back || parked);
                 if deadline || muted_out {
                     *pending = None;
                     #[cfg(feature = "profiling")]
@@ -1219,17 +1221,24 @@ mod tests {
         assert_ne!(hub.saved.changes() & Change::Other.bit(), 0, "a change is logged");
     }
 
+    /// A parked apply is not cancelled by the mute limit: its count restarts each tick while parked, so the
+    /// mute holds until the plugin unparks. Then 10 s of free time with the engine answering Busy cancels it.
     #[test]
-    fn preset_mute_ends_after_limit_even_when_parked() {
+    fn a_parked_apply_is_not_cancelled_by_the_mute_limit() {
         let hub = vsynth_hub();
-        // A ready engine (the stand-in answers for it): the limit counts while the apply is free.
-        answer(&hub, Ok(Some(read(part(7, 4, Vec::new())))));
-        hub.arm_preset(preset_from_part(&part(7, 4, Vec::new())));
-        hub.tend_preset(Instant::now() + Duration::from_secs(9), true);
-        assert!(hub.loading(), "muted within the limit");
-        hub.tend_preset(Instant::now() + PRESET_MUTE_LIMIT, true);
-        assert!(!hub.loading(), "unmuted at the limit, parked or not");
-        assert!(!hub.preset_pending(), "the apply is cancelled with its mute");
+        answer(&hub, Err(StateError::Busy));
+        hub.arm_preset(preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])])));
+        let parked_at = Instant::now() + PRESET_MUTE_LIMIT + Duration::from_secs(5);
+        hub.tend_preset(parked_at, true);
+        assert!(hub.preset_pending(), "still pending while parked, past the limit");
+        assert!(hub.loading(), "still muted while parked");
+        assert!(sent(&hub).is_empty(), "nothing is sent while parked");
+        hub.tend_preset(parked_at + Duration::from_secs(9), false);
+        assert!(hub.preset_pending() && hub.loading(), "muted within 10 s of free time after unparking");
+        hub.tend_preset(parked_at + PRESET_MUTE_LIMIT, false);
+        assert!(!hub.preset_pending(), "cancelled after 10 s of free time after unparking");
+        assert!(!hub.loading(), "unmuted with the apply gone");
+        assert!(sent(&hub).is_empty(), "nothing is written");
     }
 
     /// An apply the engine keeps answering Busy for is cancelled when the mute limit runs out: the mute
