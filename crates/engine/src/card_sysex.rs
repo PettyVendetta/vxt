@@ -649,6 +649,11 @@ impl SysexOutbox {
         self.queue.extend(messages.into_iter().map(|msg| Queued { msg, file: true }));
     }
 
+    /// Drop the waiting messages `drop` matches, except loaded-file messages; the rest keep their order.
+    pub fn clear_where(&mut self, drop: impl Fn(&[u8]) -> bool) {
+        self.queue.retain(|q| q.file || !drop(&q.msg));
+    }
+
     /// Drop every loaded-file message still waiting, keeping the rest in order.
     pub fn clear_file(&mut self) {
         self.queue.retain(|q| !q.file);

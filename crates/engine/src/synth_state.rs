@@ -807,30 +807,38 @@ pub(crate) enum ClockDt1 {
     Passed,
 }
 
+/// The ring address `by` bytes on from `va`, wrapping at the ring's end.
+fn ring_at(va: u32, by: u32) -> u32 {
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    MIDI_RING_START_VA + (va - MIDI_RING_START_VA + by) % len
+}
+
+/// Whether the clock-source DT1 header (`PREFIX`, the clock-source address included) starts at entry `va`.
+fn starts_clock_dt1(ram: &[u8], va: u32) -> bool {
+    /// Header and clock-source address of the DT1 as the ring holds it, from its first entry.
+    const PREFIX: [u8; 10] = [0xF0, 0x41, 0x10, 0x00, 0x53, 0x12, 0x02, 0x00, 0x00, 0x08];
+    PREFIX.iter().enumerate().all(|(i, &b)| ram_byte(ram, ring_at(va, i as u32)) == Some(b))
+}
+
+/// The entries from `first` on, `entries` of them in ring order, that start a clock-source DT1.
+fn clock_dt1_starts(ram: &[u8], first: u32, entries: u32) -> Vec<u32> {
+    (0..entries).map(|k| ring_at(first, 4 * k)).filter(|&va| starts_clock_dt1(ram, va)).collect()
+}
+
 /// Where the clock-source `DT1` pushed when the ring's write position was `written_at` stands in the
 /// MIDI-in ring (see [`ClockDt1`]). `None` when the layout is unknown.
 #[must_use]
 pub(crate) fn clock_dt1_state(ram: &[u8], written_at: u32) -> Option<ClockDt1> {
-    /// Header and clock-source address of the DT1 as the ring holds it, from its first entry.
-    const PREFIX: [u8; 10] = [0xF0, 0x41, 0x10, 0x00, 0x53, 0x12, 0x02, 0x00, 0x00, 0x08];
     /// Bytes from a DT1's first entry to its last body entry: the four body entries, and nothing after them
     /// (the next message's type-01 entry follows at the fifth).
     const TO_LAST_BODY: u32 = 4 * 3;
     let ring = midi_ring(ram)?;
     let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
-    let wrap = |from: u32, by: u32| MIDI_RING_START_VA + (from - MIDI_RING_START_VA + by) % len;
     // Entries written since the push: from the one after the recorded write to the current write.
     let written = (ring.write + len - written_at) % len;
     // The last DT1 pushed is the one the position is judged against: an earlier one still in the ring is
     // superseded by it.
-    let mut start = None;
-    for by in (4..=written).step_by(4) {
-        let at = wrap(written_at, by);
-        if PREFIX.iter().enumerate().all(|(i, &b)| ram_byte(ram, wrap(at, i as u32)) == Some(b)) {
-            start = Some(at);
-        }
-    }
-    let Some(start) = start else {
+    let Some(start) = clock_dt1_starts(ram, ring_at(written_at, 4), written / 4).last().copied() else {
         return Some(ClockDt1::Unwritten);
     };
     // The read position's distance past the DT1's first entry, when it is on the DT1's body.
@@ -845,6 +853,26 @@ pub(crate) fn clock_dt1_state(ram: &[u8], written_at: u32) -> Option<ClockDt1> {
     } else {
         Some(ClockDt1::Passed)
     }
+}
+
+/// Rewrite the clock-source DT1s the guest ring still holds to the internal value, with its checksum, so a
+/// replayed backlog never subscribes the receiver. The DT1s scanned are those from three entries before the read
+/// (a DT1 being read) up to the write. Returns how many were rewritten; `0` when the layout is unknown.
+pub(crate) fn hold_clock_dt1(ram: &mut [u8]) -> usize {
+    let Some(ring) = midi_ring(ram) else {
+        return 0;
+    };
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    let first = ring_at(ring.read, len - 12);
+    let entries = (ring.write + len - first) % len / 4 + 1;
+    let starts = clock_dt1_starts(ram, first, entries);
+    let internal = crate::controllers::clock_source_message(false);
+    for &start in &starts {
+        for (i, &byte) in internal.iter().enumerate() {
+            let _ = set_ram_byte(ram, ring_at(start, i as u32), byte);
+        }
+    }
+    starts.len()
 }
 
 /// Drop the MIDI-in backlog a hang left unread: the read position moves to the write position. Only
@@ -1353,6 +1381,35 @@ pub(crate) fn put_clock_dt1(ram: &mut [u8], step: u32) {
     for (i, byte) in bytes.into_iter().enumerate() {
         set_ram_byte(ram, MIDI_RING_START_VA + (first + i as u32) % len, byte).expect("in test RAM");
     }
+}
+
+/// Write the bytes of a DT1 into the MIDI-in ring from entry `step`, with no type-01 entry before it.
+#[cfg(test)]
+pub(crate) fn put_dt1_at(ram: &mut [u8], step: u32, dt1: &[u8]) {
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    for (i, &byte) in dt1.iter().enumerate() {
+        set_ram_byte(ram, MIDI_RING_START_VA + (4 * step + i as u32) % len, byte).expect("in test RAM");
+    }
+}
+
+/// The 13 bytes of the DT1 at ring entry `step`.
+#[cfg(test)]
+pub(crate) fn ring_dt1_bytes(ram: &[u8], step: u32) -> Vec<u8> {
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    (0..13).map(|i| ram_byte(ram, MIDI_RING_START_VA + (4 * step + i) % len).expect("in test RAM")).collect()
+}
+
+/// Set the MIDI-in ring's read and write positions to entries `read` and `write`.
+#[cfg(test)]
+pub(crate) fn set_midi_ring_span(ram: &mut [u8], read: u32, write: u32) {
+    set_ram_u32(ram, MIDI_RING_VA + RING_READ, MIDI_RING_START_VA + 4 * read).expect("in test RAM");
+    set_ram_u32(ram, MIDI_RING_VA + RING_WRITE, MIDI_RING_START_VA + 4 * write).expect("in test RAM");
+}
+
+/// Set the clock receiver's subscription flag.
+#[cfg(test)]
+pub(crate) fn set_clock_rx_subscribed(ram: &mut [u8], flag: u8) {
+    set_ram_byte(ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, flag).expect("in test RAM");
 }
 
 /// Offset between a wave number and the id the OS gives a sample it holds in sample RAM.
