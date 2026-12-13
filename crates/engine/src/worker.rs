@@ -1734,6 +1734,11 @@ const RELINK_RETRY: u64 = CPU_HZ;
 fn resume_after_drain(m: &mut Machine, card: &mut CardSync) {
     let keep = card.keep.clone();
     card.assign_controllers(m, keep);
+    all_notes_off(m, card);
+}
+
+/// CC 123 (all notes off) on every channel, queued behind any backlog.
+fn all_notes_off(m: &mut Machine, card: &mut CardSync) {
     for ch in 0..16u8 {
         card.midi_raw(m, vec![0xB0 | ch, 123, 0]);
     }
@@ -2071,6 +2076,7 @@ impl MidiGuard {
             RescueStep::Relinked => {
                 card.set_clock_source(m, clock_external);
                 self.clock_sent = Some(clock_external);
+                all_notes_off(m, card);
                 #[cfg(feature = "profiling")]
                 guard_line(shared, String::from("rescue relinked without a drain"));
             }
@@ -4014,6 +4020,31 @@ mod tests {
         }));
         assert!(unwound.is_err());
         assert!(done.load(Ordering::Relaxed), "the abandoned thread finished before the unwind went on");
+    }
+
+    /// A relink without a drain (the backlog left unread) also sends CC 123 on every channel, so a note
+    /// whose note-off was lost when the ring was full cannot stick.
+    #[test]
+    fn a_relink_without_a_drain_sends_all_notes_off() {
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        m.board.xt_ram = synth_state::hung_midi_ram();
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 3, true);
+        let mut card = CardSync::new(CardMode::VSynth);
+        card.clock_dt1_at = Some(0);
+        card.reply_until = u64::MAX;
+        let shared = Shared::new(0, 4096);
+        let mut guard = MidiGuard::default();
+        m.cycles = 0;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        m.cycles = MIDI_STALL_CYCLES;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        assert!(guard.hang.tripped, "tripped");
+        m.cycles = MIDI_STALL_CYCLES + DRAIN_WAIT;
+        guard.watch(&mut m, &mut card, &shared, false, true);
+        assert_eq!(synth_state::clock_rx_subscribed(&m.board.xt_ram), Some(true), "relinked without a drain");
+        for ch in 0..16u8 {
+            assert!(card.outbox.contains(&[0xB0 | ch, 123, 0]), "CC 123 on channel {ch}");
+        }
     }
 
     /// A flow that ends unparks the clock at the top of the next pass, so a flow queued in that pass
