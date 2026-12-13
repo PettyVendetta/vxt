@@ -1054,7 +1054,7 @@ impl Hub {
 
     /// [`Hub::take_delta`] from the `capture` of the ready engine of `generation`, requested at the
     /// work copy's `epoch`.
-    fn take_delta_from(
+    pub(crate) fn take_delta_from(
         &self,
         epoch: u64,
         generation: u64,
@@ -1062,7 +1062,7 @@ impl Hub {
     ) -> Refresh {
         // The machine before the rebuild is decided, or before it finished, is no state to keep
         // (see `keep_capture`): asked again, like a busy engine, once it is.
-        if self.rebuild_pending() {
+        if self.rebuild_pending() || self.preset_pending() {
             return Refresh::Busy;
         }
         match capture() {
@@ -1131,6 +1131,7 @@ impl Hub {
             && !self.replaced_by_reset(generation)
             && !self.host_load_starting()
             && !self.rebuild_pending()
+            && !self.preset_pending()
     }
 
     /// One refresh: take the change log, take a delta, and record how it went
@@ -1262,6 +1263,10 @@ impl Hub {
                 // finds the copy unpinned.
                 if !parked {
                     hub.tend_work_copy(now);
+                }
+                // The preset's mute ends by its limit even when parked, so this runs each tick.
+                hub.tend_preset(now, parked);
+                if !parked {
                     hub.read_preset(now);
                 }
                 if !parked && hub.saved.refresh_due(now) {

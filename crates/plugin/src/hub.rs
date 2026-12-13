@@ -102,6 +102,8 @@ pub(crate) enum Owner {
     Editor,
     /// The hub's own work on the work copy, run by the refresher: the rebuild, the read-back.
     Hub,
+    /// The preset apply, run by the refresher (see `preset`).
+    Preset,
 }
 
 /// The answers of one kind (flows, or disk requests) of the engine of `generation`, by sender:
@@ -112,11 +114,18 @@ struct Routed<T> {
     owners: VecDeque<Owner>,
     editor: VecDeque<T>,
     hub: VecDeque<T>,
+    preset: VecDeque<T>,
 }
 
 impl<T> Default for Routed<T> {
     fn default() -> Self {
-        Self { generation: 0, owners: VecDeque::new(), editor: VecDeque::new(), hub: VecDeque::new() }
+        Self {
+            generation: 0,
+            owners: VecDeque::new(),
+            editor: VecDeque::new(),
+            hub: VecDeque::new(),
+            preset: VecDeque::new(),
+        }
     }
 }
 
@@ -147,6 +156,7 @@ impl<T> Routed<T> {
         match self.owners.pop_front() {
             Some(Owner::Editor) => self.editor.push_back(answer),
             Some(Owner::Hub) => self.hub.push_back(answer),
+            Some(Owner::Preset) => self.preset.push_back(answer),
             None => {
                 if cfg!(any(debug_assertions, feature = "profiling")) {
                     log::warn!("VXT Emulator: dropped an engine answer with no request known for it");
@@ -160,6 +170,7 @@ impl<T> Routed<T> {
         match owner {
             Owner::Editor => self.editor.pop_front(),
             Owner::Hub => self.hub.pop_front(),
+            Owner::Preset => self.preset.pop_front(),
         }
     }
 }

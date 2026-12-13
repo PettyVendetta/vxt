@@ -26,23 +26,43 @@
 //! `Hub::load_machine_state`), so the text stands until a read replaces it.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use nih_plug::params::persist::PersistentField;
-use vxt_engine::{CardMode, PatchPart, PresetRead, StateError, WorkCopy};
+use vxt_engine::disk::DiskError;
+use vxt_engine::flow::{FlowReply, FlowRequest, FlowResult};
+use vxt_engine::{CardMode, LoadHold, PatchPart, PresetRead, StateError, WorkCopy};
 
-use crate::hub::Hub;
-use crate::state::{BUSY_RETRY, FAILED_RETRY, decode_base64, encode_base64};
+use crate::hub::{Hub, Owner};
+use crate::state::{BUSY_RETRY, Change, FAILED_RETRY, decode_base64, encode_base64};
 
 /// How long a preset read may wait for the engine. The copy takes well under a millisecond, so a
 /// read that waits this long is stalled. Only the refresher waits for it, never a host callback.
 pub(crate) const PRESET_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// A preset apply in progress: what it has to write and where it stands. Nothing sets it yet.
-#[allow(dead_code, reason = "the preset apply that fills it comes in a later change")]
-pub(crate) struct Pending;
+/// How long a preset apply may hold the load mute. Whatever happens, the mute ends after this, so
+/// a decision that never comes cannot mute the output for good.
+pub(crate) const PRESET_MUTE_LIMIT: Duration = Duration::from_secs(10);
+
+/// A preset apply in progress: what it has to write and where it stands.
+pub(crate) struct Pending {
+    /// The preset as the host gave it (its samples are not used).
+    preset: WorkCopy,
+    /// The work copy's epoch the apply was armed at (or re-stamped at, see
+    /// `restamp_pending_preset`).
+    epoch: u64,
+    /// The patch inputs ([`SavedState::patch_inputs`](crate::state::SavedState::patch_inputs)) the
+    /// apply was armed at: a newer one ends the apply.
+    inputs: u64,
+    /// The load mute the apply holds, and when it took it.
+    hold: Option<(LoadHold, Instant)>,
+    /// The engine's generation the `RestorePreset` flow was sent to, once it was.
+    running: Option<u64>,
+    /// Tells this apply from a later one, so a result meant for one never ends another.
+    serial: u64,
+}
 
 /// The preset's state, kept by the hub. The text is the field's saved text; `current` is the same
 /// preset decoded, once a read or a set gave one.
@@ -61,14 +81,21 @@ pub(crate) struct PresetState {
     last_busy: Mutex<Option<Instant>>,
     last_failed: Mutex<Option<Instant>>,
     /// The apply that is still to write the machine, if any.
-    #[allow(dead_code, reason = "the preset apply that fills it comes in a later change")]
     pending: Mutex<Option<Pending>>,
-    /// What a finished apply moved, as the epoch it moved at and the sample numbers it moved.
-    #[allow(dead_code, reason = "the preset apply that fills it comes in a later change")]
+    /// The generation a preset flow was sent to whose answer is not taken yet. Only one is in
+    /// flight at a time, so an answer belongs to the apply that is running (if any).
+    flight: Mutex<Option<u64>>,
+    /// The serial the next apply takes (see [`Pending::serial`]).
+    serial: AtomicU64,
+    /// What a finished rebuild moved, as the epoch it moved at and the sample numbers it moved
+    /// (saved → new). Only a non-empty move is kept.
     moved: Mutex<Option<(u64, BTreeMap<u16, u16>)>>,
     /// The engine's answer to every read, instead of a ready engine (tests only).
     #[cfg(test)]
     pub(crate) stand_in: Mutex<Option<Result<Option<PresetRead>, StateError>>>,
+    /// The `RestorePreset` requests the hub sent, instead of the engine (tests only).
+    #[cfg(test)]
+    pub(crate) sent: Mutex<Vec<(WorkCopy, BTreeMap<u16, u16>)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -118,6 +145,28 @@ pub(crate) fn same_preset(a: &WorkCopy, b: &WorkCopy) -> bool {
     a.current_patch == b.current_patch && a.edit_buffer == b.edit_buffer && a.slots == b.slots
 }
 
+/// The preset that writes the machine for `machine` (a preset read): `target`'s slots, and for each
+/// slot the machine has changed but `target` does not list, the body the boot snapshot has for it.
+/// Sorted by slot.
+pub(crate) fn preset_writes(target: &WorkCopy, machine: &PresetRead) -> WorkCopy {
+    let mut slots = target.slots.clone();
+    for (slot, _) in &machine.part.slots {
+        if slots.iter().any(|(s, _)| s == slot) {
+            continue;
+        }
+        if let Some((_, boot)) = machine.boot_slots.iter().find(|(s, _)| s == slot) {
+            slots.push((*slot, *boot));
+        }
+    }
+    slots.sort_by_key(|(slot, _)| *slot);
+    WorkCopy { slots, ..target.clone() }
+}
+
+/// Whether the machine (a preset read) already holds `target`: no write is needed.
+pub(crate) fn machine_holds(target: &WorkCopy, machine: &PresetRead) -> bool {
+    same_preset(target, &preset_from_part(&machine.part))
+}
+
 /// The persisted `preset` field: base64 text of the preset (empty for none). See the module docs.
 pub struct PresetField {
     hub: Arc<Hub>,
@@ -142,16 +191,26 @@ impl PersistentField<'_, String> for PresetField {
         let decoded = decode_base64(&text)
             .and_then(|bytes| WorkCopy::decode(&bytes).map_err(|e| e.to_string()));
         let mut current = lock(&state.current);
-        match decoded {
-            Ok(copy) => *current = Some(copy),
+        let copy = match decoded {
+            Ok(copy) => copy,
             Err(error) => {
                 *current = None;
+                *lock(&state.text) = Arc::new(text);
                 if cfg!(any(debug_assertions, feature = "profiling")) {
                     log::warn!("VXT Emulator: the saved preset is unreadable ({error}); kept");
                 }
+                return;
             }
-        }
+        };
+        // The same machine state set again, and the preset it already held: nothing to write.
+        let unchanged = self.hub.work.is_same_load()
+            && current.as_ref().is_some_and(|old| same_preset(old, &copy));
+        *current = Some(copy.clone());
         *lock(&state.text) = Arc::new(text);
+        drop(current);
+        if !unchanged {
+            self.hub.arm_preset(copy);
+        }
     }
 
     fn map<F, R>(&self, f: F) -> R
@@ -165,9 +224,188 @@ impl PersistentField<'_, String> for PresetField {
 }
 
 impl Hub {
-    /// Whether a preset apply is still to write the machine. None runs yet, so this is `false`.
-    fn preset_apply_pending(&self) -> bool {
+    /// Whether a preset apply is still to write the machine (or wait for the decision).
+    pub(crate) fn preset_pending(&self) -> bool {
         lock(&self.preset.pending).is_some()
+    }
+
+    /// Arm the apply of `copy`, the preset a host load gave, at the work copy's epoch and the
+    /// current patch inputs. The load mute is held until the apply is decided (see the module
+    /// docs). Replaces any older apply, whose mute drops with it.
+    pub(crate) fn arm_preset(&self, copy: WorkCopy) {
+        let serial = self.preset.serial.fetch_add(1, Ordering::Relaxed) + 1;
+        let pending = Pending {
+            preset: copy,
+            epoch: self.work.epoch(),
+            inputs: self.saved.patch_inputs(),
+            hold: Some((self.hold_load_mute(), Instant::now())),
+            running: None,
+            serial,
+        };
+        *lock(&self.preset.pending) = Some(pending);
+    }
+
+    /// A work copy `copy` is set or restored: an apply not yet sent whose preset it equals ends,
+    /// as the work is back (its mute with it).
+    pub(crate) fn preset_matches_copy(&self, copy: &WorkCopy) {
+        let mut pending = lock(&self.preset.pending);
+        if pending.as_ref().is_some_and(|p| p.running.is_none() && same_preset(&p.preset, copy)) {
+            *pending = None;
+        }
+    }
+
+    /// Re-stamp the pending apply at the work copy's epoch. The host sets `preset` before
+    /// `work-copy` (keys in order), and the copy's own set moves the epoch after the apply was
+    /// armed: that move is part of the same load, not a newer one.
+    pub(crate) fn restamp_pending_preset(&self) {
+        if let Some(p) = lock(&self.preset.pending).as_mut() {
+            p.epoch = self.work.epoch();
+        }
+    }
+
+    /// Drop the apply and its mute without writing anything (a card or package switch).
+    pub(crate) fn cancel_preset(&self) {
+        *lock(&self.preset.pending) = None;
+    }
+
+    /// Keep what a rebuild moved at the current epoch, for an apply to follow (see
+    /// `WorkCopy` rebuild in `work_copy`). Nothing moved, nothing kept.
+    pub(crate) fn note_rebuild_moves(&self, moves: BTreeMap<u16, u16>) {
+        if !moves.is_empty() {
+            *lock(&self.preset.moved) = Some((self.work.epoch(), moves));
+        }
+    }
+
+    /// Drop the apply `serial` (if it is still the pending one), its mute with it.
+    fn drop_preset_if(&self, serial: u64) {
+        let mut pending = lock(&self.preset.pending);
+        if pending.as_ref().is_some_and(|p| p.serial == serial) {
+            *pending = None;
+        }
+    }
+
+    /// End the apply `serial` (if it is still pending) with the flow's `result`: a preset that is
+    /// back logs a change and unmutes; anything else keeps the project's preset as its saved text
+    /// until the user changes something (`frozen`), and unmutes.
+    pub(crate) fn finish_preset(&self, serial: u64, result: &FlowResult) {
+        let state = &self.preset;
+        let mut frozen = lock(&state.frozen);
+        let mut pending = lock(&state.pending);
+        if pending.as_ref().is_none_or(|p| p.serial != serial) {
+            return;
+        }
+        *pending = None;
+        let back = matches!(result, Ok(FlowReply::WorkRestored(_)));
+        if !back {
+            *frozen = Some(self.saved.patch_inputs());
+            if cfg!(any(debug_assertions, feature = "profiling")) {
+                log::warn!("VXT Emulator: the saved preset could not be put back ({result:?})");
+            }
+        }
+        drop(pending);
+        drop(frozen);
+        if back {
+            self.saved.note_change(Change::Other);
+        }
+    }
+
+    /// Take the answer of the preset flow in flight, if it came: its apply (if it still runs) is
+    /// finished with it. An engine replaced since the send answers nothing, so its apply fails.
+    fn collect_preset_answer(&self) {
+        let Some(sent) = *lock(&self.preset.flight) else { return };
+        let answer = if sent == self.generation() {
+            match self.take_flow(Owner::Preset) {
+                Some(answer) => answer,
+                None => return,
+            }
+        } else {
+            Err(DiskError::Internal)
+        };
+        *lock(&self.preset.flight) = None;
+        let running = lock(&self.preset.pending).as_ref().and_then(|p| p.running.map(|_| p.serial));
+        if let Some(serial) = running {
+            self.finish_preset(serial, &answer);
+        }
+    }
+
+    /// Each refresher tick (`now`, and whether the plugin is `parked`): the apply, if one is
+    /// pending. Its mute ends after [`PRESET_MUTE_LIMIT`], parked or not. Otherwise, and only when
+    /// not parked: a pending apply ends when its epoch moved (a clear or a newer load) or a newer
+    /// patch input came before it was sent; the flow's answer is taken; and once the rebuild is
+    /// idle, no host load is starting and the engine is ready, the machine is read and the
+    /// preset written (`RestorePreset`), unless the machine already holds it.
+    pub(crate) fn tend_preset(&self, now: Instant, parked: bool) {
+        {
+            let mut pending = lock(&self.preset.pending);
+            if let Some(p) = pending.as_mut()
+                && p.hold.as_ref().is_some_and(|(_, at)| now.saturating_duration_since(*at) >= PRESET_MUTE_LIMIT)
+            {
+                p.hold = None;
+            }
+        }
+        if parked {
+            return;
+        }
+        self.collect_preset_answer();
+        let (preset, epoch, serial) = {
+            let mut pending = lock(&self.preset.pending);
+            let Some(p) = pending.as_ref() else { return };
+            if self.work.epoch() != p.epoch || (p.running.is_none() && self.saved.patch_inputs() != p.inputs) {
+                *pending = None;
+                return;
+            }
+            if p.running.is_some() {
+                return;
+            }
+            (p.preset.clone(), p.epoch, p.serial)
+        };
+        if !self.rebuild_idle() || self.host_load_starting() || lock(&self.preset.flight).is_some() {
+            return;
+        }
+        let Some(card) = self.engine_card() else { return };
+        if card != CardMode::VSynth {
+            self.drop_preset_if(serial);
+            return;
+        }
+        let Some((answer, generation)) = self.ask_preset() else { return };
+        let read = match answer {
+            Ok(Some(read)) => read,
+            Ok(None) => {
+                self.drop_preset_if(serial);
+                return;
+            }
+            Err(StateError::Busy) => return,
+            Err(e) => {
+                self.finish_preset(serial, &Err(DiskError::Os(e.to_string())));
+                return;
+            }
+        };
+        let moved = lock(&self.preset.moved).as_ref().filter(|(e, _)| *e == epoch).map(|(_, m)| m.clone());
+        if moved.is_none() && machine_holds(&preset, &read) {
+            self.drop_preset_if(serial);
+            return;
+        }
+        let writes = preset_writes(&preset, &read);
+        let moved = moved.unwrap_or_default();
+        #[cfg(test)]
+        lock(&self.preset.sent).push((writes.clone(), moved.clone()));
+        let request = FlowRequest::RestorePreset { copy: Box::new(writes), moved };
+        #[cfg(test)]
+        let sent = {
+            let _ = &request;
+            Some(generation)
+        };
+        #[cfg(not(test))]
+        let sent = self.send_flow(Owner::Preset, Some(generation), None, request);
+        match sent {
+            Some(g) => {
+                *lock(&self.preset.flight) = Some(g);
+                if let Some(p) = lock(&self.preset.pending).as_mut().filter(|p| p.serial == serial) {
+                    p.running = Some(g);
+                }
+            }
+            None => self.finish_preset(serial, &Err(DiskError::Internal)),
+        }
     }
 
     /// Keep `part`, read at the work copy's `epoch` from the engine of `generation`, as the
@@ -176,7 +414,7 @@ impl Hub {
     /// A part an apply has just written, and no patch input has come since (`frozen`), is not
     /// kept either. Returns whether the stored preset changed.
     pub(crate) fn keep_preset(&self, part: &PatchPart, epoch: u64, generation: u64) -> bool {
-        if self.preset_apply_pending()
+        if self.preset_pending()
             || self.engine_card() != Some(CardMode::VSynth)
             || !self.capture_current(epoch, generation)
         {
@@ -269,7 +507,11 @@ mod tests {
 
     use super::*;
     use crate::hub::tests::MISSING;
-    use crate::state::{Change, MachineState, SETTLE};
+    use crate::hub::{Owner, Start};
+    use crate::state::{Change, MachineState, Refresh, SETTLE};
+    use crate::work_copy::WorkCopyField;
+    use vxt_engine::disk::DiskError;
+    use vxt_engine::flow::{FlowReply, WorkRestore};
 
     fn part(current_patch: u16, edit: u8, slots: Vec<(u16, [u8; BODY_LEN])>) -> PatchPart {
         PatchPart {
@@ -286,11 +528,22 @@ mod tests {
         PresetRead { part, boot_slots: Vec::new(), copy: Duration::ZERO }
     }
 
+    /// Wait until the engine start the hub began has released its own load mute (a start with no
+    /// package fails at once and releases it), so that a test sees only the preset's mute.
+    fn settle(hub: &Hub) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while hub.loading() {
+            assert!(Instant::now() < until, "the engine start did not release its mute");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// A hub whose engine runs the V-Synth OS. The engine never boots (its package is missing),
     /// so reads are answered by `stand_in` and the card is what the engine was started with.
     fn vsynth_hub() -> Arc<Hub> {
         let hub = Arc::new(Hub::new());
         hub.ensure_package_and_card(Path::new(MISSING), CardMode::VSynth);
+        settle(&hub);
         hub
     }
 
@@ -399,6 +652,7 @@ mod tests {
         field.set("@@not base64".to_owned());
         assert_eq!(field.map(String::clone), "@@not base64");
         assert!(lock(&hub.preset.current).is_none());
+        assert!(!hub.loading(), "an unreadable preset holds no mute");
     }
 
     /// The text the host gives is the text it reads back, and it decodes to the same preset.
@@ -411,5 +665,251 @@ mod tests {
         field.set(text.clone());
         assert_eq!(field.map(String::clone), text);
         assert_eq!(*lock(&hub.preset.current), Some(copy));
+    }
+
+    fn sent(hub: &Hub) -> Vec<(WorkCopy, BTreeMap<u16, u16>)> {
+        lock(&hub.preset.sent).clone()
+    }
+
+    fn restored() -> FlowReply {
+        FlowReply::WorkRestored(WorkRestore {
+            patches: 0,
+            samples: 0,
+            remapped: 0,
+            failed: Vec::new(),
+            saved: false,
+            save_error: None,
+            restored: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn preset_writes_puts_boot_bodies_back_for_slots_the_preset_does_not_list() {
+        let target = preset_from_part(&part(7, 4, vec![(16, [1; BODY_LEN])]));
+        let machine = PresetRead {
+            part: part(7, 4, vec![(16, [2; BODY_LEN]), (20, [3; BODY_LEN])]),
+            boot_slots: vec![(16, [9; BODY_LEN]), (20, [8; BODY_LEN])],
+            copy: Duration::ZERO,
+        };
+        let writes = preset_writes(&target, &machine);
+        assert_eq!(writes.slots, vec![(16, [1; BODY_LEN]), (20, [8; BODY_LEN])]);
+        assert_eq!(writes.current_patch, 7);
+    }
+
+    #[test]
+    fn a_matching_machine_drops_the_pending_preset_and_its_mute() {
+        let hub = vsynth_hub();
+        let copy = preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])]));
+        hub.arm_preset(copy);
+        assert!(hub.loading(), "muted while the decision is due");
+        answer(&hub, Ok(Some(read(part(7, 4, vec![(16, [5; BODY_LEN])])))));
+        hub.tend_preset(Instant::now(), false);
+        assert!(!hub.preset_pending());
+        assert!(!hub.loading(), "unmuted");
+        assert!(sent(&hub).is_empty(), "nothing is written");
+    }
+
+    #[test]
+    fn a_differing_machine_sends_restore_preset() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])])));
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        hub.tend_preset(Instant::now(), false);
+        let requests = sent(&hub);
+        assert_eq!(requests.len(), 1, "RestorePreset is sent");
+        assert_eq!(requests[0].0.current_patch, 7);
+        assert!(requests[0].1.is_empty());
+        assert!(hub.preset_pending(), "pending until the flow answers");
+        assert!(hub.loading(), "still muted");
+        hub.tend_preset(Instant::now(), false);
+        assert_eq!(sent(&hub).len(), 1, "a running apply is not sent again");
+    }
+
+    #[test]
+    fn a_copy_equal_to_the_preset_unmutes_at_load() {
+        let hub = vsynth_hub();
+        let copy = preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])]));
+        hub.arm_preset(copy.clone());
+        hub.preset_matches_copy(&copy);
+        assert!(!hub.preset_pending());
+        assert!(!hub.loading());
+    }
+
+    #[test]
+    fn a_program_change_during_open_cancels_the_apply() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, Vec::new())));
+        hub.saved.note_change(Change::Patch);
+        hub.tend_preset(Instant::now(), false);
+        assert!(!hub.preset_pending());
+        assert!(!hub.loading());
+        assert!(sent(&hub).is_empty());
+    }
+
+    #[test]
+    fn controllers_and_notes_do_not_cancel_the_apply() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, Vec::new())));
+        hub.saved.note_change(Change::Controller);
+        hub.saved.note_midi(&[0x90, 60, 100]);
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        hub.tend_preset(Instant::now(), false);
+        assert!(hub.preset_pending());
+        assert_eq!(sent(&hub).len(), 1, "the apply still goes ahead");
+    }
+
+    #[test]
+    fn a_failed_apply_keeps_the_projects_preset_until_a_change() {
+        let hub = vsynth_hub();
+        let patch = part(7, 4, vec![(16, [5; BODY_LEN])]);
+        hub.arm_preset(preset_from_part(&patch));
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        hub.tend_preset(Instant::now(), false);
+        hub.plant_flow_answer(Owner::Preset, Err(DiskError::NotVSynth));
+        hub.tend_preset(Instant::now(), false);
+        assert!(!hub.preset_pending());
+        let (epoch, generation) = (hub.work.epoch(), hub.generation());
+        assert!(!hub.keep_preset(&patch, epoch, generation), "no read replaces the saved text");
+        hub.saved.note_change(Change::Edit);
+        assert!(hub.keep_preset(&patch, epoch, generation), "a change lets reads in again");
+        assert_eq!(stored(&hub).current_patch, 7);
+    }
+
+    #[test]
+    fn a_finished_apply_unmutes_and_logs_a_change() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])])));
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        hub.tend_preset(Instant::now(), false);
+        hub.plant_flow_answer(Owner::Preset, Ok(restored()));
+        hub.tend_preset(Instant::now(), false);
+        assert!(!hub.preset_pending());
+        assert!(!hub.loading(), "unmuted once the preset is back");
+        assert_ne!(hub.saved.changes() & Change::Other.bit(), 0, "a change is logged");
+    }
+
+    #[test]
+    fn preset_mute_ends_after_limit_even_when_parked() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, Vec::new())));
+        hub.tend_preset(Instant::now() + Duration::from_secs(9), true);
+        assert!(hub.loading(), "muted within the limit");
+        hub.tend_preset(Instant::now() + PRESET_MUTE_LIMIT, true);
+        assert!(!hub.loading(), "unmuted at the limit, parked or not");
+        assert!(hub.preset_pending(), "the pending stays");
+    }
+
+    #[test]
+    fn preset_is_not_applied_on_a_card_os() {
+        let hub = Arc::new(Hub::new());
+        hub.ensure_package_and_card(Path::new(MISSING), CardMode::Vc1);
+        settle(&hub);
+        hub.arm_preset(preset_from_part(&part(7, 4, Vec::new())));
+        answer(&hub, Ok(Some(read(part(3, 1, Vec::new())))));
+        hub.tend_preset(Instant::now(), false);
+        assert!(!hub.preset_pending());
+        assert!(!hub.loading());
+        assert!(sent(&hub).is_empty());
+    }
+
+    #[test]
+    fn reset_drops_a_pending_preset_and_its_mute() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, Vec::new())));
+        assert!(hub.preset_pending());
+        assert!(hub.reset_to_factory());
+        assert!(!hub.preset_pending());
+        settle(&hub);
+        assert!(!hub.loading());
+    }
+
+    #[test]
+    fn no_capture_is_kept_while_a_preset_is_pending() {
+        let hub = vsynth_hub();
+        let patch = part(9, 3, vec![(16, [5; BODY_LEN])]);
+        let (epoch, generation) = (hub.work.epoch(), hub.generation());
+        hub.arm_preset(preset_from_part(&patch));
+        assert!(!hub.keep_capture(&[1, 2, 3], Some(&patch), epoch, generation));
+        assert!(hub.saved.text().is_empty(), "no delta is kept");
+        let asked = std::cell::Cell::new(false);
+        let refresh = hub.take_delta_from(epoch, generation, || {
+            asked.set(true);
+            Err(StateError::Busy)
+        });
+        assert!(matches!(refresh, Refresh::Busy));
+        assert!(!asked.get(), "the engine is not asked for a capture");
+    }
+
+    #[test]
+    fn the_same_state_set_again_applies_a_different_preset_on_the_running_engine() {
+        let hub = vsynth_hub();
+        let first = part(7, 4, Vec::new());
+        PresetField::new(Arc::clone(&hub)).set(encode_base64(&preset_from_part(&first).encode()));
+        answer(&hub, Ok(Some(read(first))));
+        hub.tend_preset(Instant::now(), false);
+        assert!(!hub.preset_pending(), "the first preset matches the machine");
+
+        hub.work.note_same_load(true);
+        PresetField::new(Arc::clone(&hub)).set(encode_base64(&preset_from_part(&part(9, 4, Vec::new())).encode()));
+        assert!(hub.preset_pending(), "a different preset is applied on the running engine");
+        answer(&hub, Ok(Some(read(part(7, 4, Vec::new())))));
+        hub.tend_preset(Instant::now(), false);
+        let requests = sent(&hub);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0.current_patch, 9);
+        assert!(hub.loading(), "muted until done");
+    }
+
+    /// The host sets the fields in key order (`machine-state`, `preset`, `work-copy`): the apply
+    /// is still pending and muted after the copy, and only a copy that is the preset ends it.
+    #[test]
+    fn the_fields_set_in_key_order_leave_the_apply_pending() {
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(MISSING));
+        let preset = preset_from_part(&part(7, 4, vec![(16, [5; BODY_LEN])]));
+        let other = WorkCopy { current_patch: 9, ..preset.clone() };
+        MachineState::new(Arc::clone(&hub)).set(encode_base64(&[7u8; 32]));
+        settle(&hub);
+        PresetField::new(Arc::clone(&hub)).set(encode_base64(&preset.encode()));
+        WorkCopyField::new(Arc::clone(&hub)).set(encode_base64(&other.encode()));
+        assert!(hub.preset_pending(), "the apply waits for the decision");
+        assert!(hub.loading(), "muted meanwhile");
+        let armed = lock(&hub.preset.pending).as_ref().map(|p| p.epoch);
+        assert_eq!(armed, Some(hub.work.epoch()), "the copy's own epoch move does not drop it");
+
+        WorkCopyField::new(Arc::clone(&hub)).set(encode_base64(&preset.encode()));
+        assert!(!hub.preset_pending(), "a copy that is the preset ends the apply");
+        assert!(!hub.loading());
+    }
+
+    #[test]
+    fn a_card_switch_drops_a_pending_preset() {
+        let hub = vsynth_hub();
+        hub.arm_preset(preset_from_part(&part(7, 4, Vec::new())));
+        hub.work_started(hub.generation(), Start::Host);
+        assert!(hub.preset_pending(), "a host start keeps it");
+        hub.work_started(hub.generation(), Start::Card);
+        assert!(!hub.preset_pending());
+        assert!(!hub.loading());
+    }
+
+    #[test]
+    fn keep_preset_refuses_a_stale_epoch() {
+        let hub = vsynth_hub();
+        let patch = part(7, 4, Vec::new());
+        let (stale, generation) = (hub.work.epoch(), hub.generation());
+        hub.clear_work_copy();
+        assert!(!hub.keep_preset(&patch, stale, generation));
+        assert!(hub.preset.text().is_empty());
+    }
+
+    #[test]
+    fn keep_preset_refuses_a_card_os() {
+        let hub = Arc::new(Hub::new());
+        hub.ensure_package_and_card(Path::new(MISSING), CardMode::Vc1);
+        settle(&hub);
+        let patch = part(7, 4, Vec::new());
+        assert!(!hub.keep_preset(&patch, hub.work.epoch(), hub.generation()));
+        assert!(hub.preset.text().is_empty());
     }
 }
