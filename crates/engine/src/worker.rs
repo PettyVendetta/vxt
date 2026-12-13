@@ -496,7 +496,8 @@ fn boot(config: &Config, shared: &Shared, stop: &AtomicBool, snap: &Path) -> Res
 /// machine's JIT is set up for play, so the file is never opened during play. Nothing is attached
 /// unless the option is on and the JIT compiles on its worker. Errors are silent: the JIT then
 /// compiles as it would without a cache. Other code files of this hash and card are removed when the
-/// file can be written, since their keys no longer match this build.
+/// file can be written, since their keys no longer match this build. The key is bound to this computer
+/// and the firmware, so a copied file is never loaded, and without a machine ID no cache is used.
 fn attach_code_cache(m: &mut Machine, config: &Config, hash: &str) {
     if !config.options.jit_code_cache {
         return;
@@ -506,7 +507,7 @@ fn attach_code_cache(m: &mut Machine, config: &Config, hash: &str) {
         return;
     }
     let block_timing = jit.block_timing();
-    let Ok(key) = sh4_jit::code_cache::code_key(block_timing) else { return };
+    let Some(key) = cache::code_cache_key(block_timing, hash) else { return };
     let path = cache::code_cache_path(&config.cache_dir, hash, config.card, key);
     let code = sh4_jit::code_cache::CodeCache::open(&path, key, block_timing);
     if code.is_writable() {
