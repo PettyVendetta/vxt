@@ -74,7 +74,7 @@ pub(crate) const MIDI_RELAY_NODE_VA: u32 = 0x89C1_D51C;
 /// The relay node's vtable pointer (at `NODE_VTABLE`), checked before anything is changed.
 const MIDI_RELAY_VTABLE: u32 = 0x8982_FB30;
 /// Listener node of the MIDI clock receiver: subscribed while the System clock source is MIDI.
-const CLOCK_RX_NODE_VA: u32 = 0x8997_9BFC;
+pub(crate) const CLOCK_RX_NODE_VA: u32 = 0x8997_9BFC;
 /// The clock receiver node's vtable pointer (at `NODE_VTABLE`).
 const CLOCK_RX_VTABLE: u32 = 0x8982_FA58;
 /// Byte in the clock receiver node: 1 while it is subscribed to `MIDI_PORT_VA`, 0 when not.

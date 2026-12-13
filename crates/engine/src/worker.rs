@@ -1980,7 +1980,7 @@ impl MidiGuard {
 
     /// Before the panel and card inputs: a clock parked for a flow that has ended is released, the host's
     /// clock source is sent again when the park allows it, and the relay goes back to the head while the
-    /// OS runs.
+    /// OS runs and the guest's MIDI ring reads empty.
     fn settle(
         &mut self,
         m: &mut Machine,
@@ -2000,8 +2000,9 @@ impl MidiGuard {
             card.set_clock_source(m, clock_external);
             self.clock_sent = Some(clock_external);
         }
-        if os_active {
-            // A DISK screen may have moved the relay off the head: it goes back first.
+        // A DISK screen may have moved the relay off the head: it goes back first, but only once the
+        // guest's MIDI ring is read empty, so a broadcast still reading its entries is not cut short.
+        if os_active && guest_ring_empty(&m.board.xt_ram) {
             #[cfg(feature = "profiling")]
             if synth_state::keep_midi_relay_first(&mut m.board.xt_ram) {
                 guard_line(shared, "rotate at=loop".into());
@@ -2094,6 +2095,12 @@ impl MidiGuard {
     }
 }
 
+/// Whether the guest's MIDI-in ring holds no unread entry (read == write). A layout that is not known
+/// counts as empty.
+fn guest_ring_empty(ram: &[u8]) -> bool {
+    synth_state::midi_ring(ram).is_none_or(|ring| ring.read == ring.write)
+}
+
 /// The clock source a setup burst sends: the host's, unless a flow has the clock parked, then internal
 /// until the park ends (the resync then sends the host's).
 fn burst_clock(external: bool, park: &ClockPark, flow_busy: bool) -> bool {
@@ -2113,7 +2120,7 @@ fn park_look(m: &Machine, card: &CardSync, flows: &FlowRunner, clock_sent: Optio
         may_park: clock_sent == Some(true) && synth_state::midi_relay_head(&m.board.xt_ram),
         rx_off: synth_state::clock_rx_subscribed(&m.board.xt_ram) == Some(false),
         drained: card.outbox.is_empty()
-            && synth_state::midi_ring(&m.board.xt_ram).is_none_or(|ring| ring.read == ring.write),
+            && guest_ring_empty(&m.board.xt_ram),
     }
 }
 
@@ -3992,6 +3999,25 @@ mod tests {
         guard.park(&mut m, &mut card, &shared, &flows);
         assert!(guard.park.parked, "parked although the receiver is not yet on the port");
         assert_eq!(guard.clock_sent, Some(false), "the internal clock is queued");
+    }
+
+    /// The play loop's rotation of the MIDI-in head waits while the guest's MIDI ring holds entries, and
+    /// runs once it reads empty.
+    #[test]
+    fn the_loop_rotates_the_midi_head_only_once_the_guest_ring_is_read_empty() {
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        let shared = Shared::new(0, 4096);
+        let flows = FlowRunner::new();
+        let mut card = CardSync::new(CardMode::VSynth);
+        let mut guard = MidiGuard::default();
+        let receiver_first = [synth_state::CLOCK_RX_NODE_VA, synth_state::MIDI_RELAY_NODE_VA];
+        m.board.xt_ram = synth_state::midi_ram(&receiver_first);
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 3, true);
+        guard.settle(&mut m, &mut card, &flows, &shared, false, true);
+        assert!(!synth_state::midi_relay_head(&m.board.xt_ram), "entries queued: the head is left alone");
+        synth_state::set_midi_ring(&mut m.board.xt_ram, 4, false);
+        guard.settle(&mut m, &mut card, &flows, &shared, false, true);
+        assert!(synth_state::midi_relay_head(&m.board.xt_ram), "read empty: the relay goes back to the head");
     }
 
     /// Past the drain deadline the receiver is relinked even while a `SysEx` arrives: only the list's shape
