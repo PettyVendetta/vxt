@@ -151,6 +151,10 @@ pub(crate) struct Shared {
     /// The patch-memory copy of a preset read (`StateRequester::request_preset`), handed back after
     /// every read the same way as `state_buffer`.
     pub preset_buffer: Mutex<Option<Vec<u8>>>,
+    /// When the read that took `preset_buffer` gives up (its deadline): while the buffer is out and
+    /// this is still ahead, a read is in flight, and a missing buffer means it is refused. Once it is
+    /// past, the buffer was lost with its read, and a new one is made (see `request_preset`).
+    pub preset_read_until: Mutex<Option<std::time::Instant>>,
     /// Messages handed to `send_midi_raw` that the worker has not yet taken off its channel. Counted
     /// before the send, so it covers messages the worker has not reached yet.
     pub pending_in: AtomicU64,
@@ -248,6 +252,7 @@ impl Shared {
             fill_floor: AtomicUsize::new(0),
             state_buffer: Mutex::new(None),
             preset_buffer: Mutex::new(None),
+            preset_read_until: Mutex::new(None),
             delta_threads: DeltaThreads::default(),
             parked_buffers: Mutex::new(Vec::new()),
             card_status: Mutex::new(CardStatus::default()),

@@ -872,27 +872,50 @@ impl StateRequester {
     /// [`StateError::Failed`] if the engine has stopped, does not reach a chunk boundary within
     /// `timeout`, or the cached boot snapshot cannot be read.
     pub fn request_preset(&self, timeout: Duration) -> Result<Option<PresetRead>, StateError> {
-        // The worker copies into this buffer, which was touched when it was made: the worker never
-        // allocates or first-touches memory for a preset read.
-        let Some(buffer) = spare_lock(&self.shared.preset_buffer).take() else {
-            return Err(StateError::Busy);
+        let now = Instant::now();
+        // The worker copies into a buffer that was touched when it was made, so it never allocates or
+        // first-touches memory for a preset read. A spare that is out is a read in flight: refused at
+        // once while its deadline is ahead. Past it, the buffer was lost with its read (dropped
+        // unanswered, or never returned), and a new one is made here, on the requesting thread.
+        let taken = spare_lock(&self.shared.preset_buffer).take();
+        let buffer = match taken {
+            Some(buffer) => buffer,
+            None => {
+                let in_flight = self.shared.preset_read_until.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|t| now < t);
+                if in_flight {
+                    return Err(StateError::Busy);
+                }
+                preset_spare_buffer()
+            }
         };
+        let deadline = now + timeout;
+        *self.shared.preset_read_until.lock().unwrap_or_else(PoisonError::into_inner) = Some(deadline);
         let (reply, answered) = mpsc::sync_channel(1);
-        let deadline = Instant::now() + timeout;
         self.tx
             .send(StateRequest { reply, buffer, until: deadline, boost: true, kind: RequestKind::Preset })
             .map_err(|_| "the engine has stopped".to_string())?;
-        let reply = answered.recv_timeout(timeout).map_err(|e| match e {
-            mpsc::RecvTimeoutError::Timeout => "the engine did not pause in time".to_string(),
-            mpsc::RecvTimeoutError::Disconnected => "the engine stopped".to_string(),
-        })?;
+        let reply = match answered.recv_timeout(timeout) {
+            Ok(reply) => reply,
+            Err(e) => {
+                // A reply that came as the wait ended gives its buffer back here. One that comes
+                // later is kept by the worker, whose send fails once this slot is gone.
+                if let Ok(late) = answered.try_recv() {
+                    drop(keep_larger(&self.shared.preset_buffer, late.into_buffer()));
+                }
+                return Err(StateError::Failed(match e {
+                    mpsc::RecvTimeoutError::Timeout => "the engine did not pause in time".to_string(),
+                    mpsc::RecvTimeoutError::Disconnected => "the engine stopped".to_string(),
+                }));
+            }
+        };
         let (raw, current_patch, snap, copy) = match reply {
             Reply::Preset { raw, current_patch, snap, copy } => (raw, current_patch, snap, copy),
             Reply::Busy(buffer) => {
                 drop(keep_larger(&self.shared.preset_buffer, buffer));
                 return Err(StateError::Busy);
             }
-            Reply::Captured(_) | Reply::Yielded(_) | Reply::Behind(_) => {
+            other => {
+                drop(keep_larger(&self.shared.preset_buffer, other.into_buffer()));
                 return Err(StateError::Failed("the engine answered a preset request with a capture".into()));
             }
         };
@@ -1656,6 +1679,12 @@ mod tests {
         // The spare the engine start keeps (see `prepare`).
         *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
         let requester = StateRequester::new(tx, shared);
+        let (stop, worker) = serve_presets_on(rx, flow_busy, xt_ram);
+        (requester, stop, worker)
+    }
+
+    /// A worker answering the requests on `rx` until the returned flag is set.
+    fn serve_presets_on(rx: mpsc::Receiver<StateRequest>, flow_busy: bool, xt_ram: Vec<u8>) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
         let stop = Arc::new(AtomicBool::new(false));
         let worker = {
             let stop = Arc::clone(&stop);
@@ -1673,17 +1702,54 @@ mod tests {
                 }
             })
         };
-        (requester, stop, worker)
+        (stop, worker)
     }
 
-    /// With no spare preset buffer (a copy is out already) a preset request is refused at once, and
-    /// nothing is queued: the worker allocates and copies nothing for it.
+    /// With no spare preset buffer and a read in flight (its buffer out, its time not yet over), a
+    /// preset request is refused at once, and nothing is queued: the worker allocates and copies
+    /// nothing for it.
     #[test]
-    fn a_preset_request_without_a_spare_buffer_is_refused_at_once() {
+    fn a_preset_request_while_a_read_is_in_flight_is_refused_at_once() {
         let (tx, rx) = mpsc::channel();
-        let requester = StateRequester::new(tx, Arc::new(Shared::new(0, 4096)));
+        let shared = Arc::new(Shared::new(0, 4096));
+        *shared.preset_read_until.lock().expect("not poisoned") = Some(Instant::now() + Duration::from_secs(3600));
+        let requester = StateRequester::new(tx, shared);
         assert!(matches!(requester.request_preset(Duration::from_secs(5)), Err(StateError::Busy)));
         assert!(rx.try_recv().is_err(), "nothing is queued for the worker");
+    }
+
+    /// A read whose buffer is lost (dropped with its request, never back in the spare) does not stop
+    /// later reads: once its time is over, a new buffer is made on the requesting thread, and the
+    /// worker answers the next read.
+    #[test]
+    fn a_lost_preset_spare_does_not_stop_later_reads() {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new(0, 4096));
+        *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
+        let requester = StateRequester::new(tx, Arc::clone(&shared));
+        assert!(requester.request_preset(Duration::from_millis(5)).is_err(), "the read times out");
+        drop(rx.try_recv().expect("the request is queued"));
+        assert!(spare_lock(&shared.preset_buffer).is_none(), "the spare is lost");
+        std::thread::sleep(Duration::from_millis(20));
+        let (stop, worker) = serve_presets_on(rx, false, vec![0; 0x1000]);
+        assert_eq!(requester.request_preset(Duration::from_secs(5)), Ok(None), "a later read still succeeds");
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("worker");
+    }
+
+    /// A reply the requester does not take (here one that is not a preset copy) gives its buffer
+    /// back to the spare, so the next read has one.
+    #[test]
+    fn an_unexpected_reply_to_a_preset_request_returns_its_buffer() {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new(0, 4096));
+        *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
+        let requester = StateRequester::new(tx, Arc::clone(&shared));
+        let asked = std::thread::spawn(move || requester.request_preset(Duration::from_secs(5)));
+        let request = rx.recv_timeout(Duration::from_secs(5)).expect("the request is queued");
+        assert!(request.reply.try_send(Reply::Behind(request.buffer)).is_ok());
+        assert!(matches!(asked.join().expect("the requester ends"), Err(StateError::Failed(_))));
+        assert!(spare_lock(&shared.preset_buffer).is_some(), "the buffer is back in the spare");
     }
 
     /// A preset request hands the spare buffer itself to the worker, which copies into it: no new
