@@ -831,7 +831,7 @@ pub(crate) fn midi_list_hang_shape(ram: &[u8]) -> bool {
         && ram_byte(ram, clock + CLOCK_RX_SUBSCRIBED) == Some(0)
 }
 
-/// Relink the receiver behind the relay when only the list is the hang's shape, whatever the SysEx byte
+/// Relink the receiver behind the relay when only the list is the hang's shape, whatever the `SysEx` byte
 /// says (the rescue at the drain deadline, which drops nothing). Returns whether it relinked.
 pub(crate) fn rescue_midi_list(ram: &mut [u8]) -> bool {
     midi_list_hang_shape(ram) && relink_clock_receiver(ram).is_some()
