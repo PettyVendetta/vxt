@@ -1716,6 +1716,9 @@ const MIDI_STALL_CYCLES: u64 = CPU_HZ * 3;
 /// Guest time the MIDI-in ring may hold unread entries without the read position moving before
 /// captures are refused (the hang is not yet judged, see `MIDI_STALL_CYCLES`).
 const MIDI_REFUSE_CYCLES: u64 = CPU_HZ / 4;
+/// How long before the ring's last move a clock-source `DT1` may have been pushed and still count: the
+/// `DT1`'s own read can move the ring just before its broadcast hangs.
+const DT1_SLACK_CYCLES: u64 = CPU_HZ / 2;
 /// The longest a `SysEx` being read (its body waiting for the marker) holds off the refusal: past it, a
 /// ring wedged on a truncated `SysEx` is refused too.
 const SYSEX_REFUSE_CYCLES: u64 = CPU_HZ;
@@ -1879,14 +1882,17 @@ impl MidiHangWatch {
             return HangStep::None;
         }
         let since = self.last_read.map_or(now, |(_, at)| at);
-        // The trip is judged first, with the gate open for the whole stall. A clock-source DT1 pushed since
-        // the ring last moved is what the hang leaves queued: without one the same list is a healthy synth
-        // on its internal clock, so nothing trips. The list's shape alone decides (a SysEx byte left set
-        // by the hang does not hold a trip back).
+        // The trip is judged first, with the gate open for the whole stall. It needs all three: the ring
+        // unmoved for the stall time, a clock-source DT1 pushed no more than `DT1_SLACK_CYCLES` before the
+        // last move or after it, and that DT1 unread for the stall time too. Without such a DT1 the same
+        // list is a healthy synth on its internal clock, so nothing trips. The list's shape alone decides
+        // (a SysEx byte left set by the hang does not hold a trip back).
         let open_since = self.gate_open_since.unwrap_or(now);
         let dt1_queued = self
             .clock_dt1_at
-            .is_some_and(|at| at >= moved_at && now.saturating_sub(at) >= MIDI_STALL_CYCLES);
+            .is_some_and(|at| {
+                at.saturating_add(DT1_SLACK_CYCLES) >= moved_at && now.saturating_sub(at) >= MIDI_STALL_CYCLES
+            });
         if gate
             && !self.tripped
             && now.saturating_sub(since) >= MIDI_STALL_CYCLES
@@ -3819,6 +3825,32 @@ mod tests {
         assert_eq!(watch.step(&ram, pushed + MIDI_STALL_CYCLES, true), HangStep::Trip, "3 s unread");
     }
 
+    /// The `DT1`'s own read can move the ring just before its broadcast hangs: a `DT1` pushed up to
+    /// `DT1_SLACK_CYCLES` before the last move counts, so a stall after it trips.
+    #[test]
+    fn a_dt1_read_as_the_last_move_trips_a_later_stall() {
+        let mut watch = MidiHangWatch::default();
+        let first = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&first, 0, true), HangStep::None);
+        watch.clock_dt1_at = Some(0);
+        let moved = midi_watch_ram(true, 1, true);
+        assert_eq!(watch.step(&moved, 1, true), HangStep::None, "the DT1's read moves the ring");
+        assert_eq!(watch.step(&moved, 1 + MIDI_STALL_CYCLES, true), HangStep::Trip, "3 s stall after the read");
+    }
+
+    /// A `DT1` pushed a second before the ring's last move is no cause of the hang: no trip.
+    #[test]
+    fn a_dt1_a_second_before_the_last_move_does_not_trip() {
+        let mut watch = MidiHangWatch::default();
+        let first = midi_watch_ram(true, 0, true);
+        assert_eq!(watch.step(&first, 0, true), HangStep::None);
+        watch.clock_dt1_at = Some(0);
+        let moved = midi_watch_ram(true, 1, true);
+        assert_eq!(watch.step(&moved, CPU_HZ, true), HangStep::None, "the ring moves a second later");
+        assert_eq!(watch.step(&moved, CPU_HZ + MIDI_STALL_CYCLES, true), HangStep::None, "no trip");
+        assert!(!watch.tripped);
+    }
+
     /// A clock `DT1` the ring has since read past is no hang cause: a later stall trips only once a new
     /// `DT1` is pushed after the ring's last move.
     #[test]
@@ -3827,13 +3859,18 @@ mod tests {
         let first = midi_watch_ram(true, 0, true);
         assert_eq!(watch.step(&first, 0, true), HangStep::None);
         watch.clock_dt1_at = Some(1);
+        // The ring moves well after the DT1 (more than the slack): the DT1 was read before that move.
+        let moved_at = 1 + DT1_SLACK_CYCLES + 1;
         let moved = midi_watch_ram(true, 1, true);
-        assert_eq!(watch.step(&moved, 2, true), HangStep::None, "the ring moves");
-        assert_eq!(watch.step(&moved, 2 + MIDI_STALL_CYCLES, true), HangStep::None, "no DT1 since the move");
+        assert_eq!(watch.step(&moved, moved_at, true), HangStep::None, "the ring moves");
+        assert_eq!(watch.step(&moved, moved_at + MIDI_STALL_CYCLES, true), HangStep::None, "no DT1 since the move");
         assert!(!watch.tripped, "not tripped");
-        watch.clock_dt1_at = Some(2 + MIDI_STALL_CYCLES + 1);
-        assert_eq!(watch.step(&moved, 2 + 2 * MIDI_STALL_CYCLES, true), HangStep::None, "the DT1 is not yet 3 s old");
-        assert_eq!(watch.step(&moved, 2 + 2 * MIDI_STALL_CYCLES + 1, true), HangStep::Trip, "a DT1 since the move, 3 s old");
+        watch.clock_dt1_at = Some(moved_at + MIDI_STALL_CYCLES + 1);
+        assert_eq!(
+            watch.step(&moved, moved_at + 2 * MIDI_STALL_CYCLES + 1, true),
+            HangStep::Trip,
+            "a DT1 since the move, 3 s old"
+        );
     }
 
     /// Pumping a clock-source `DT1` into the guest records the cycle it was pushed at.
