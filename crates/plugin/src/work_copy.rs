@@ -752,7 +752,7 @@ impl Hub {
         };
         drop(rebuild);
         // Only a host load's start applies a saved preset: a card, a package or a reset never does
-        // (see the spec's "Other paths").
+        // (they bring their own patches).
         if why != Start::Host {
             self.cancel_preset();
         }
