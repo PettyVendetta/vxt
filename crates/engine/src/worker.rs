@@ -220,7 +220,14 @@ struct RestorePeek {
     rx: mpsc::Receiver<Restored>,
     cancel: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// When the look started (wall time), for the give-up.
+    started: Instant,
+    /// Set once the look was dropped unanswered: how long it ran.
+    gave_up_after: Option<Duration>,
 }
+
+/// Wall time a restore look may run before it is dropped, and the state left as it is.
+const PEEK_GIVE_UP: Duration = Duration::from_secs(10);
 
 impl RestorePeek {
     /// Start the look, unless `m` runs a card OS (no DISK screens the flows know) or the thread
@@ -243,13 +250,19 @@ impl RestorePeek {
                 let _gone = tx.send(peek_copy(&delta, &hash, &snap, &options, &stop));
             })
             .ok()?;
-        Some(Self { rx, cancel, handle: Some(handle) })
+        Some(Self { rx, cancel, handle: Some(handle), started: Instant::now(), gave_up_after: None })
     }
 
-    /// Where the OS was found, once the look has ended.
-    fn poll(&mut self) -> Option<Restored> {
+    /// Where the OS was found, once the look has ended. A look still unanswered after `PEEK_GIVE_UP`
+    /// is cancelled and counts as `Elsewhere`.
+    fn poll_at(&mut self, now: Instant) -> Option<Restored> {
         let restored = match self.rx.try_recv() {
             Ok(restored) => restored,
+            Err(mpsc::TryRecvError::Empty) if now.saturating_duration_since(self.started) >= PEEK_GIVE_UP => {
+                self.cancel.store(true, Ordering::Relaxed);
+                self.gave_up_after = Some(now.saturating_duration_since(self.started));
+                Restored::Elsewhere
+            }
             Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => Restored::Elsewhere,
         };
@@ -257,6 +270,10 @@ impl RestorePeek {
             let _ = handle.join();
         }
         Some(restored)
+    }
+
+    fn poll(&mut self) -> Option<Restored> {
+        self.poll_at(Instant::now())
     }
 }
 
@@ -979,6 +996,10 @@ fn play(
     while !stop.load(Ordering::Relaxed) {
         // A state saved on a DISK screen: back to PATCH PLAY first, under the load mute.
         if let Some(restored) = peek.as_mut().and_then(RestorePeek::poll) {
+            #[cfg(feature = "profiling")]
+            if let Some(after) = peek.as_ref().and_then(|p| p.gave_up_after) {
+                guard_line(shared, format!("peek gave up after_ms={}", after.as_millis()));
+            }
             peek = None;
             if restored != Restored::Elsewhere {
                 flows.submit_leave_restored(restored);
@@ -3573,5 +3594,24 @@ mod tests {
         for ch in 0..16u8 {
             assert!(card.outbox.contains(&[0xB0 | ch, 123, 0]), "CC 123 on channel {ch}");
         }
+    }
+
+    /// A look that has not answered in ten seconds of wall time is dropped, and the state is left as
+    /// it is (as an unreadable one would be).
+    #[test]
+    fn the_restore_peek_gives_up_after_ten_seconds() {
+        let (tx, rx) = mpsc::channel::<Restored>();
+        let t0 = Instant::now();
+        let mut peek = RestorePeek {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            handle: None,
+            started: t0,
+            gave_up_after: None,
+        };
+        assert_eq!(peek.poll_at(t0 + Duration::from_secs(9)), None);
+        assert_eq!(peek.poll_at(t0 + Duration::from_secs(10)), Some(Restored::Elsewhere));
+        assert_eq!(peek.gave_up_after, Some(Duration::from_secs(10)));
+        drop(tx);
     }
 }
