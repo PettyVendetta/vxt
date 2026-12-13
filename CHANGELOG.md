@@ -6,36 +6,37 @@ Each release's notes. The section of a version also goes into its GitHub release
 
 ### New
 
-- Your own samples. SETUP → SOUNDS → LOAD SAMPLES… takes WAV and AIFF files (mono or stereo, 16 or 24 bit, 44.1 or 48 kHz, several at once) and imports them through the synth's own Disk screens, into the project the synth has open. The tab shows the numbers and names they got. They are saved with your DAW project; SAVE TO DISK also writes them to the synth's disk. The oscillator's wave picker lists them, with the samples a project or the synth's own sampling brought in.
-- Presets. SAVE PRESET… writes the current patch and the samples it plays to a folder (`Name.prj/Patch/001 Name.p00` and `Name.prj/Wave/…`). LOAD PRESET… loads such a `.p00` into the patch number you choose and brings its samples along at free sample numbers, so your other samples stay where they are.
-- Projects. SAVE PROJECT… writes all 512 patches and the samples to a `.prj` folder; LOAD PROJECT… loads one back, replacing the patches and samples in the synth (it asks first).
-- A PC card. NEW CARD… makes a card image file on your computer (128 MB to 2 GB, 256 MB by default), CHOOSE… inserts an existing one, EJECT takes it out. The synth sees it as a CompactFlash card in its PC card slot, so its own Disk screens can save and load projects on it. The DAW project remembers where the file is, not what is on it: keep the card file with your project.
-- RESET TO FACTORY… returns an instance to the package's own disk and patches. The card file is kept.
-- SETUP is split into GENERAL, SOUNDS, DISPLAY and ENGINE tabs, and remembers the last one.
-- New instances start with your settings. The window size of each skin, the skin, the backlight, BUFFER and DAW sync you set last are kept on your computer and used by every new instance. A DAW project still opens with the values saved in it.
-- Your work survives an emulator update. The DAW project now also keeps a copy of your patches: the patch you are playing with its unsaved edits, every user patch you changed, and the original files of the samples you loaded. When the saved synth state can't be used (it was saved by another emulator version, or for another OS package), the instance starts fresh and then rebuilds that work on its own, and SETUP says what came back. If something can't come back, the copy stays in the project as it was, so nothing is lost by opening it. Samples that came from the synth's own Disk screens or a PC card are copied from the synth's internal disk once saved there; SOUNDS lists the rest as "not in the saved copy".
+- Load your own WAV and AIFF samples from SETUP → SOUNDS; they are saved with the DAW project and listed in the oscillator's wave picker.
+- SAVE PRESET and LOAD PRESET write and read a patch with its samples as a `.p00` in a `.prj` folder.
+- SAVE PROJECT and LOAD PROJECT write and read all 512 patches with the samples as a `.prj` folder.
+- A PC card: a card image file on your computer that the synth's own Disk screens use as a CompactFlash card.
+- RESET TO FACTORY returns an instance to the OS package's own disk and patches.
+- SETUP is split into GENERAL, SOUNDS, DISPLAY and ENGINE tabs.
+- New instances start with the window size, skin, backlight, BUFFER and DAW sync you set last.
+- The DAW project keeps a copy of your patches and samples and rebuilds them when its saved synth state can't be used after an emulator or OS package change.
 
 ### Changed
 
-- The PATCHES row (LOAD .SYX, LOAD .P00) is gone from SETUP → SOUNDS. LOAD PRESET… and LOAD PROJECT… load `.p00` files.
-- The output is silent while samples, a preset or a project load.
-- Opening SETUP closes the other panels open over the synth.
-- BUFFER's default is LOWEST, where it was NORMAL: about 23 ms instead of 93 ms, plus the converter at host rates other than 44.1 kHz. With host buffers larger than 128 frames LOWEST keeps about 17 ms more than one buffer, so a moment when the synth falls behind doesn't drop out: about 31 ms at 512 frames. A slow or busy computer may need LOW or NORMAL. A BUFFER you set before, or one saved in a project, is kept.
-- Release builds no longer write a `perf.log` or print diagnostics.
-- At host rates other than 44.1 kHz, converting the synth's 44.1 kHz audio adds 4.4 ms, where it added 15.7 ms at 48 and 96 kHz and 8.7 ms at 88.2 kHz. The new converter stays flat to 20 kHz, with images below -90 dB, and costs about ten times the CPU of the old one: about 2% of one core per instance at 48 kHz, 7% at 192 kHz.
+- Compiled code is kept in the cache folder, so later starts sound about 2 s sooner without warm-up dropouts.
+- BUFFER defaults to LOWEST: about 23 ms, or 31 ms with 512-frame host buffers.
+- Converting to host rates other than 44.1 kHz adds 4.4 ms instead of up to 15.7 ms.
+- The output is muted while samples, a preset or a project load.
+- Opening SETUP closes the other open panels.
+- `.p00` files load through LOAD PRESET and LOAD PROJECT; the PATCHES row is gone.
+- Release builds no longer write a log or print diagnostics.
 
 ### Fixed
 
-- User samples play. The synth used to stop when a patch played one.
-- `.p00` patches load as the synth saved them. Before, they could play wrong or almost silent.
-- An instance saved while samples were imported or a project loaded no longer comes back silent. Such a save now waits for the load to end, and an instance already saved that way goes back to the patch screen when it opens.
-- A DAW project or preset saved right after you choose a patch reopens on that patch. Before, the save could hold the patch from up to 30 seconds earlier, so a preset made on 008 could open on 006. The plugin now takes its state about a second after a change, never while you play (a held note, the running transport, a note in the last two seconds), and gives way at once to a note or a knob that comes while it takes it, so saving can't cause a dropout. Taking the state pauses the synth for a moment, so the plugin first queues enough audio to play on through that pause: at the larger BUFFER settings it has enough already, at LOWEST it gets up to 100 ms further ahead (about 20 ms once it has seen how long its pauses take). This holds at any block size the host sends. A note played in that moment can sound that much later, but nothing cuts out. On a computer too busy to keep up, a save that gave way tries again a second later, and waits longer each time it can't finish, never more than 30 s, so the saved state doesn't fall behind for long. A synth that still sounds without being played (a release tail, a patch that is never quite silent) no longer keeps the change from being saved.
-- Notes sound at the latency the plugin reports. Before, each dropout added the audio it lacked to the latency, with no limit, and that came off only 6 ms every 15 s: the dropouts while the synth warms up after loading usually added up to 50 ms on top of the BUFFER setting for the first two minutes, on a busy computer we measured notes half a second late, any later dropout added up to 30 ms for over a minute, and at host rates other than 44.1 kHz the plugin reported 11 ms less than notes took. Warm-up dropouts no longer add latency, a later dropout's extra margin is gone within a few seconds (only dropouts that keep coming keep it longer), and the reported latency includes the sample-rate converter. While the latency is above the setting, the LATENCY readout shows the higher value. Measured at 48 kHz on a busy computer, notes now sound within 4 ms of the reported latency at every BUFFER setting: 30 ms at LOWEST, 54 ms at LOW, 100 ms at NORMAL.
-- Loading samples, presets and projects, and the synth's own panel, keep working while the computer can't keep up with the audio. Before, while the audio was dropping out the plugin didn't pass on screen taps or knob moves and didn't run disk operations, so a load could fail with "the synth's disk or card stayed busy for 10 s" (seen with two instances loading at once on a busy machine).
+- Patches that play user samples no longer stop the synth.
+- `.p00` patches load as the synth saved them.
+- An instance saved during a sample, preset or project load no longer reopens silent.
+- A DAW project saved after a patch change reopens on that patch, and saving never causes a dropout.
+- Notes sound at the latency the plugin reports, also after dropouts and at host rates other than 44.1 kHz.
+- Loads and the synth's panel keep working while the computer can't keep up with the audio.
 
 ### Limits
 
-- The internal disk has 18.7 MB free on a fresh instance. Sizes are counted as the synth's Disk screens count them, so the plugin and the synth show the same numbers.
+- The internal disk has 18.7 MB free on a fresh instance.
 - A PC card holds 128 MB to 2 GB (256 MB by default).
-- Sample memory is 22.9 MB whatever the disk size: 272.7 s of mono audio at 44.1 kHz, about half that in stereo.
-- A load that doesn't fit (disk full, sample memory full, no free sample numbers, a file the synth can't read) stops with an error message on the SOUNDS tab and changes nothing.
+- Sample memory is 22.9 MB: 272.7 s of mono audio at 44.1 kHz.
+- A load that doesn't fit stops with an error on the SOUNDS tab and changes nothing.
