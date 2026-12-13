@@ -68,12 +68,12 @@ pub fn code_cache_path(cache_dir: &Path, hash: &str, card: CardMode, key: CodeKe
 }
 
 /// The key of this build's JIT code file for a package hash, bound to this computer and the firmware
-/// (see [`CodeKey::bound_to`]). `None` when the computer has no machine ID or the code generator cannot
-/// be set up.
+/// (see [`CodeKey::bound_to`]). `None` when the computer has no machine binding (see
+/// [`crate::machine_id::machine_binding`]) or the code generator cannot be set up.
 #[must_use]
-pub fn code_cache_key(block_timing: bool, hash: &str) -> Option<CodeKey> {
+pub fn code_cache_key(block_timing: bool, hash: &str, cache_dir: &Path) -> Option<CodeKey> {
     let key = sh4_jit::code_cache::code_key(block_timing).ok()?;
-    let machine = crate::machine_id::machine_binding()?;
+    let machine = crate::machine_id::machine_binding(cache_dir)?;
     Some(key.bound_to(&[hash.as_bytes(), &machine]))
 }
 
@@ -143,9 +143,14 @@ pub fn remove_stale_code_caches(cache_dir: &Path, hash: &str, card: CardMode, ke
     }
 }
 
-/// The key that seals the boot snapshot of a package hash, see [`save_snapshot`].
-fn snapshot_key(hash: &str) -> io::Result<[u8; 32]> {
-    cache_key(KeyPurpose::Snapshot, hash).ok_or_else(|| io::Error::other("no cache key on this computer"))
+/// The key that seals the boot snapshot of a package hash in `cache_dir`, see [`write_sealed`].
+fn snapshot_key(hash: &str, cache_dir: &Path) -> io::Result<[u8; 32]> {
+    cache_key(KeyPurpose::Snapshot, hash, cache_dir).ok_or_else(|| io::Error::other("no cache key on this computer"))
+}
+
+/// The folder of a snapshot file: the cache folder its key is bound to.
+fn snapshot_dir(path: &Path) -> &Path {
+    path.parent().unwrap_or_else(|| Path::new(""))
 }
 
 /// Counts the temp files this process has made, so two writers never share a temp name.
@@ -155,7 +160,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// `target` through a temp file of its own (`<target>.<pid>-<n>.tmp`) that is then renamed onto it. A
 /// failed write removes its temp file.
 fn write_sealed(target: &Path, hash: &str, plain: Vec<u8>) -> io::Result<()> {
-    let key = snapshot_key(hash)?;
+    let key = snapshot_key(hash, snapshot_dir(target))?;
     let context = target.file_name().and_then(|name| name.to_str()).unwrap_or_default().as_bytes();
     let sealed = sealed::seal(&key, context, plain)?;
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -223,7 +228,7 @@ pub fn snapshot_payload(path: &Path, hash: &str) -> io::Result<Vec<u8>> {
 
 /// The plain snapshot file bytes of a sealed snapshot at `path`.
 fn open_snapshot(path: &Path, hash: &str) -> io::Result<Vec<u8>> {
-    let key = snapshot_key(hash)?;
+    let key = snapshot_key(hash, snapshot_dir(path))?;
     let context = path.file_name().and_then(|name| name.to_str()).unwrap_or_default().as_bytes();
     sealed::open(&key, context, fs::read(path)?)
 }

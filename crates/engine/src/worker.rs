@@ -557,8 +557,11 @@ fn attach_code_cache(m: &mut Machine, config: &Config, hash: &str) {
         return;
     }
     let block_timing = jit.block_timing();
-    let Some(key) = cache::code_cache_key(block_timing, hash) else { return };
-    let Some(mac) = crate::machine_id::cache_key(crate::machine_id::KeyPurpose::CodeCache, hash) else { return };
+    let Some(key) = cache::code_cache_key(block_timing, hash, &config.cache_dir) else { return };
+    let Some(mac) = crate::machine_id::cache_key(crate::machine_id::KeyPurpose::CodeCache, hash, &config.cache_dir)
+    else {
+        return;
+    };
     let path = cache::code_cache_path(&config.cache_dir, hash, config.card, key);
     let code = sh4_jit::code_cache::CodeCache::open(&path, key, block_timing, sh4_jit::code_cache::MacKey(mac));
     if code.is_writable() {
