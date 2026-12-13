@@ -822,6 +822,13 @@ impl StateRequester {
         Self { tx, shared }
     }
 
+    /// The MIDI clock guard's lines the worker kept since the last take (profiling builds only).
+    #[cfg(feature = "profiling")]
+    pub fn take_guard_lines(&self) -> Vec<String> {
+        let mut lines = self.shared.guard_lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *lines)
+    }
+
     /// The delta of the engine's current state against its cached boot snapshot. The whole call,
     /// the worker's pause and the delta computation included, is bounded by `timeout`.
     ///

@@ -177,6 +177,9 @@ pub(crate) struct Shared {
     /// The V-Synth OS's MIDI task is hung (see `synth_state::midi_hang_shape`): a state capture is
     /// answered busy until the worker has seen its MIDI-in ring move again.
     pub midi_hung: AtomicBool,
+    /// Lines for perf.log about the MIDI clock guard, oldest first (profiling builds only).
+    #[cfg(feature = "profiling")]
+    pub guard_lines: Mutex<Vec<String>>,
     /// The `vxt-delta` threads of state requests, joined when the engine handle is dropped.
     pub delta_threads: DeltaThreads,
     /// Payload buffers the worker had no helper thread to free on (the engine was stopping): kept
@@ -239,6 +242,8 @@ impl Shared {
             flow_results: Mutex::new(VecDeque::new()),
             flow_busy: AtomicBool::new(false),
             midi_hung: AtomicBool::new(false),
+            #[cfg(feature = "profiling")]
+            guard_lines: Mutex::new(Vec::new()),
             fill_setting: AtomicUsize::new(fill),
             fill_live: AtomicUsize::new(fill),
             fill_boost: AtomicUsize::new(0),

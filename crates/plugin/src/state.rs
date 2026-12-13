@@ -1240,6 +1240,12 @@ impl Hub {
         self.saved.refresh_ended(outcome, taken, now);
         #[cfg(feature = "profiling")]
         {
+            // The MIDI clock guard's lines, kept by the worker (see `StateRequester::take_guard_lines`).
+            if let Some((requester, _)) = self.ready_requester() {
+                for line in requester.take_guard_lines() {
+                    crate::perf::note_line(format!("t={:.3} midi-guard {line}", wall_secs()));
+                }
+            }
             let faults = after.minor_faults.saturating_sub(before.minor_faults);
             let major = after.major_faults.saturating_sub(before.major_faults);
             let rss_grow = after.peak_rss_bytes.saturating_sub(before.peak_rss_bytes);

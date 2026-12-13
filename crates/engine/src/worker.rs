@@ -41,6 +41,9 @@ const PATCH_SETTLE_CYCLES: u64 = CPU_HZ / 10;
 const CARD_REFRESH_CYCLES: u64 = CPU_HZ * 3 / 2;
 /// How long a queued flow waits for the clock source to be parked before it starts anyway.
 const PARK_TIMEOUT_CYCLES: u64 = CPU_HZ * 2;
+/// Most guard lines kept between two takes (profiling builds only).
+#[cfg(feature = "profiling")]
+const GUARD_LINES: usize = 32;
 /// Sleep when the ring is full.
 const IDLE_SLEEP: Duration = Duration::from_micros(500);
 /// The longest the worker produces audio without a pass of its main loop, which takes the panel's
@@ -1002,6 +1005,8 @@ fn play(
         if clock_parked && !flows.is_busy() {
             clock_parked = false;
             park_since = None;
+            #[cfg(feature = "profiling")]
+            guard_line(shared, "unpark".into());
         }
         if !(clock_parked && flows.is_busy()) && clock_sent.is_some_and(|sent| sent != clock_external) {
             card.set_clock_source(m, clock_external);
@@ -1009,6 +1014,11 @@ fn play(
         }
         if os_active {
             // A DISK screen may have moved the relay off the head: it goes back first.
+            #[cfg(feature = "profiling")]
+            if synth_state::keep_midi_relay_first(&mut m.board.xt_ram) {
+                guard_line(shared, "rotate at=loop".into());
+            }
+            #[cfg(not(feature = "profiling"))]
             synth_state::keep_midi_relay_first(&mut m.board.xt_ram);
         }
         // The MIDI clock hang watch, judged only while the OS is settled and no flow, load or card work
@@ -1027,15 +1037,34 @@ fn play(
                 // Captures are refused from here on. The relay is the head once the list is relinked
                 // behind it, so the receiver's removal by the clock DT1 below is safe.
                 shared.midi_hung.store(true, Ordering::Release);
-                if synth_state::rescue_midi_hang(&mut m.board.xt_ram) {
+                #[cfg(feature = "profiling")]
+                {
+                    hang_watch.tripped_at = m.cycles;
+                    let since = hang_watch.last_read.map_or(m.cycles, |(_, at)| at);
+                    let (read, write) = synth_state::midi_ring(&m.board.xt_ram).map_or((0, 0), |r| (r.read, r.write));
+                    let stall_ms = (m.cycles - since) * 1000 / CPU_HZ;
+                    guard_line(shared, format!("trip stall_ms={stall_ms} read={read:x} write={write:x}"));
+                }
+                let rescued = synth_state::rescue_midi_hang(&mut m.board.xt_ram);
+                #[cfg(feature = "profiling")]
+                guard_line(shared, String::from(if rescued { "rescue relinked" } else { "rescue skipped" }));
+                if rescued {
                     hang_watch.rescued_at = Some(m.cycles);
                     card.set_clock_source(m, clock_external);
                     clock_sent = Some(clock_external);
                 }
             }
-            HangStep::Recovered => shared.midi_hung.store(false, Ordering::Release),
+            HangStep::Recovered => {
+                shared.midi_hung.store(false, Ordering::Release);
+                #[cfg(feature = "profiling")]
+                guard_line(shared, format!("recovered after_ms={}", (m.cycles - hang_watch.tripped_at) * 1000 / CPU_HZ));
+            }
             // A rescue that did not help leaves the machine hung: no capture, and no second rescue.
-            HangStep::None | HangStep::RescueFailed => {}
+            HangStep::RescueFailed => {
+                #[cfg(feature = "profiling")]
+                guard_line(shared, "rescue failed".into());
+            }
+            HangStep::None => {}
         }
         let hd_on = shared.hd_enabled.load(Ordering::Relaxed);
         if hd_on != synth_sync.was_hd {
@@ -1115,6 +1144,8 @@ fn play(
             clock_sent = Some(false);
             clock_parked = true;
             park_since = Some(m.cycles);
+            #[cfg(feature = "profiling")]
+            guard_line(shared, "park".into());
         }
         let park_ready = !clock_parked
             || flows.is_running()
@@ -1562,6 +1593,11 @@ impl CardSync {
             if is_clock_source_message(&msg) {
                 // The relay goes back to the head first, so the receiver's removal cannot strand a
                 // broadcast (see `synth_state::keep_midi_relay_first`).
+                #[cfg(feature = "profiling")]
+                if synth_state::keep_midi_relay_first(&mut m.board.xt_ram) {
+                    guard_line(shared, "rotate at=pump".into());
+                }
+                #[cfg(not(feature = "profiling"))]
                 synth_state::keep_midi_relay_first(&mut m.board.xt_ram);
             }
             m.board.soc.serial_rx_push(1, &msg);
@@ -1699,6 +1735,9 @@ struct MidiHangWatch {
     rescued_at: Option<u64>,
     /// A rescue did not get the ring moving: stays hung, no further rescue.
     failed: bool,
+    /// The cycle of the trip, for the recovery's log line (profiling builds only).
+    #[cfg(feature = "profiling")]
+    tripped_at: u64,
 }
 
 /// What the watch saw at one check (see [`MidiHangWatch::step`]).
@@ -1740,11 +1779,26 @@ impl MidiHangWatch {
             self.tripped = true;
             return HangStep::Trip;
         }
-        if self.tripped && !self.failed && let Some(at) = self.rescued_at && now.saturating_sub(at) >= MIDI_STALL_CYCLES {
+        if self.tripped
+            && !self.failed
+            && let Some(at) = self.rescued_at
+            && now.saturating_sub(at) >= MIDI_STALL_CYCLES
+        {
             self.failed = true;
             return HangStep::RescueFailed;
         }
         HangStep::None
+    }
+}
+
+/// Keep a line about the MIDI clock guard for perf.log (profiling builds only). Lines past
+/// `GUARD_LINES` are dropped until the next take (`StateRequester::take_guard_lines`).
+#[cfg(feature = "profiling")]
+fn guard_line(shared: &Shared, line: String) {
+    if let Ok(mut lines) = shared.guard_lines.lock()
+        && lines.len() < GUARD_LINES
+    {
+        lines.push(line);
     }
 }
 
@@ -3121,5 +3175,21 @@ mod tests {
         watch.rescued_at = Some(MIDI_STALL_CYCLES);
         assert_eq!(watch.step(&ram, 2 * MIDI_STALL_CYCLES, true), HangStep::RescueFailed);
         assert_eq!(watch.step(&ram, 3 * MIDI_STALL_CYCLES, true), HangStep::None);
+    }
+
+    /// Guard lines reach the requester in order, at most `GUARD_LINES` of them, and are taken once.
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn guard_lines_keep_the_first_ones_and_are_taken_once() {
+        let shared = Arc::new(Shared::new(0, 4096));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let requester = crate::state::StateRequester::new(tx, Arc::clone(&shared));
+        for i in 0..GUARD_LINES + 5 {
+            guard_line(&shared, format!("line {i}"));
+        }
+        let taken = requester.take_guard_lines();
+        assert_eq!(taken.len(), GUARD_LINES);
+        assert_eq!(taken.first().map(String::as_str), Some("line 0"));
+        assert!(requester.take_guard_lines().is_empty());
     }
 }
