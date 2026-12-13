@@ -104,11 +104,13 @@ pub fn floor_frames(max_block: usize, host_rate: f64) -> usize {
     block + PULL_FRAMES + CHUNK_MARGIN
 }
 
-/// The least fill, in engine frames, for a host block of `max_block` frames at `host_rate`: what
-/// one callback takes (see `floor_frames`) plus `STALL_MARGIN` for a late engine thread.
+/// The least fill, in engine frames, for a host block of `max_block` frames at `host_rate`: at
+/// least what the guessed block takes (`FIRST_BLOCK_GUESS`, so tiny first blocks do not leave too
+/// little), and what the real block takes plus `STALL_MARGIN` for a late engine thread.
 #[must_use]
 pub fn fill_floor(max_block: usize, host_rate: f64) -> usize {
-    floor_frames(max_block, host_rate) + STALL_MARGIN
+    floor_frames(max_block.max(FIRST_BLOCK_GUESS), host_rate)
+        .max(floor_frames(max_block, host_rate) + STALL_MARGIN)
 }
 
 /// The setting the hub and the engine are running with. Atomics only, so the audio thread reads it.
@@ -266,18 +268,20 @@ impl VxtEmulator {
     /// `process` if a larger block arrives (see `apply_buffer`). A restart keeps the largest block
     /// already seen (clamped to the new `max_block`): the latency change that raised the floor makes a
     /// CLAP host restart the plugin, and starting again from the guess would report the low latency,
-    /// then the high one on the next big block, and restart again, in a loop (issue #4).
+    /// then the high one on the next big block, and restart again, in a loop (issue #4). Before any
+    /// block, the floor is the guess's `floor_frames` with no stall margin; once a block is seen, it
+    /// is `fill_floor` of the largest block, the value `note_block` sets, so a restart reports
+    /// nothing new.
     pub(crate) fn start_floor(&mut self, max_block: usize) {
         self.max_block = max_block;
         self.block_since_init = false;
         self.largest_block = self.largest_block.min(max_block);
-        let block = if self.largest_block == 0 {
-            max_block.min(FIRST_BLOCK_GUESS)
+        let floor = if self.largest_block == 0 {
+            floor_frames(max_block.min(FIRST_BLOCK_GUESS), self.sample_rate)
         } else {
-            // The floor `note_block` set for this block, so the same block reports nothing new.
-            self.largest_block.max(FIRST_BLOCK_GUESS)
+            fill_floor(self.largest_block, self.sample_rate)
         };
-        self.hub.set_fill_floor(fill_floor(block, self.sample_rate));
+        self.hub.set_fill_floor(floor);
     }
 
     /// The most engine frames one callback takes from the ring, for a state capture to keep queued
@@ -304,8 +308,7 @@ impl VxtEmulator {
         self.block_since_init = true;
         if block > self.largest_block {
             self.largest_block = block;
-            self.hub
-                .set_fill_floor(fill_floor(block.max(FIRST_BLOCK_GUESS), self.sample_rate));
+            self.hub.set_fill_floor(fill_floor(block, self.sample_rate));
         }
     }
 
@@ -488,12 +491,32 @@ mod tests {
         plugin.sample_rate = 22_050.0;
         plugin.hub.set_buffer(Buffer::Lowest);
         plugin.start_floor(8192);
-        assert_eq!(plugin.hub.fill_frames(), Buffer::Lowest.frames().max(fill_floor(FIRST_BLOCK_GUESS, 22_050.0)));
+        assert_eq!(plugin.hub.fill_frames(), Buffer::Lowest.frames().max(floor_frames(FIRST_BLOCK_GUESS, 22_050.0)));
         let mut small = VxtEmulator::default();
         small.sample_rate = 22_050.0;
         small.hub.set_buffer(Buffer::Lowest);
         small.start_floor(128);
-        assert_eq!(small.hub.fill_frames(), Buffer::Lowest.frames().max(fill_floor(128, 22_050.0)));
+        assert_eq!(small.hub.fill_frames(), Buffer::Lowest.frames().max(floor_frames(128, 22_050.0)));
+    }
+
+    /// 128-frame blocks at 48 kHz keep Lowest's 1024 engine frames, before and after a block; a
+    /// 512-frame block raises it to its own floor and a restart keeps that.
+    #[test]
+    fn small_blocks_keep_the_lowest_latency() {
+        let mut plugin = VxtEmulator::default();
+        plugin.sample_rate = 48_000.0;
+        plugin.hub.set_buffer(Buffer::Lowest);
+        plugin.start_floor(4096);
+        assert_eq!(plugin.hub.fill_frames(), 1024, "no block yet: Lowest");
+        plugin.note_block(128);
+        assert_eq!(plugin.hub.fill_frames(), 1024, "128-frame blocks: Lowest");
+        plugin.start_floor(4096);
+        assert_eq!(plugin.hub.fill_frames(), 1024, "a restart after 128-frame blocks: Lowest");
+        plugin.note_block(512);
+        assert_eq!(plugin.hub.fill_frames(), fill_floor(512, 48_000.0));
+        assert_eq!(plugin.hub.fill_frames(), 1367);
+        plugin.start_floor(4096);
+        assert_eq!(plugin.hub.fill_frames(), 1367, "a restart keeps the 512-frame floor");
     }
 
     #[test]
