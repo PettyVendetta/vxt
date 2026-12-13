@@ -93,7 +93,7 @@ const RING_READ: u32 = 0x1C;
 const RING_WRITE: u32 = 0x20;
 const RING_SYSEX: u32 = 0x30;
 /// The ring's fixed bounds in OS 2.02 (8 KiB of entries), checked as a layout guard.
-const MIDI_RING_START_VA: u32 = 0x8988_126C;
+pub(crate) const MIDI_RING_START_VA: u32 = 0x8988_126C;
 const MIDI_RING_END_VA: u32 = 0x8988_326C;
 
 pub const OSC_TYPES: &[&str] = &["Analog", "PCM", "Ext In"];
@@ -794,8 +794,89 @@ pub(crate) fn midi_hang_shape(ram: &[u8]) -> bool {
     midi_list_hang_shape(ram) && midi_ring(ram).is_some_and(|ring| !ring.sysex)
 }
 
+/// Where a clock-source `DT1` stands in the MIDI-in ring, judged against the ring's read position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClockDt1 {
+    /// Not written into the ring since the push.
+    Unwritten,
+    /// Written, and the read position is before its first body entry.
+    Unread,
+    /// The read position is on one of its four body entries.
+    AtRead,
+    /// The read position is past its last body entry.
+    Passed,
+}
+
+/// The ring address `by` bytes on from `va`, wrapping at the ring's end.
+fn ring_at(va: u32, by: u32) -> u32 {
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    MIDI_RING_START_VA + (va - MIDI_RING_START_VA + by) % len
+}
+
+/// Whether the clock-source DT1 header (`PREFIX`, the clock-source address included) starts at entry `va`.
+fn starts_clock_dt1(ram: &[u8], va: u32) -> bool {
+    /// Header and clock-source address of the DT1 as the ring holds it, from its first entry.
+    const PREFIX: [u8; 10] = [0xF0, 0x41, 0x10, 0x00, 0x53, 0x12, 0x02, 0x00, 0x00, 0x08];
+    PREFIX.iter().enumerate().all(|(i, &b)| ram_byte(ram, ring_at(va, i as u32)) == Some(b))
+}
+
+/// The entries from `first` on, `entries` of them in ring order, that start a clock-source DT1.
+fn clock_dt1_starts(ram: &[u8], first: u32, entries: u32) -> Vec<u32> {
+    (0..entries).map(|k| ring_at(first, 4 * k)).filter(|&va| starts_clock_dt1(ram, va)).collect()
+}
+
+/// Where the clock-source `DT1` pushed when the ring's write position was `written_at` stands in the
+/// MIDI-in ring (see [`ClockDt1`]). `None` when the layout is unknown.
+#[must_use]
+pub(crate) fn clock_dt1_state(ram: &[u8], written_at: u32) -> Option<ClockDt1> {
+    /// Bytes from a DT1's first entry to its last body entry: the four body entries, and nothing after them
+    /// (the next message's type-01 entry follows at the fifth).
+    const TO_LAST_BODY: u32 = 4 * 3;
+    let ring = midi_ring(ram)?;
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    // Entries written since the push: from the one after the recorded write to the current write.
+    let written = (ring.write + len - written_at) % len;
+    // The last DT1 pushed is the one the position is judged against: an earlier one still in the ring is
+    // superseded by it.
+    let Some(start) = clock_dt1_starts(ram, ring_at(written_at, 4), written / 4).last().copied() else {
+        return Some(ClockDt1::Unwritten);
+    };
+    // The read position's distance past the DT1's first entry, when it is on the DT1's body.
+    let past = (ring.read + len - start) % len;
+    if past <= TO_LAST_BODY {
+        return Some(ClockDt1::AtRead);
+    }
+    // Ahead of the read and within what is written: not read yet. Otherwise the read is beyond it.
+    let ahead = (start + len - ring.read) % len;
+    if ahead <= (ring.write + len - ring.read) % len {
+        Some(ClockDt1::Unread)
+    } else {
+        Some(ClockDt1::Passed)
+    }
+}
+
+/// Rewrite the clock-source DT1s the guest ring still holds to the internal value, with its checksum, so a
+/// replayed backlog never subscribes the receiver. The DT1s scanned are those from three entries before the read
+/// (a DT1 being read) up to the write. Returns how many were rewritten; `0` when the layout is unknown.
+pub(crate) fn hold_clock_dt1(ram: &mut [u8]) -> usize {
+    let Some(ring) = midi_ring(ram) else {
+        return 0;
+    };
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    let first = ring_at(ring.read, len - 12);
+    let entries = (ring.write + len - first) % len / 4 + 1;
+    let starts = clock_dt1_starts(ram, first, entries);
+    let internal = crate::controllers::clock_source_message(false);
+    for &start in &starts {
+        for (i, &byte) in internal.iter().enumerate() {
+            let _ = set_ram_byte(ram, ring_at(start, i as u32), byte);
+        }
+    }
+    starts.len()
+}
+
 /// Drop the MIDI-in backlog a hang left unread: the read position moves to the write position. Only
-/// when the layout is known and no `SysEx` is being read (its body waits for the marker). Returns
+/// when the layout is known and no `SysEx` is being read (its body waits for its F7). Returns
 /// whether it drained.
 pub(crate) fn drain_midi_ring(ram: &mut [u8]) -> bool {
     match midi_ring(ram) {
@@ -804,15 +885,15 @@ pub(crate) fn drain_midi_ring(ram: &mut [u8]) -> bool {
     }
 }
 
-/// Relink the clock receiver behind the relay (see [`rescue_midi_hang`]). `None` when a write falls
-/// outside `ram`, which a checked shape never does.
+/// Relink the clock receiver behind the relay (see [`rescue_midi_hang`]). Its subscription flag stays clear:
+/// a clock-source `DT1` sent while the receiver is linked would insert it a second time, and a re-delivered
+/// one would only clear the flag again. `None` when a write falls outside `ram`, which a checked shape never does.
 fn relink_clock_receiver(ram: &mut [u8]) -> Option<()> {
     let (clock, relay) = (CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA);
     set_ram_u32(ram, relay + NODE_NEXT, clock)?;
     set_ram_u32(ram, relay + NODE_PREV, clock)?;
     set_ram_u32(ram, clock + NODE_NEXT, relay)?;
-    set_ram_u32(ram, clock + NODE_PREV, relay)?;
-    set_ram_byte(ram, clock + CLOCK_RX_SUBSCRIBED, 1)
+    set_ram_u32(ram, clock + NODE_PREV, relay)
 }
 
 /// The list part of the hang's shape: the relay alone on the port and the receiver unlinked, pointing
@@ -835,6 +916,42 @@ pub(crate) fn midi_list_hang_shape(ram: &[u8]) -> bool {
 /// says (the rescue at the drain deadline, which drops nothing). Returns whether it relinked.
 pub(crate) fn rescue_midi_list(ram: &mut [u8]) -> bool {
     midi_list_hang_shape(ram) && relink_clock_receiver(ram).is_some()
+}
+
+/// Undo a relink (see [`rescue_midi_list`]) once the ring has moved: the receiver is unlinked again, so the
+/// list is the unsubscribed shape `midi_list_hang_shape` describes. Only a list linked as the relink left it
+/// (receiver behind the relay, flag clear) is changed; a list already in that shape is left as it is. Returns
+/// whether the list is in that shape afterwards.
+pub(crate) fn unlink_relinked_receiver(ram: &mut [u8]) -> bool {
+    if midi_list_hang_shape(ram) {
+        return true;
+    }
+    if !midi_layout_known(ram) {
+        return false;
+    }
+    let relay = MIDI_RELAY_NODE_VA;
+    relinked_unsubscribed(ram)
+        && set_ram_u32(ram, relay + NODE_NEXT, relay).is_some()
+        && set_ram_u32(ram, relay + NODE_PREV, relay).is_some()
+}
+
+/// The receiver linked behind the relay with its subscription flag clear: the one list state a clock-source
+/// `DT1` must not reach (see `relink_clock_receiver`).
+fn relinked_unsubscribed(ram: &[u8]) -> bool {
+    let (clock, relay) = (CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA);
+    ram_u32(ram, MIDI_PORT_VA) == Some(relay)
+        && node_u32(ram, relay, NODE_NEXT) == Some(clock)
+        && node_u32(ram, relay, NODE_PREV) == Some(clock)
+        && node_u32(ram, clock, NODE_NEXT) == Some(relay)
+        && node_u32(ram, clock, NODE_PREV) == Some(relay)
+        && ram_byte(ram, clock + CLOCK_RX_SUBSCRIBED) == Some(0)
+}
+
+/// Whether a clock-source `DT1` is unsafe to send now: the receiver is relinked unsubscribed, or the layout
+/// is unknown so the list cannot be checked.
+#[must_use]
+pub(crate) fn clock_rx_unsafe_to_write(ram: &[u8]) -> bool {
+    !midi_layout_known(ram) || relinked_unsubscribed(ram)
 }
 
 /// End the hang: relink the clock receiver behind the relay, so the stuck broadcast reaches its
@@ -1198,6 +1315,12 @@ pub(crate) fn os_ram_selecting(patch: u8) -> Vec<u8> {
     ram
 }
 
+#[cfg(test)]
+/// Make the MIDI layout unknown (the relay's vtable no longer matches), so no list check can pass.
+pub(crate) fn break_midi_layout(ram: &mut [u8]) {
+    set_ram_u32(ram, MIDI_RELAY_NODE_VA + NODE_VTABLE, 0).expect("in test RAM");
+}
+
 /// `os_ram_selecting(0)` with the MIDI listener layout: both vtables, the ring bounds, and the
 /// port list `order` (node addresses, head first; empty: no list), linked as a circular list. The
 /// receiver's flag is 1 when it is in `order`. Ring read == write == `MIDI_RING_START_VA`.
@@ -1261,6 +1384,51 @@ pub(crate) fn set_midi_ring(ram: &mut [u8], step: u32, pending: bool) {
     let write = if pending { read + 4 } else { read };
     set_ram_u32(ram, MIDI_RING_VA + RING_READ, read).expect("in test RAM");
     set_ram_u32(ram, MIDI_RING_VA + RING_WRITE, write).expect("in test RAM");
+}
+
+/// Write a clock-source `DT1` into the MIDI-in ring from entry `step`, as the OS's dump shows it: a
+/// type-01 entry before it (entry `step - 1`), then its 13 bytes packed four to an entry (`f0 41 10 00 |
+/// 53 12 02 00 | 00 08 00 76 | f7`), with nothing after the body.
+#[cfg(test)]
+pub(crate) fn put_clock_dt1(ram: &mut [u8], step: u32) {
+    let bytes = [
+        0x01, 0x0F, 0x18, 0x03, 0xF0, 0x41, 0x10, 0x00, 0x53, 0x12, 0x02, 0x00, 0x00, 0x08, 0x00, 0x76, 0xF7, 0,
+        0, 0,
+    ];
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    let first = (4 * step + len - 4) % len;
+    for (i, byte) in bytes.into_iter().enumerate() {
+        set_ram_byte(ram, MIDI_RING_START_VA + (first + i as u32) % len, byte).expect("in test RAM");
+    }
+}
+
+/// Write the bytes of a DT1 into the MIDI-in ring from entry `step`, with no type-01 entry before it.
+#[cfg(test)]
+pub(crate) fn put_dt1_at(ram: &mut [u8], step: u32, dt1: &[u8]) {
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    for (i, &byte) in dt1.iter().enumerate() {
+        set_ram_byte(ram, MIDI_RING_START_VA + (4 * step + i as u32) % len, byte).expect("in test RAM");
+    }
+}
+
+/// The 13 bytes of the DT1 at ring entry `step`.
+#[cfg(test)]
+pub(crate) fn ring_dt1_bytes(ram: &[u8], step: u32) -> Vec<u8> {
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    (0..13).map(|i| ram_byte(ram, MIDI_RING_START_VA + (4 * step + i) % len).expect("in test RAM")).collect()
+}
+
+/// Set the MIDI-in ring's read and write positions to entries `read` and `write`.
+#[cfg(test)]
+pub(crate) fn set_midi_ring_span(ram: &mut [u8], read: u32, write: u32) {
+    set_ram_u32(ram, MIDI_RING_VA + RING_READ, MIDI_RING_START_VA + 4 * read).expect("in test RAM");
+    set_ram_u32(ram, MIDI_RING_VA + RING_WRITE, MIDI_RING_START_VA + 4 * write).expect("in test RAM");
+}
+
+/// Set the clock receiver's subscription flag.
+#[cfg(test)]
+pub(crate) fn set_clock_rx_subscribed(ram: &mut [u8], flag: u8) {
+    set_ram_byte(ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, flag).expect("in test RAM");
 }
 
 /// Offset between a wave number and the id the OS gives a sample it holds in sample RAM.
@@ -2025,7 +2193,7 @@ mod tests {
         let mut ram = healthy_midi_ram();
         set_midi_ring(&mut ram, 2, true);
         set_midi_ring_sysex(&mut ram, true);
-        assert!(!drain_midi_ring(&mut ram), "a SysEx body waits for its marker");
+        assert!(!drain_midi_ring(&mut ram), "a SysEx body waits for its F7");
         assert_eq!(midi_ring(&ram).map(|r| r.read), Some(MIDI_RING_START_VA + 8));
         set_midi_ring_sysex(&mut ram, false);
         assert!(drain_midi_ring(&mut ram));
@@ -2119,7 +2287,9 @@ mod tests {
     fn rescue_relinks_the_receiver_behind_the_relay() {
         let mut ram = hung_midi_ram();
         assert!(rescue_midi_hang(&mut ram));
-        assert_eq!(ram, midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA]), "the list is the two nodes, relay first");
+        let mut linked = midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA]);
+        set_ram_byte(&mut linked, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, 0).expect("in test RAM");
+        assert_eq!(ram, linked, "the list is the two nodes, relay first, the flag clear");
         assert!(!midi_hang_shape(&ram));
         assert!(!keep_midi_relay_first(&mut ram), "already relay first");
         assert!(!rescue_midi_hang(&mut ram), "a second rescue does nothing");
@@ -2182,5 +2352,112 @@ mod tests {
             assert!(!keep_midi_relay_first(&mut ram));
             assert!(!rescue_midi_hang(&mut ram));
         }
+    }
+}
+
+#[cfg(test)]
+mod clock_dt1_ring_tests {
+    use super::*;
+
+    const START: u32 = MIDI_RING_START_VA;
+    const ENTRIES: u32 = (MIDI_RING_END_VA - MIDI_RING_START_VA) / 4;
+
+    /// The ring's entry `step` as an address.
+    fn entry(step: u32) -> u32 {
+        START + 4 * (step % ENTRIES)
+    }
+
+    /// A hung layout with a clock-source DT1 from entry `dt1`, the read and write at entries `read` and `write`.
+    fn ring(dt1: u32, read: u32, write: u32) -> Vec<u8> {
+        let mut ram = hung_midi_ram();
+        put_clock_dt1(&mut ram, dt1);
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_READ, entry(read)).expect("in test RAM");
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_WRITE, entry(write)).expect("in test RAM");
+        ram
+    }
+
+    /// The state of a DT1 pushed with the ring's write at its start.
+    fn state(ram: &[u8]) -> Option<ClockDt1> {
+        clock_dt1_state(ram, START)
+    }
+
+    #[test]
+    fn a_dt1_not_yet_written_is_unwritten() {
+        assert_eq!(state(&ring(1, 0, 0)), Some(ClockDt1::Unwritten), "nothing written since the push");
+        assert_eq!(state(&ring(3, 0, 2)), Some(ClockDt1::Unwritten), "written up to entry 2 only");
+    }
+
+    #[test]
+    fn a_dt1_ahead_of_the_read_is_unread() {
+        assert_eq!(state(&ring(1, 0, 5)), Some(ClockDt1::Unread));
+        assert_eq!(state(&ring(1, 0, 1)), Some(ClockDt1::Unread), "its first entry just written");
+    }
+
+    #[test]
+    fn a_read_on_its_body_is_at_read() {
+        for read in 1..=4 {
+            assert_eq!(state(&ring(1, read, 5)), Some(ClockDt1::AtRead), "read on body entry {read}");
+        }
+        assert_eq!(state(&ring(1, 5, 5)), Some(ClockDt1::Passed), "the next message's entry is past the DT1");
+    }
+
+    #[test]
+    fn a_later_dt1_decides_over_an_earlier_one() {
+        let mut ram = hung_midi_ram();
+        put_clock_dt1(&mut ram, 1);
+        put_clock_dt1(&mut ram, 6);
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_READ, entry(5)).expect("in test RAM");
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_WRITE, entry(10)).expect("in test RAM");
+        assert_eq!(state(&ram), Some(ClockDt1::Unread), "the DT1 pushed last, not the earlier one");
+    }
+
+    #[test]
+    fn a_read_past_its_last_body_entry_is_passed() {
+        assert_eq!(state(&ring(1, 6, 6)), Some(ClockDt1::Passed));
+        assert_eq!(state(&ring(1, 9, 9)), Some(ClockDt1::Passed));
+    }
+
+    #[test]
+    fn a_dt1_across_the_ring_end_is_found_and_judged() {
+        let recorded = entry(ENTRIES - 2);
+        assert_eq!(clock_dt1_state(&ring(ENTRIES - 1, ENTRIES - 1, 2), recorded), Some(ClockDt1::AtRead));
+        assert_eq!(clock_dt1_state(&ring(ENTRIES - 1, 0, 2), recorded), Some(ClockDt1::AtRead));
+        assert_eq!(clock_dt1_state(&ring(ENTRIES - 1, ENTRIES - 2, 2), recorded), Some(ClockDt1::Unread));
+    }
+
+    #[test]
+    fn an_unknown_layout_is_none() {
+        assert_eq!(clock_dt1_state(&vec![0; 0x20000], START), None);
+    }
+}
+
+#[cfg(test)]
+mod relink_tests {
+    use super::*;
+
+    #[test]
+    fn a_relink_leaves_the_subscribed_flag_clear() {
+        let mut ram = hung_midi_ram();
+        assert!(rescue_midi_list(&mut ram));
+        assert!(midi_relay_head(&ram), "the relay heads the list with the receiver behind it");
+        assert_eq!(clock_rx_subscribed(&ram), Some(false), "flag clear");
+    }
+
+    #[test]
+    fn an_unlink_restores_the_unsubscribed_list_from_a_relink() {
+        let mut ram = hung_midi_ram();
+        assert!(rescue_midi_list(&mut ram));
+        assert!(unlink_relinked_receiver(&mut ram), "unlinked");
+        assert!(midi_list_hang_shape(&ram), "the hang's unsubscribed shape again");
+    }
+
+    #[test]
+    fn an_unlink_leaves_a_list_whose_flag_is_set_alone() {
+        let mut ram = hung_midi_ram();
+        assert!(rescue_midi_list(&mut ram));
+        set_ram_byte(&mut ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, 1).expect("in test RAM");
+        let before = ram.clone();
+        assert!(!unlink_relinked_receiver(&mut ram), "not restored");
+        assert_eq!(ram, before, "RAM untouched");
     }
 }
