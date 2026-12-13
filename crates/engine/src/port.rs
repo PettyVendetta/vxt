@@ -223,7 +223,8 @@ impl AudioPort {
     /// The frames of the excess, those queued beyond the fill less the boost, up to the boost, are
     /// taken off the front of the ring when they are near-silent (every sample under [`SKIP_SILENT`])
     /// and at least [`SKIP_MIN`] long. Louder excess is taken too when `loud_ok` (the transport plays
-    /// or external input is in use), since a note then waits for the boost to drain otherwise. Without
+    /// or external input is in use), since a note then waits for the boost to drain otherwise, if it is
+    /// at least [`XFADE`] long. Without
     /// `loud_ok` it is left in place: it plays out as the worker stops filling the boost, and the note
     /// is heard late by it. Either way the next frames fade in over the ones before them (an
     /// equal-power crossfade of [`XFADE`] frames), so the audio the host hears has no step. A crossfade
@@ -251,7 +252,8 @@ impl AudioPort {
             return 0;
         }
         if !self.near_silent(excess) {
-            if !loud_ok {
+            // Loud excess is taken only with a whole crossfade to hide the join: shorter stays in place.
+            if !loud_ok || excess < XFADE {
                 #[cfg(feature = "profiling")]
                 Shared::add(&self.shared.skips_loud, 1);
                 return 0;
@@ -598,6 +600,19 @@ mod tests {
         assert!(largest_step < 0.01, "no step beyond the crossfade's slope: {largest_step}");
         #[cfg(feature = "profiling")]
         assert_eq!(port.shared.skips_forced.load(std::sync::atomic::Ordering::Relaxed), 1, "a forced skip is counted");
+    }
+
+    /// Loud excess shorter than the crossfade is left in place even with `loud_ok`: a crossfade that short
+    /// would click between uncorrelated program audio.
+    #[test]
+    fn a_short_loud_excess_is_left_in_place_even_when_loud_ok() {
+        let (mut port, mut tx) = AudioPort::detached(2048);
+        // 700 queued against 400 unboosted: 300 excess, at least SKIP_MIN and under XFADE.
+        push_level(&mut tx, 700, 0.5);
+        port.shared.publish_fill(1000, 600);
+        assert_eq!(port.skip_boost(true), 0, "a loud excess under the crossfade length is not taken");
+        assert_eq!(port.available(), 700, "nothing was popped");
+        assert_eq!(port.shared.boost_skips.load(std::sync::atomic::Ordering::Acquire), 1, "still acknowledged");
     }
 
     /// Without `loud_ok` (no note while stopped), loud excess stays in place as before.
