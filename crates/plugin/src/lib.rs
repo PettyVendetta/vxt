@@ -602,7 +602,7 @@ impl Plugin for VxtEmulator {
             // A note while a state capture's pre-buffer is queued, or a held pre-buffer (see above): the
             // engine drops the pre-buffer now, so the note is stamped at the normal fill and heard on time.
             if wants_skip(self.relay.has_note_on(), held) {
-                a.skip_boost();
+                a.skip_boost(held);
             }
             // Taken before the flush and the render of this block; it advances the resampler's
             // stamp state, so it runs once per block. Skipped frames were never heard, so they are

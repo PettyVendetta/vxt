@@ -132,6 +132,10 @@ pub(crate) struct Shared {
     /// acknowledged and the excess left to play out.
     #[cfg(feature = "profiling")]
     pub skips_loud: AtomicU64,
+    /// Skips the audio side took for loud excess while the transport plays or input is used (profiling
+    /// builds only): the excess is dropped with the crossfade, as a silent one is.
+    #[cfg(feature = "profiling")]
+    pub skips_forced: AtomicU64,
     /// Frames of pre-buffer the worker raised for state captures (profiling builds only): a capture
     /// that may not boost raises none.
     #[cfg(feature = "profiling")]
@@ -256,6 +260,8 @@ impl Shared {
             skips_popped: AtomicU64::new(0),
             #[cfg(feature = "profiling")]
             skips_loud: AtomicU64::new(0),
+            #[cfg(feature = "profiling")]
+            skips_forced: AtomicU64::new(0),
             #[cfg(feature = "profiling")]
             capture_boost_raised: AtomicU64::new(0),
             host_pull: AtomicUsize::new(DEFAULT_HOST_PULL),

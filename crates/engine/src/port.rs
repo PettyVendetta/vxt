@@ -222,20 +222,22 @@ impl AudioPort {
     /// the worker then drops the boost, so the notes after it are stamped at the unboosted fill.
     ///
     /// The frames of the excess, those queued beyond `fill_live - fill_boost` up to the boost, are
-    /// taken off the front of the ring only when they are near-silent (every sample under
-    /// [`SKIP_SILENT`]) and at least [`SKIP_MIN`] long. Then the next frames fade in over the ones
-    /// before them (an equal-power crossfade of [`XFADE`] frames), so the audio the host hears has no
-    /// step. Louder excess is not dropped: it plays out as the worker stops filling the boost, and the
-    /// note is heard late by it. A crossfade still running is not cut short, but the boost is still
-    /// acknowledged. With no boost queued this does nothing.
+    /// taken off the front of the ring when they are near-silent (every sample under [`SKIP_SILENT`])
+    /// and at least [`SKIP_MIN`] long. Louder excess is taken too when `loud_ok` (the transport plays
+    /// or external input is in use), since a note then waits for the boost to drain otherwise. Without
+    /// `loud_ok` it is left in place: it plays out as the worker stops filling the boost, and the note
+    /// is heard late by it. Either way the next frames fade in over the ones before them (an
+    /// equal-power crossfade of [`XFADE`] frames), so the audio the host hears has no step. A crossfade
+    /// still running is not cut short, but the boost is still acknowledged. With no boost queued this
+    /// does nothing.
     ///
     /// The trade-off: a note that comes while loud excess is still playing out is heard late by up to
     /// the boost, and so are the messages after it until the excess ends: they land together when it
-    /// does, so a note-off sent close to its note-on can collapse it. A skip never cuts audible sound to
-    /// make them on time.
+    /// does, so a note-off sent close to its note-on can collapse it. Without `loud_ok` a skip never
+    /// cuts audible sound to make them on time.
     ///
     /// Returns the engine frames skipped: zero if none was taken. Wait-free and allocation-free.
-    pub fn skip_boost(&mut self) -> usize {
+    pub fn skip_boost(&mut self, loud_ok: bool) -> usize {
         let boost = self.shared.fill_boost.load(std::sync::atomic::Ordering::Relaxed);
         if boost == 0 {
             return 0;
@@ -251,9 +253,13 @@ impl AudioPort {
             return 0;
         }
         if !self.near_silent(excess) {
+            if !loud_ok {
+                #[cfg(feature = "profiling")]
+                Shared::add(&self.shared.skips_loud, 1);
+                return 0;
+            }
             #[cfg(feature = "profiling")]
-            Shared::add(&self.shared.skips_loud, 1);
-            return 0;
+            Shared::add(&self.shared.skips_forced, 1);
         }
         let fade = excess.min(XFADE);
         for slot in &mut self.xfade[..fade] {
@@ -458,9 +464,9 @@ mod tests {
         push_indexed(&mut tx, 600, 1100);
         port.shared.fill_live.store(1000, std::sync::atomic::Ordering::Relaxed);
         port.shared.fill_boost.store(600, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(port.skip_boost(), 600, "1100 queued, 400 unboosted, excess min(700, 600)");
+        assert_eq!(port.skip_boost(false), 600, "1100 queued, 400 unboosted, excess min(700, 600)");
         assert_eq!((port.consumed(), port.skipped()), (600, 600));
-        assert_eq!(port.skip_boost(), 0, "a crossfade is running");
+        assert_eq!(port.skip_boost(false), 0, "a crossfade is running");
 
         let mut out = [[0.0f32; 2]; 500];
         assert_eq!(port.pop_frames(&mut out), 500);
@@ -486,7 +492,7 @@ mod tests {
         port.shared.fill_live.store(1000, std::sync::atomic::Ordering::Relaxed);
         port.shared.fill_boost.store(600, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(port.target_fill(), 1000);
-        assert_eq!(port.skip_boost(), 600);
+        assert_eq!(port.skip_boost(false), 600);
         assert_eq!(port.target_fill(), 400, "the boost is skipped, the worker has not dropped it yet");
         let skips = port.shared.boost_skips.load(std::sync::atomic::Ordering::Acquire);
         port.shared.boost_skips_done.store(skips, std::sync::atomic::Ordering::Release);
@@ -505,7 +511,7 @@ mod tests {
             port.shared.fill_boost.store(600, std::sync::atomic::Ordering::Relaxed);
             port.set_boost_held(held);
             assert_eq!(port.target_fill(), 1000, "not yet acknowledged");
-            assert_eq!(port.skip_boost(), 600, "no note: the boost is still skipped (held {held})");
+            assert_eq!(port.skip_boost(false), 600, "no note: the boost is still skipped (held {held})");
             assert_eq!(port.target_fill(), 400, "acknowledged: the fill reports unboosted (held {held})");
             assert_eq!(port.shared.boost_skips.load(std::sync::atomic::Ordering::Acquire), 1);
         }
@@ -516,7 +522,7 @@ mod tests {
         let (mut port, mut tx) = AudioPort::detached(2048);
         push_indexed(&mut tx, 0, 1100);
         port.shared.fill_live.store(1000, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(port.skip_boost(), 0, "no boost queued");
+        assert_eq!(port.skip_boost(false), 0, "no boost queued");
         assert_eq!((port.consumed(), port.skipped()), (0, 0));
 
         // 480 queued against 400 unboosted: 80 excess, under SKIP_MIN.
@@ -524,7 +530,7 @@ mod tests {
         push_indexed(&mut tx, 0, 480);
         port.shared.fill_live.store(1000, std::sync::atomic::Ordering::Relaxed);
         port.shared.fill_boost.store(600, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(port.skip_boost(), 0, "80 frames is less than the least worth skipping");
+        assert_eq!(port.skip_boost(false), 0, "80 frames is less than the least worth skipping");
         assert_eq!(port.available(), 480, "nothing was taken");
     }
 
@@ -536,11 +542,11 @@ mod tests {
         push_indexed(&mut tx, 600, 1000);
         port.shared.fill_live.store(1000, std::sync::atomic::Ordering::Relaxed);
         port.shared.fill_boost.store(600, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(port.skip_boost(), 600);
+        assert_eq!(port.skip_boost(false), 600);
         let mut out = [[0.0f32; 2]; 500];
         assert_eq!(port.pop_frames(&mut out), 400, "the ring held 400 after the skip");
         assert_eq!(port.xfade_pos, port.xfade_len, "the crossfade ended with the ring");
-        assert_eq!(port.skip_boost(), 0, "and no skip is running with it");
+        assert_eq!(port.skip_boost(false), 0, "and no skip is running with it");
     }
 
     #[test]
@@ -551,7 +557,7 @@ mod tests {
         push_indexed(&mut tx, 0, 480);
         port.shared.fill_live.store(1000, std::sync::atomic::Ordering::Relaxed);
         port.shared.fill_boost.store(600, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(port.skip_boost(), 0);
+        assert_eq!(port.skip_boost(false), 0);
         assert_eq!(port.available(), 480, "nothing was popped");
         assert_eq!((port.consumed(), port.skipped()), (0, 0));
         assert_eq!(port.shared.boost_skips.load(std::sync::atomic::Ordering::Acquire), 1, "the boost is acknowledged");
@@ -565,11 +571,55 @@ mod tests {
         push_indexed(&mut tx, 0, 1100);
         port.shared.fill_live.store(1000, std::sync::atomic::Ordering::Relaxed);
         port.shared.fill_boost.store(600, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(port.skip_boost(), 0, "a loud excess is not skipped");
+        assert_eq!(port.skip_boost(false), 0, "a loud excess is not skipped");
         assert_eq!(port.available(), 1100, "nothing was popped");
         assert_eq!((port.consumed(), port.skipped()), (0, 0));
         assert_eq!(port.shared.boost_skips.load(std::sync::atomic::Ordering::Acquire), 1, "the boost is acknowledged");
         assert_eq!(port.target_fill(), 400, "the excess drains as the worker drops the boost");
+    }
+
+    /// Push `count` frames of a constant level into the ring.
+    fn push_level(tx: &mut rtrb::Producer<[f32; 2]>, count: usize, level: f32) {
+        for _ in 0..count {
+            tx.push([level, level]).expect("room in the ring");
+        }
+    }
+
+    /// With the transport playing (`loud_ok`), loud excess is dropped at once, with the crossfade: the
+    /// output moves from the outgoing level to the incoming one without a step.
+    #[test]
+    fn a_loud_excess_is_skipped_with_a_crossfade_when_loud_ok() {
+        let (mut port, mut tx) = AudioPort::detached(2048);
+        // 1,100 queued: the 600 excess is loud program audio at +0.5, the frames after it sit at -0.5.
+        push_level(&mut tx, 600, 0.5);
+        push_level(&mut tx, 500, -0.5);
+        port.shared.fill_live.store(1000, std::sync::atomic::Ordering::Relaxed);
+        port.shared.fill_boost.store(600, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(port.skip_boost(true), 600, "the loud excess is taken while the transport plays");
+        assert_eq!((port.consumed(), port.skipped()), (600, 600));
+        assert_eq!(port.shared.boost_skips.load(std::sync::atomic::Ordering::Acquire), 1, "acknowledged");
+
+        let mut out = [[0.0f32; 2]; 500];
+        assert_eq!(port.pop_frames(&mut out), 500);
+        let (gin, gout) = crossfade_weights(0, XFADE);
+        assert!((out[0][0] - (0.5 * gout - 0.5 * gin)).abs() < 1e-3, "frame 0 is the outgoing level: {}", out[0][0]);
+        assert!(out[XFADE - 1][0] < -0.49 && out[XFADE - 1][0] > -0.5, "the crossfade ends at the incoming level");
+        let largest_step = out.windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0f32, f32::max);
+        assert!(largest_step < 0.01, "no step beyond the crossfade's slope: {largest_step}");
+        #[cfg(feature = "profiling")]
+        assert_eq!(port.shared.skips_forced.load(std::sync::atomic::Ordering::Relaxed), 1, "a forced skip is counted");
+    }
+
+    /// Without `loud_ok` (no note while stopped), loud excess stays in place as before.
+    #[test]
+    fn a_loud_excess_is_left_in_place_without_loud_ok() {
+        let (mut port, mut tx) = AudioPort::detached(2048);
+        push_level(&mut tx, 600, 0.5);
+        push_level(&mut tx, 500, -0.5);
+        port.shared.fill_live.store(1000, std::sync::atomic::Ordering::Relaxed);
+        port.shared.fill_boost.store(600, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(port.skip_boost(false), 0, "a loud excess is not skipped without loud_ok");
+        assert_eq!(port.available(), 1100, "nothing was popped");
     }
 
     #[test]
@@ -581,7 +631,7 @@ mod tests {
         push_indexed(&mut tx, 600, 1100);
         port.shared.fill_live.store(1000, std::sync::atomic::Ordering::Relaxed);
         port.shared.fill_boost.store(600, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(port.skip_boost(), 600, "every excess frame is under the threshold: the skip is taken");
+        assert_eq!(port.skip_boost(false), 600, "every excess frame is under the threshold: the skip is taken");
         assert_eq!(port.available(), 500, "the quiet excess is dropped");
 
         let (mut port, mut tx) = AudioPort::detached(2048);
@@ -591,7 +641,7 @@ mod tests {
         push_indexed(&mut tx, 600, 1100);
         port.shared.fill_live.store(1000, std::sync::atomic::Ordering::Relaxed);
         port.shared.fill_boost.store(600, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(port.skip_boost(), 0, "a frame at the threshold is loud");
+        assert_eq!(port.skip_boost(false), 0, "a frame at the threshold is loud");
         assert_eq!(port.available(), 1100, "nothing was popped");
     }
 
@@ -602,10 +652,10 @@ mod tests {
         push_indexed(&mut tx, 600, 1100);
         port.shared.fill_live.store(1000, std::sync::atomic::Ordering::Relaxed);
         port.shared.fill_boost.store(600, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(port.skip_boost(), 600);
+        assert_eq!(port.skip_boost(false), 600);
         // The worker has not yet dropped the boost; a new capture raised it again.
         port.shared.fill_boost.store(600, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(port.skip_boost(), 0, "a crossfade is running: no second skip");
+        assert_eq!(port.skip_boost(false), 0, "a crossfade is running: no second skip");
         assert_eq!(port.shared.boost_skips.load(std::sync::atomic::Ordering::Acquire), 2, "but the note acknowledges the boost");
         assert_eq!(port.available(), 500, "nothing else was popped");
     }

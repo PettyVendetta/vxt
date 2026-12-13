@@ -254,6 +254,9 @@ pub struct Stats {
     /// See `skips_popped` (profiling builds only).
     #[cfg(feature = "profiling")]
     pub skips_loud: u64,
+    /// Skips taken for loud excess while the transport plays or input is used (profiling builds only).
+    #[cfg(feature = "profiling")]
+    pub skips_forced: u64,
     /// Frames of pre-buffer raised for state captures (profiling builds only).
     #[cfg(feature = "profiling")]
     pub capture_boost_raised: u64,
@@ -491,6 +494,8 @@ impl EngineHandle {
             skips_popped: self.shared.skips_popped.load(Ordering::Relaxed),
             #[cfg(feature = "profiling")]
             skips_loud: self.shared.skips_loud.load(Ordering::Relaxed),
+            #[cfg(feature = "profiling")]
+            skips_forced: self.shared.skips_forced.load(Ordering::Relaxed),
             #[cfg(feature = "profiling")]
             capture_boost_raised: self.shared.capture_boost_raised.load(Ordering::Relaxed),
             produced_frames: self.shared.produced_frames.load(Ordering::Relaxed),
