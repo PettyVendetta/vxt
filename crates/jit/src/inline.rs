@@ -1012,11 +1012,16 @@ fn set_t_cond(b: &mut FunctionBuilder, rc: &mut RegCache, cond: Value) {
     set_t(b, rc, t);
 }
 
+/// Whether the host hardware flushes subnormals on `FPSCR.DN = 1` runs (`FPCR.FZ` on aarch64,
+/// `MXCSR.FTZ|DAZ` on x86_64), eliminating software `flush_f32` sequences in generated code.
+pub(crate) const HW_DN_FLUSH: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
+
 /// Apply FPSCR.DN to an f32 value: with DN set, a denormal (0 < |x| < 2^-126) becomes the zero of
 /// its sign. DN is part of the block key, so the caller decides whether this applies at compile
 /// time. The product of a denormal and +0 is the signed zero and no other value changes: a zero
 /// is already its own signed zero, a NaN fails the comparison (it is unordered) and an infinity
 /// is not below the smallest normal. The whole flush stays in FP registers.
+#[cfg_attr(any(target_arch = "aarch64", target_arch = "x86_64"), allow(dead_code, reason = "used on hosts without hardware DN flush"))]
 fn flush_f32(b: &mut FunctionBuilder, x: Value) -> Value {
     let mag = b.ins().fabs(x);
     let tiny = b.ins().f32const(Ieee32::with_float(f32::MIN_POSITIVE));
@@ -1027,16 +1032,17 @@ fn flush_f32(b: &mut FunctionBuilder, x: Value) -> Value {
 }
 
 /// FR`i` of `bank` as f32 after the DN flush (the operand the interpreter reads). A value known to
-/// be unaffected by the flush is used as it is (see `RegCache::is_unflushed`).
+/// be unaffected by the flush is used as it is (see `RegCache::is_unflushed`). On hosts with
+/// [`HW_DN_FLUSH`], the FP hardware flushes subnormal inputs automatically when `DN = 1`.
 fn fr_in(b: &mut FunctionBuilder, rc: &mut RegCache, bank: usize, i: usize, dn: bool) -> Value {
     let reg = Reg::fr(bank, i);
     let x = rc.get_f32(b, reg);
-    if dn && !rc.is_unflushed(reg) { flush_f32(b, x) } else { x }
+    if dn && !HW_DN_FLUSH && !rc.is_unflushed(reg) { flush_f32(b, x) } else { x }
 }
 
 /// The f32 result of an operation after the DN flush: the value the interpreter stores.
 fn result_f32(b: &mut FunctionBuilder, dn: bool, r: Value) -> Value {
-    if dn { flush_f32(b, r) } else { r }
+    if dn && !HW_DN_FLUSH { flush_f32(b, r) } else { r }
 }
 
 /// Store an f32 value to FR`i` of `bank`, and record whether the flush leaves it unchanged.
@@ -1303,18 +1309,16 @@ fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32,
         }
         Op::Fmac => {
             // FRn = FR0 * FRm + FRn, the product and sum in f64 and then rounded to f32, as the
-            // interpreter computes it.
+            // interpreter computes it. The product of two finite f32s is exact in f64 (48 <= 53
+            // significand bits, no overflow/underflow), so `fma(a, c, acc)` is bit-identical to
+            // `a * c + acc` for all non-NaN results, and the cold NaN fix-up selects the first NaN.
             let a = fr_in(b, rc, bank, 0, dn);
             let c = fr_in(b, rc, bank, mi, dn);
             let acc = fr_in(b, rc, bank, ni, dn);
             let a = b.ins().fpromote(types::F64, a);
             let c = b.ins().fpromote(types::F64, c);
             let acc = b.ins().fpromote(types::F64, acc);
-            let prod = b.ins().fmul(a, c);
-            let sum = b.ins().fadd(prod, acc);
-            // A NaN result takes the first NaN of FR0, FRm, FRn, as the interpreter defines it:
-            // which input NaN the host returns depends on the operand order the compiler emits.
-            // The fix-up is a cold block; the common path costs one compare and branch.
+            let sum = b.ins().fma(a, c, acc);
             let fix = b.create_block();
             let join = b.create_block();
             b.append_block_param(join, types::F64);
@@ -1393,16 +1397,16 @@ fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32,
             store_fr_f32(b, rc, bank, ni, x, unflushed);
         }
         Op::Float => {
+            // Every i32 is exact in f64, so direct i32 -> f32 matches `(f64::from(i32)) as f32`
+            // bit for bit and never produces a subnormal.
             let fpul = rc.get(b, Reg::FPUL);
-            let v = b.ins().fcvt_from_sint(types::F64, fpul);
-            let r = b.ins().fdemote(types::F32, v);
-            let r = result_f32(b, dn, r);
-            store_fr_f32(b, rc, bank, ni, r, dn);
+            let r = b.ins().fcvt_from_sint(types::F32, fpul);
+            store_fr_f32(b, rc, bank, ni, r, true);
         }
         Op::Ftrc => {
             // Saturating truncation; NaN gives 0x8000_0000 (the SH-4 integer indefinite).
-            let x = fr_in(b, rc, bank, ni, dn);
-            let x = b.ins().fpromote(types::F64, x);
+            // Subnormals truncate to 0 regardless of DN, and finite f32 values are exact in f64.
+            let x = rc.get_f32(b, Reg::fr(bank, ni));
             let nan = b.ins().fcmp(FloatCC::Unordered, x, x);
             let sat = b.ins().fcvt_to_sint_sat(types::I32, x);
             let indefinite = b.ins().iconst(types::I32, i64::from(0x8000_0000u32));

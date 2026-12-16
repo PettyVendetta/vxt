@@ -34,7 +34,7 @@ use worker::{Built, Job, Source, Worker};
 
 pub use discover::{MAX_BLOCK_STEPS, StepInfo, discover};
 pub use region::{MAX_REGION_STEPS, MAX_REGION_UNITS, Region};
-pub use runtime::{BlockCtx, Chain, Link};
+pub use runtime::{BlockCtx, Chain, HwDnGuard, HwDnPause, Link};
 pub use saved::{RelocKind, SavedCode, SavedReloc};
 
 /// The most cycles one step takes: a delayed branch with its slot. In exact timing (the default,
@@ -321,6 +321,9 @@ pub struct Jit {
     /// The timing mode of the generated code: block timing when set, exact otherwise (see
     /// [`Jit::set_block_timing`]).
     block_timing: bool,
+    /// True while the caller holds an active [`HwDnGuard`] for this thread (see
+    /// [`Jit::set_hw_dn_scoped`]), avoiding per-run `msr fpcr` / `ldmxcsr` overhead.
+    hw_dn_scoped: bool,
     /// Counters.
     pub stats: Stats,
 }
@@ -385,6 +388,7 @@ impl Jit {
             ran: false,
             workers: std::env::var("SH4_JIT_WORKERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2),
             block_timing: false,
+            hw_dn_scoped: false,
             stats: Stats::default(),
         })
     }
@@ -878,6 +882,18 @@ impl Jit {
         self.covered.clear();
     }
 
+    /// Tell the JIT whether the caller already holds an active [`HwDnGuard`] (`FPCR.FZ` /
+    /// `MXCSR.FTZ|DAZ`) for the enclosing run loop, avoiding per-run FP control register writes.
+    pub fn set_hw_dn_scoped(&mut self, active: bool) {
+        self.hw_dn_scoped = active;
+    }
+
+    /// Whether the caller holds an active [`HwDnGuard`] (see [`Jit::set_hw_dn_scoped`]).
+    #[must_use]
+    pub const fn hw_dn_scoped(&self) -> bool {
+        self.hw_dn_scoped
+    }
+
     /// Run block `id` on `cpu`, advancing devices through `host` as the steps require.
     ///
     /// # Panics
@@ -892,7 +908,7 @@ impl Jit {
         }
         let map: *const [*mut u8; runtime::RAM_MAP_LEN] = &raw const *self.ram.as_ref().expect("built above").map;
         let stops = self.stops.as_ptr();
-        let outcome = runtime::execute(func, cpu, host, start, chain, &mut self.links, map, stops);
+        let outcome = runtime::execute(func, cpu, host, start, chain, &mut self.links, map, stops, self.hw_dn_scoped);
         self.stats.runs += 1;
         self.stats.block_steps += outcome.steps;
         self.stats.block_entries += outcome.entries;

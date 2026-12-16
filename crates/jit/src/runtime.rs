@@ -16,7 +16,206 @@ use std::ffi::c_void;
 
 use sh4::{Bus, Cpu, RamRegion};
 
+use crate::inline::HW_DN_FLUSH;
 use crate::{JitHost, RunOutcome, Start};
+
+/// Enable hardware flush-to-zero for subnormals (`FPCR.FZ` on aarch64, `MXCSR.FTZ|DAZ` on x86_64)
+/// while running `FPSCR.DN = 1` blocks. Returns the previous control register value to restore.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn enter_hw_dn() -> u64 {
+    const FZ: u64 = 1 << 24;
+    let prev: u64;
+    // SAFETY: reading and setting FPCR.FZ only affects floating-point subnormal flushing on this
+    // thread; `leave_hw_dn` restores `prev` before returning to host Rust code.
+    unsafe {
+        std::arch::asm!("mrs {}, fpcr", out(reg) prev, options(nomem, nostack, preserves_flags));
+        if prev & FZ == 0 {
+            std::arch::asm!("msr fpcr, {}", in(reg) (prev | FZ), options(nomem, nostack, preserves_flags));
+        }
+    }
+    prev
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn leave_hw_dn(prev: u64) {
+    const FZ: u64 = 1 << 24;
+    if prev & FZ == 0 {
+        // SAFETY: restores the FPCR saved by `enter_hw_dn` on this thread.
+        unsafe {
+            std::arch::asm!("msr fpcr, {}", in(reg) prev, options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn enter_hw_dn() -> u64 {
+    const MASK: u32 = 0x8040; // FTZ | DAZ
+    // SAFETY: SSE2 is guaranteed on x86_64; reading/setting MXCSR.FTZ|DAZ affects only this
+    // thread's FP subnormal handling and is restored by `leave_hw_dn`.
+    unsafe {
+        let prev = std::arch::x86_64::_mm_getcsr();
+        if prev & MASK != MASK {
+            std::arch::x86_64::_mm_setcsr(prev | MASK);
+        }
+        u64::from(prev)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn leave_hw_dn(prev: u64) {
+    const MASK: u32 = 0x8040;
+    let prev = prev as u32;
+    if prev & MASK != MASK {
+        // SAFETY: restores MXCSR saved by `enter_hw_dn` on this thread.
+        unsafe {
+            std::arch::x86_64::_mm_setcsr(prev);
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[inline]
+fn enter_hw_dn() -> u64 {
+    0
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[inline]
+fn leave_hw_dn(_prev: u64) {}
+
+/// Restores the host FP control register on scope exit (including unwinds).
+pub struct HwDnGuard {
+    active: bool,
+    saved: u64,
+}
+
+impl HwDnGuard {
+    /// Enable hardware subnormal flushing (`FPCR.FZ` on aarch64, `MXCSR.FTZ|DAZ` on x86_64) when
+    /// `dn` is true, restoring the previous control register on drop.
+    #[must_use]
+    #[inline]
+    pub fn enter(dn: bool) -> Self {
+        if HW_DN_FLUSH && dn {
+            Self { active: true, saved: enter_hw_dn() }
+        } else {
+            Self { active: false, saved: 0 }
+        }
+    }
+
+    /// Whether hardware subnormal flushing is active in this guard.
+    #[must_use]
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+/// Temporarily disable hardware subnormal flushing while a `DN = 0` block or interpreter step
+/// runs inside an active `DN = 1` scope, re-enabling it on drop.
+pub struct HwDnPause {
+    paused: bool,
+    saved: u64,
+}
+
+impl HwDnPause {
+    /// Pause hardware subnormal flushing if `active_scope` is true and `dn` is false.
+    #[must_use]
+    #[inline]
+    pub fn pause(active_scope: bool, dn: bool) -> Self {
+        if HW_DN_FLUSH && active_scope && !dn {
+            let saved = clear_hw_dn();
+            Self { paused: true, saved }
+        } else {
+            Self { paused: false, saved: 0 }
+        }
+    }
+}
+
+impl Drop for HwDnPause {
+    #[inline]
+    fn drop(&mut self) {
+        if self.paused {
+            restore_hw_dn_raw(self.saved);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn clear_hw_dn() -> u64 {
+    const FZ: u64 = 1 << 24;
+    let prev: u64;
+    // SAFETY: clears FPCR.FZ for the duration of a DN=0 block; restored by `HwDnPause::drop`.
+    unsafe {
+        std::arch::asm!("mrs {}, fpcr", out(reg) prev, options(nomem, nostack, preserves_flags));
+        if prev & FZ != 0 {
+            std::arch::asm!("msr fpcr, {}", in(reg) (prev & !FZ), options(nomem, nostack, preserves_flags));
+        }
+    }
+    prev
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn restore_hw_dn_raw(prev: u64) {
+    const FZ: u64 = 1 << 24;
+    if prev & FZ != 0 {
+        // SAFETY: restores the FPCR saved by `clear_hw_dn`.
+        unsafe {
+            std::arch::asm!("msr fpcr, {}", in(reg) prev, options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn clear_hw_dn() -> u64 {
+    const MASK: u32 = 0x8040;
+    // SAFETY: clears MXCSR.FTZ|DAZ for a DN=0 block; restored by `HwDnPause::drop`.
+    unsafe {
+        let prev = std::arch::x86_64::_mm_getcsr();
+        if prev & MASK != 0 {
+            std::arch::x86_64::_mm_setcsr(prev & !MASK);
+        }
+        u64::from(prev)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn restore_hw_dn_raw(prev: u64) {
+    const MASK: u32 = 0x8040;
+    let prev = prev as u32;
+    if prev & MASK != 0 {
+        // SAFETY: restores MXCSR saved by `clear_hw_dn`.
+        unsafe {
+            std::arch::x86_64::_mm_setcsr(prev);
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[inline]
+fn clear_hw_dn() -> u64 {
+    0
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[inline]
+fn restore_hw_dn_raw(_prev: u64) {}
+
+impl Drop for HwDnGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.active {
+            leave_hw_dn(self.saved);
+        }
+    }
+}
 
 
 /// Exit reason bit: a non-plain access synced the devices.
@@ -347,6 +546,7 @@ pub fn execute<H: JitHost>(
     links: &mut [Link],
     ram_map: *const [*mut u8; RAM_MAP_LEN],
     stops: *const u8,
+    hw_dn_scoped: bool,
 ) -> RunOutcome {
     let cpu_ptr = std::ptr::from_mut(cpu);
     let code_bits = host.bus().code_page_bits().as_ptr();
@@ -364,6 +564,9 @@ pub fn execute<H: JitHost>(
         code_bits,
         stops,
     };
+    let dn = cpu.fpscr & sh4::cpu::fpscr::DN != 0;
+    let _dn_guard = if !hw_dn_scoped { Some(HwDnGuard::enter(dn)) } else { None };
+    let _dn_pause = HwDnPause::pause(hw_dn_scoped, dn);
     let mut env = Env {
         cpu: cpu_ptr,
         host: std::ptr::from_mut(host),

@@ -547,7 +547,11 @@ impl Machine {
         self.sample();
         self.board.pc = from;
         self.board.step = self.steps;
-        let cycles = u64::from(self.cpu.step(&mut self.board));
+        let cycles = {
+            let scoped = self.jit.as_deref().is_some_and(Jit::hw_dn_scoped);
+            let _pause = sh4_jit::HwDnPause::pause(scoped, self.cpu.fpscr & sh4::cpu::fpscr::DN != 0);
+            u64::from(self.cpu.step(&mut self.board))
+        };
         self.account(cycles);
         if self.idle_skip || self.idle_profile {
             if self.cpu.pc < from {
@@ -573,7 +577,11 @@ impl Machine {
         let from = self.cpu.pc;
         self.board.pc = from;
         self.board.step = self.steps;
-        let cycles = u64::from(self.cpu.step(&mut idle::Recorder { board: &mut self.board, obs }));
+        let cycles = {
+            let scoped = self.jit.as_deref().is_some_and(Jit::hw_dn_scoped);
+            let _pause = sh4_jit::HwDnPause::pause(scoped, self.cpu.fpscr & sh4::cpu::fpscr::DN != 0);
+            u64::from(self.cpu.step(&mut idle::Recorder { board: &mut self.board, obs }))
+        };
         self.account(cycles);
     }
 
@@ -602,9 +610,21 @@ impl Machine {
     pub fn run_cycles(&mut self, target: u64) {
         self.stop_at = target;
         self.enter();
+        let dn_guard = sh4_jit::HwDnGuard::enter(self.jit.is_some() && self.cpu.fpscr & sh4::cpu::fpscr::DN != 0);
+        if dn_guard.is_active()
+            && let Some(jit) = self.jit.as_deref_mut()
+        {
+            jit.set_hw_dn_scoped(true);
+        }
         while self.cycles < target {
             self.unit(u64::MAX);
         }
+        if dn_guard.is_active()
+            && let Some(jit) = self.jit.as_deref_mut()
+        {
+            jit.set_hw_dn_scoped(false);
+        }
+        drop(dn_guard);
         self.leave();
     }
 
