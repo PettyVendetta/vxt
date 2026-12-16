@@ -158,15 +158,18 @@ impl IntensityValues {
         }
     }
 
-    /// The ON profile, calibrated so the `#EDEDED` controls and labels stay legible over the lines.
+    /// The ON profile: the handover's subtle opacities scaled by [`DIM`], so the model is barely
+    /// visible and the `#EDEDED` controls and labels over it stay clear.
     const fn subtle() -> Self {
+        /// How much of the handover's subtle profile is drawn.
+        const DIM: f32 = 0.2;
         Self {
-            primary_alpha: 0.24,
-            control_alpha: 0.32,
-            detail_alpha: 0.14,
-            xray_alpha: 0.04,
-            floor_alpha: 0.16,
-            accent_alpha: 0.56,
+            primary_alpha: 0.24 * DIM,
+            control_alpha: 0.32 * DIM,
+            detail_alpha: 0.14 * DIM,
+            xray_alpha: 0.04 * DIM,
+            floor_alpha: 0.16 * DIM,
+            accent_alpha: 0.56 * DIM,
         }
     }
 
@@ -2489,8 +2492,9 @@ mod tests {
         let snap = bg.snapshot();
         assert!((snap.cam_pos[0] - 5.4).abs() < 0.05);
         assert!((snap.look_at[0] - 2.38).abs() < 0.05);
-        assert!(snap.cutoff_slice_alpha > 0.20);
-        assert!(snap.focus_bracket_alpha > 0.20);
+        let shown = IntensityValues::subtle().accent_alpha * 0.5;
+        assert!(snap.cutoff_slice_alpha > shown);
+        assert!(snap.focus_bracket_alpha > shown);
         assert!((snap.cutoff_pos[0] - CUTOFF_X_MAX).abs() < 0.05);
 
         // Disabling stops rendering and repaints at once, with nothing allocated.
