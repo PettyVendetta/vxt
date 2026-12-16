@@ -46,8 +46,8 @@ use cranelift_module::{FuncId, Linkage, Module, ModuleReloc};
 use sh4::decode::{Op, decode};
 
 use crate::discover::StepInfo;
-use crate::inline::{InlineEmitter, Vars, branch_target, finish_dyn};
-use crate::region::Region;
+use crate::inline::{InlineEmitter, MetaState, PcVal, Vars, branch_target};
+use crate::region::{Region, Unit};
 use crate::regcache::{Consts, Reg, RegCache, Touch};
 use crate::runtime::{BlockCtx, Link, STOP_BITS, jit_step};
 use crate::{DIRECT_SLOTS, Key, MAX_STEP_CYCLES};
@@ -278,13 +278,14 @@ pub fn compile_region(
     Ok(Compiled { func: code.func, counters: code.counters, kinds: code.kinds })
 }
 
-/// Per-function state of one emission: the region, the unit heads, the shared exit, and the sites.
+/// Per-function state of one emission: the region, the unit heads, and the sites.
 struct Cx<'a> {
     region: &'a Region,
     /// The head block of each unit.
     heads: Vec<Block>,
-    /// Flushes, stores the run state and returns zero.
-    exit: Block,
+    /// True when the function loads `last_pc`/`cur_pc`/`in_slot` at entry (multi-unit regions or a
+    /// unit-0 native loop back to step 0).
+    needs_entry_meta: bool,
     /// The chain threshold (see [`compile_region`]).
     hot: Option<u64>,
     /// The cycles a unit's entry needs before the cycle limit (see [`entry_margin`]). Zero is
@@ -302,6 +303,40 @@ impl Cx<'_> {
         self.kinds.push(kind);
         self.kinds.len() - 1
     }
+}
+
+/// True when `cx.heads[0]` can be entered from inside the function (multi-unit region, native
+/// loop back to step 0, or a side exit / end edge targeting unit 0's entry).
+fn head0_has_backedge(region: &Region) -> bool {
+    if region.units.len() > 1 {
+        return true;
+    }
+    let u0 = &region.units[0];
+    if unit_loop_head(u0) == Some(0) {
+        return true;
+    }
+    let len = u0.steps.len();
+    for (i, step) in u0.steps.iter().enumerate() {
+        if i + 1 < len && matches!(decode(step.raw), Op::Bt | Op::Bf) {
+            if branch_target(step.pc, step.raw, false) == u0.pc && u0.keys[i] == u0.key {
+                return true;
+            }
+        }
+    }
+    region.end_candidates(0).into_iter().any(|pc| region.target(pc, u0.end) == Some(0))
+}
+
+/// Step index of a unit's native loop head, if its last step is a chainable static branch back to
+/// an earlier step of the same unit under the same key.
+fn unit_loop_head(unit: &Unit) -> Option<usize> {
+    let steps = &unit.steps;
+    let last = *steps.last()?;
+    if !may_chain_after(last) {
+        return None;
+    }
+    let target = static_target(last)?;
+    let j = steps.iter().position(|s| s.pc == target)?;
+    (unit.keys[j] == unit.end).then_some(j)
 }
 
 /// Emit the function body into `func`, with the registers in `held` cached in variables and the
@@ -327,36 +362,49 @@ fn emit_region(
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     let ctx_ptr = b.block_params(entry)[0];
+    let needs_entry_meta = head0_has_backedge(region);
     // The invariants of the function, loaded once here. Everything below uses these values.
     let consts = Consts::load(&mut b, ctx_ptr);
     let vars = Vars::declare(&mut b);
-    vars.load(&mut b, ctx_ptr, consts.cpu);
+    vars.load_counts(&mut b, ctx_ptr);
+    if needs_entry_meta {
+        vars.load_meta(&mut b, ctx_ptr, consts.cpu, Some(region.units[0].pc));
+    }
     let regs = RegCache::new(&mut b, consts, held, dirty);
     regs.load_held(&mut b);
 
-    let exit = b.create_block();
     let heads: Vec<Block> = (0..region.units.len()).map(|_| b.create_block()).collect();
     b.ins().jump(heads[0], &[]);
     let mut cx = Cx {
         region,
         heads,
-        exit,
+        needs_entry_meta,
         hot,
         margin,
         counters,
         kinds: vec![SITE_UNIT; region.units.len()],
     };
-    let mut emitter = InlineEmitter { vars, helper: helper_ref, key: region.units[0].key, regs };
+    let mut emitter = InlineEmitter {
+        vars,
+        helper: helper_ref,
+        key: region.units[0].key,
+        regs,
+        slow_call: None,
+        pending_cycles: 0,
+        pending_steps: 0,
+        meta: if needs_entry_meta { MetaState::InVars } else { MetaState::Unchanged },
+    };
     for u in 0..region.units.len() {
         emit_unit(&mut b, ctx_ptr, &mut emitter, &mut cx, consts, u);
     }
 
-    // Every exit: the dirty registers and the run state go to memory, then the function returns zero.
-    b.switch_to_block(exit);
-    emitter.regs.flush(&mut b);
-    vars.store(&mut b, ctx_ptr, consts.cpu);
-    let zero = b.ins().iconst(types::I64, 0);
-    b.ins().return_(&[zero]);
+    if let Some(slow_call) = emitter.slow_call {
+        b.switch_to_block(slow_call);
+        let slow_pc = b.block_params(slow_call)[0];
+        b.ins().call(helper_ref, &[ctx_ptr, slow_pc]);
+        let zero = b.ins().iconst(types::I64, 0);
+        b.ins().return_(&[zero]);
+    }
 
     b.seal_all_blocks();
     b.finalize(module.target_config());
@@ -379,80 +427,81 @@ fn emit_unit(
     b.switch_to_block(cx.heads[unit_index]);
     bump(b, cx.counters, unit_index);
 
-    // The key each step runs under. The block key changes after an inline FRCHG or FSCHG, and
-    // `cur` is the key the unit ends with.
-    let mut keys = Vec::with_capacity(len);
-    let mut cur = unit.key;
-    for step in steps {
-        keys.push(cur);
-        cur = key_after(*step, cur);
-    }
+    em.pending_cycles = 0;
+    em.pending_steps = 0;
+    em.meta = if cx.needs_entry_meta { MetaState::InVars } else { MetaState::Unchanged };
+
+    let cur = unit.end;
     let last = steps[len - 1];
-    // A native loop: a static branch back to an earlier step of this unit under the same key.
-    let loop_head = if may_chain_after(last) {
-        static_target(last).and_then(|t| steps.iter().position(|s| s.pc == t)).filter(|&j| keys[j] == cur)
-    } else {
-        None
-    };
+    let loop_head = unit_loop_head(unit);
 
     // Register facts (see `RegCache::is_unflushed`) do not carry into a unit, which region edges
     // enter, nor into a native loop's first step, which the loop enters from its end as well.
     em.regs.forget_all();
-    // Every step starts in its own block, so that a native loop can jump back to it.
-    let mut heads = Vec::with_capacity(len);
-    let mut cur_head = cx.heads[unit_index];
+    let mut loop_blk: Option<Block> = None;
     for (i, step) in steps.iter().enumerate() {
-        heads.push(cur_head);
         if loop_head == Some(i) {
+            if i == 0 {
+                loop_blk = Some(cx.heads[unit_index]);
+            } else {
+                em.materialize(b, ctx_ptr);
+                let blk = b.create_block();
+                b.ins().jump(blk, &[]);
+                b.switch_to_block(blk);
+                loop_blk = Some(blk);
+            }
             em.regs.forget_all();
         }
         if i > 0 && cx.margin > 0 {
             // Exact timing: the step runs only when it ends strictly before the cycle limit;
-            // otherwise the run leaves here, exactly as after step `i - 1`. Every path into this
-            // block (the previous step's fall-through, the not-taken side of a mid-unit BT/BF, a
-            // native loop's back-edge) has set the PC variable to this step's PC, and nothing of
-            // this step has run. The unit's entry (step 0) is checked by whoever enters it. Block
-            // timing has no such check: the unit runs to its end.
-            emit_step_fits(b, em.vars, consts, step_cycles(*step), cx.exit);
+            // otherwise the run leaves here, exactly as after step `i - 1`. Block timing has no
+            // such check: the unit runs to its end.
+            emit_step_fits(b, ctx_ptr, em, consts, step_cycles(*step));
         }
-        let key = keys[i];
+        let key = unit.keys[i];
         em.key = key;
         let op = decode(step.raw);
         if i + 1 < len && matches!(op, Op::Bt | Op::Bf) {
             // A conditional branch in the middle of the unit: taken leaves for its target, not
-            // taken falls through, and the next step starts in the block side_branch returns.
-            cur_head = side_branch(b, ctx_ptr, em, cx, consts, *step, op, key);
+            // taken falls through.
+            side_branch(b, ctx_ptr, em, cx, consts, *step, op, key);
         } else {
-            let packed = em.emit(b, ctx_ptr, *step);
-            let leave = b.ins().band_imm_u(packed, 1);
-            let next = b.create_block();
-            b.ins().brif(leave, cx.exit, &[], next, &[]);
-            b.switch_to_block(next);
-            cur_head = next;
+            em.emit(b, ctx_ptr, *step, i + 1 == len);
         }
     }
 
     if !may_chain_after(last) {
-        b.ins().jump(cx.exit, &[]);
+        em.regs.flush(b);
+        let _ = em.store_state(b, ctx_ptr, true);
+        let zero = b.ins().iconst(types::I64, 0);
+        b.ins().return_(&[zero]);
         return;
     }
-    if let Some(j) = loop_head {
+    if let (Some(j), Some(head_blk)) = (loop_head, loop_blk) {
         let pass_steps = (len - j) as u64;
         let no_loop = b.create_block();
-        emit_loop_back(b, ctx_ptr, em.vars, cx.margin, steps[j].pc, pass_steps, heads[j], no_loop);
+        emit_loop_back(b, ctx_ptr, em, consts, cx.margin, steps[j].pc, pass_steps, head_blk, no_loop);
         b.switch_to_block(no_loop);
     }
     // Region edges: each static successor that is a unit of this region.
-    for pc in region.end_candidates(unit_index) {
-        let Some(target_unit) = region.target(pc, cur) else {
-            continue;
-        };
-        let site = cx.site(SITE_EDGE);
-        let fail = b.create_block();
-        emit_edge(b, consts, em.vars, cx, target_unit, Some(pc), site, fail);
-        b.switch_to_block(fail);
+    let candidates = region.end_candidates(unit_index);
+    if !candidates.is_empty() {
+        let mut materialized = false;
+        for pc in candidates {
+            let Some(target_unit) = region.target(pc, cur) else {
+                continue;
+            };
+            if !materialized {
+                em.materialize(b, ctx_ptr);
+                materialized = true;
+            }
+            let site = cx.site(SITE_EDGE);
+            let fail = b.create_block();
+            emit_edge(b, consts, em.vars, cx, target_unit, Some(pc), site, fail);
+            b.switch_to_block(fail);
+        }
     }
-    emit_leave(b, ctx_ptr, consts, em.vars, &em.regs, cx, cur);
+    emit_leave(b, ctx_ptr, consts, em, cx, cur);
 }
 
 /// The most cycles `step` can take: 2 for a delayed branch with its slot, else 1 (see
@@ -474,23 +523,31 @@ fn emit_cycles_fit(b: &mut FunctionBuilder, cycles: Value, margin: u64, cycle_li
     b.ins().icmp(IntCC::UnsignedLessThan, end, cycle_limit)
 }
 
-/// Emit the cycle check before a step that may take up to `cycles` cycles: when `cycles + the
-/// run's cycles >= cycle_limit`, jump to `exit`; otherwise continue in a new block, where the
-/// builder is left.
-fn emit_step_fits(b: &mut FunctionBuilder, vars: Vars, k: Consts, cycles: u64, exit: Block) {
-    let run = b.use_var(vars.cycles);
-    let end = b.ins().iadd_imm_u(run, cycles as i64);
+/// Emit the exact-timing cycle check before a step that may take up to `cycles` cycles: when
+/// `cycles + the run's cycles >= cycle_limit`, take a cold exit that flushes and returns 0;
+/// otherwise continue in a new block, where the builder is left.
+fn emit_step_fits(b: &mut FunctionBuilder, ctx_ptr: Value, em: &InlineEmitter, k: Consts, cycles: u64) {
+    let run = b.use_var(em.vars.cycles);
+    let end = b.ins().iadd_imm_u(run, (em.pending_cycles + cycles) as i64);
     let over = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, end, k.cycle_limit);
+    let exit_blk = b.create_block();
+    b.set_cold_block(exit_blk);
     let go = b.create_block();
-    b.ins().brif(over, exit, &[], go, &[]);
+    b.ins().brif(over, exit_blk, &[], go, &[]);
+
+    b.switch_to_block(exit_blk);
+    em.regs.flush(b);
+    let _ = em.store_state(b, ctx_ptr, true);
+    let zero = b.ins().iconst(types::I64, 0);
+    b.ins().return_(&[zero]);
+
     b.switch_to_block(go);
 }
 
 /// A conditional branch (BT or BF) in the middle of a unit. Taken, the step's PC and run state are
 /// set for the target: a region edge when the target is a unit of the region, otherwise the block
-/// leaves and chains to the target under `key`. Not taken, the step falls through. The builder is
-/// left in the block where the next step starts, which is returned. The branch reads T only, so
-/// the key does not change.
+/// leaves and chains to the target under `key`. Not taken, the step falls through with deferred
+/// bookkeeping. The builder is left in the not-taken continuation block.
 #[allow(clippy::too_many_arguments, reason = "the step's context, one value each")]
 fn side_branch(
     b: &mut FunctionBuilder,
@@ -501,35 +558,47 @@ fn side_branch(
     step: StepInfo,
     op: Op,
     key: Key,
-) -> Block {
+) {
     let t_flag = em.regs.get(b, Reg::T);
     let taken_flag = if op == Op::Bt { t_flag } else { b.ins().bxor_imm_u(t_flag, 1) };
     let taken = b.create_block();
     let cont = b.create_block();
     b.ins().brif(taken_flag, taken, &[], cont, &[]);
 
+    let saved_cyc = em.pending_cycles;
+    let saved_stp = em.pending_steps;
+    let saved_unflushed = em.regs.unflushed_mask();
+
     b.switch_to_block(taken);
     let target_pc = branch_target(step.pc, step.raw, false);
-    let target = b.ins().iconst(types::I32, i64::from(target_pc));
-    finish_dyn(b, em.vars, target, step.pc, false, 1, 1, step.pc);
+    em.pending_cycles = saved_cyc + 1;
+    em.pending_steps = saved_stp + 1;
+    em.meta = MetaState::Known {
+        next_pc: PcVal::Const(target_pc),
+        cur_pc: step.pc,
+        in_slot: false,
+        last_pc: step.pc,
+    };
     let region = cx.region;
     if let Some(t) = region.target(target_pc, key) {
+        em.materialize(b, ctx_ptr);
         let site = cx.site(SITE_EDGE);
         let fail = b.create_block();
         emit_edge(b, k, em.vars, cx, t, None, site, fail);
         b.switch_to_block(fail);
     }
-    emit_leave(b, ctx_ptr, k, em.vars, &em.regs, cx, key);
+    emit_leave(b, ctx_ptr, k, em, cx, key);
 
-    // The not-taken path finishes this step, then jumps to the block where the next step starts:
-    // a native loop back to the next step must not run this step's bookkeeping again.
     b.switch_to_block(cont);
-    let next = b.ins().iconst(types::I32, i64::from(step.pc.wrapping_add(2)));
-    finish_dyn(b, em.vars, next, step.pc, false, 1, 1, step.pc);
-    let head = b.create_block();
-    b.ins().jump(head, &[]);
-    b.switch_to_block(head);
-    head
+    em.regs.set_unflushed_mask(saved_unflushed);
+    em.pending_cycles = saved_cyc + 1;
+    em.pending_steps = saved_stp + 1;
+    em.meta = MetaState::Known {
+        next_pc: PcVal::Const(step.pc.wrapping_add(2)),
+        cur_pc: step.pc,
+        in_slot: false,
+        last_pc: step.pc,
+    };
 }
 
 /// Emit the test of a region edge to unit `t`. When `pc` is given, the CPU's PC must be it. The
@@ -571,18 +640,18 @@ fn emit_leave(
     b: &mut FunctionBuilder,
     ctx_ptr: Value,
     k: Consts,
-    vars: Vars,
-    regs: &RegCache,
+    em: &InlineEmitter,
     cx: &mut Cx,
     key: Key,
 ) {
-    regs.flush(b);
-    vars.store(b, ctx_ptr, k.cpu);
+    em.regs.flush(b);
+    let (cycles, steps, const_pc, pc_val) = em.store_state(b, ctx_ptr, false);
     let site = cx.site(SITE_EXIT);
     bump(b, cx.counters, site);
     let no_chain = b.create_block();
-    emit_chain(b, ctx_ptr, k.cpu, key, no_chain, cx.hot, cx.margin);
+    emit_chain(b, ctx_ptr, k, key, cycles, steps, const_pc, pc_val, no_chain, cx.hot, cx.margin);
     b.switch_to_block(no_chain);
+    em.store_tail_meta(b);
     let zero = b.ins().iconst(types::I64, 0);
     b.ins().return_(&[zero]);
 }
@@ -599,52 +668,74 @@ fn bump(b: &mut FunctionBuilder, counters: u64, site: usize) {
     b.ins().store(trusted, v, at, 0);
 }
 
-/// Jump to `stop` when the loop-stop bit of `pc` (an `i32` value) is set, else to `go` (see
-/// [`BlockCtx::stops`]). Bit `(pc >> 1) & (STOP_BITS - 1)`, stored in byte `bit >> 3`.
-fn emit_stop_test(b: &mut FunctionBuilder, ctx_ptr: Value, pc: Value, stop: Block, go: Block) {
+/// Jump to `stop` when the loop-stop bit of `pc` is set, else to `go` (see [`BlockCtx::stops`]).
+/// Bit `(pc >> 1) & (STOP_BITS - 1)`, stored in byte `bit >> 3`. When `const_pc` is known, the
+/// byte offset and bit mask are folded at compile time.
+fn emit_stop_test(b: &mut FunctionBuilder, ctx_ptr: Value, const_pc: Option<u32>, pc: Value, stop: Block, go: Block) {
     let trusted = MemFlagsData::trusted();
-    let idx = b.ins().ushr_imm_u(pc, 1);
-    let idx = b.ins().band_imm_u(idx, (STOP_BITS - 1) as i64);
-    let byte = b.ins().ushr_imm_u(idx, 3);
-    let byte = b.ins().uextend(types::I64, byte);
     let bits = b.ins().load(types::I64, trusted, ctx_ptr, std::mem::offset_of!(BlockCtx, stops) as i32);
-    let at = b.ins().iadd(bits, byte);
-    let word = b.ins().load(types::I8, trusted, at, 0);
-    let word = b.ins().uextend(types::I32, word);
-    let shift = b.ins().band_imm_u(idx, 7);
-    let set = b.ins().ushr(word, shift);
-    let hit = b.ins().band_imm_u(set, 1);
+    let hit = if let Some(c) = const_pc {
+        let idx = (c >> 1) & (STOP_BITS as u32 - 1);
+        let byte = (idx >> 3) as i32;
+        let mask = 1i64 << (idx & 7);
+        let word = b.ins().load(types::I8, trusted, bits, byte);
+        let word = b.ins().uextend(types::I32, word);
+        b.ins().band_imm_u(word, mask)
+    } else {
+        let idx = b.ins().ushr_imm_u(pc, 1);
+        let idx = b.ins().band_imm_u(idx, (STOP_BITS - 1) as i64);
+        let byte = b.ins().ushr_imm_u(idx, 3);
+        let byte = b.ins().uextend(types::I64, byte);
+        let at = b.ins().iadd(bits, byte);
+        let word = b.ins().load(types::I8, trusted, at, 0);
+        let word = b.ins().uextend(types::I32, word);
+        let shift = b.ins().band_imm_u(idx, 7);
+        let set = b.ins().ushr(word, shift);
+        b.ins().band_imm_u(set, 1)
+    };
     b.ins().brif(hit, stop, &[], go, &[]);
 }
 
 /// Emit the chaining epilogue: look up the link for the CPU's PC under `key` and return its entry
-/// when the run's budgets allow it (the entry cycle test of the timing mode, `cycles + margin <
-/// cycle_limit`, and all its steps fit the step limit); otherwise jump to `no_chain`. The caller
-/// has written the run state and the registers to memory, because the budget check reads the run
-/// totals there.
-///
-/// With `hot`, every attempt counts in the link slot first (the `hits` field); the attempt that
-/// reaches `hot` goes to `no_chain` instead, so that the dispatcher sees the block and can form a
-/// region from it.
-fn emit_chain(b: &mut FunctionBuilder, ctx_ptr: Value, cpu_ptr: Value, key: Key, no_chain: Block, hot: Option<u64>, margin: u64) {
+/// when the run's budgets allow it; otherwise jump to `no_chain`. Uses the live `cycles`, `steps`,
+/// `pc` and `Consts` values directly without reloading them from memory.
+#[allow(clippy::too_many_arguments, reason = "the chain's live state, key, budgets and target")]
+fn emit_chain(
+    b: &mut FunctionBuilder,
+    ctx_ptr: Value,
+    k: Consts,
+    key: Key,
+    cycles: Value,
+    steps: Value,
+    const_pc: Option<u32>,
+    pc: Value,
+    no_chain: Block,
+    hot: Option<u64>,
+    margin: u64,
+) {
     let trusted = MemFlagsData::trusted();
     let ctx_off = |field: usize| field as i32;
-    let pc = b.ins().load(types::I32, trusted, cpu_ptr, std::mem::offset_of!(sh4::Cpu, pc) as i32);
     let go = b.create_block();
-    emit_stop_test(b, ctx_ptr, pc, no_chain, go);
+    emit_stop_test(b, ctx_ptr, const_pc, pc, no_chain, go);
     b.switch_to_block(go);
-    // slot =((pc >> 1) ^ (pc >> 13) ^ key) & (DIRECT_SLOTS - 1), the same slot as `direct_slot`
-    let p1 = b.ins().ushr_imm_u(pc, 1);
-    let p13 = b.ins().ushr_imm_u(pc, 13);
-    let mix = b.ins().bxor(p1, p13);
     let key_v = b.ins().iconst(types::I32, i64::from(key.bits()));
-    let mix = b.ins().bxor(mix, key_v);
-    let slot = b.ins().band_imm_u(mix, (DIRECT_SLOTS - 1) as i64);
-    let slot = b.ins().uextend(types::I64, slot);
-    let stride = b.ins().iconst(types::I64, std::mem::size_of::<Link>() as i64);
-    let offset = b.ins().imul(slot, stride);
     let links = b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, links)));
-    let link = b.ins().iadd(links, offset);
+    let link = if let Some(c) = const_pc {
+        let slot = (((c >> 1) ^ (c >> 13) ^ u32::from(key.bits())) as usize) & (DIRECT_SLOTS - 1);
+        let offset = (slot * std::mem::size_of::<Link>()) as i64;
+        b.ins().iadd_imm_u(links, offset)
+    } else {
+        // slot = ((pc >> 1) ^ (pc >> 13) ^ key) & (DIRECT_SLOTS - 1), the same slot as `direct_slot`
+        let p1 = b.ins().ushr_imm_u(pc, 1);
+        let p13 = b.ins().ushr_imm_u(pc, 13);
+        let mix = b.ins().bxor(p1, p13);
+        let mix = b.ins().bxor(mix, key_v);
+        let slot = b.ins().band_imm_u(mix, (DIRECT_SLOTS - 1) as i64);
+        let slot = b.ins().uextend(types::I64, slot);
+        let stride = b.ins().iconst(types::I64, std::mem::size_of::<Link>() as i64);
+        let offset = b.ins().imul(slot, stride);
+        b.ins().iadd(links, offset)
+    };
     if let Some(hot) = hot {
         let hits_at = std::mem::offset_of!(Link, hits) as i32;
         let hits = b.ins().load(types::I64, trusted, link, hits_at);
@@ -659,17 +750,13 @@ fn emit_chain(b: &mut FunctionBuilder, ctx_ptr: Value, cpu_ptr: Value, key: Key,
     let l_key = b.ins().load(types::I32, trusted, link, std::mem::offset_of!(Link, key) as i32);
     let l_func = b.ins().load(types::I64, trusted, link, std::mem::offset_of!(Link, func) as i32);
     let l_steps = b.ins().load(types::I64, trusted, link, std::mem::offset_of!(Link, steps) as i32);
-    let cycles = b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, cycles)));
-    let steps = b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, steps)));
-    let cycle_limit = b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, cycle_limit)));
-    let step_limit = b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, step_limit)));
     // Same block as the CPU asks for, linked, and within both budgets.
     let same_pc = b.ins().icmp(IntCC::Equal, l_pc, pc);
     let same_key = b.ins().icmp(IntCC::Equal, l_key, key_v);
     let linked = b.ins().icmp_imm_u(IntCC::NotEqual, l_func, 0);
-    let in_cycles = emit_cycles_fit(b, cycles, margin, cycle_limit);
+    let in_cycles = emit_cycles_fit(b, cycles, margin, k.cycle_limit);
     let end_steps = b.ins().iadd(steps, l_steps);
-    let in_steps = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_steps, step_limit);
+    let in_steps = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_steps, k.step_limit);
     let c1 = b.ins().band(same_pc, same_key);
     let c2 = b.ins().band(linked, in_cycles);
     let c3 = b.ins().band(c1, c2);
@@ -681,40 +768,43 @@ fn emit_chain(b: &mut FunctionBuilder, ctx_ptr: Value, cpu_ptr: Value, key: Key,
 }
 
 /// Emit the native-loop test at the end of a unit: when the CPU's PC is `target_pc` (the start of
-/// step `head`) and the pass of `pass_steps` steps fits both budgets of the run, jump to `head`;
-/// otherwise jump to `no_loop`. The budgets are those of chaining: the entry cycle test of the
-/// timing mode, `cycles + margin < cycle_limit` (in exact timing the pass's first step must end
-/// strictly before the limit, and each later step checks the limit itself), and all its steps
-/// must fit the step limit. The run state is read from the variables, not from memory, because
-/// the loop does not write it back.
+/// step `head`) and the pass of `pass_steps` steps fits both budgets of the run, materialize the
+/// pending state and jump to `head`; otherwise jump to `no_loop`.
 #[allow(clippy::too_many_arguments, reason = "the loop's budget and target, one value each")]
 fn emit_loop_back(
     b: &mut FunctionBuilder,
     ctx_ptr: Value,
-    vars: Vars,
+    em: &mut InlineEmitter,
+    k: Consts,
     margin: u64,
     target_pc: u32,
     pass_steps: u64,
     head: Block,
     no_loop: Block,
 ) {
-    let trusted = MemFlagsData::trusted();
-    let ctx_off = |field: usize| field as i32;
-    let pc = b.use_var(vars.pc);
-    let at_target = b.ins().icmp_imm_u(IntCC::Equal, pc, i64::from(target_pc));
-    let cycles = b.use_var(vars.cycles);
-    let cycle_limit = b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, cycle_limit)));
-    let in_cycles = emit_cycles_fit(b, cycles, margin, cycle_limit);
-    let steps = b.use_var(vars.steps);
+    let (const_pc, pc) = em.current_pc(b);
+    let cycles = em.current_cycles(b);
+    let steps = em.current_steps(b);
+    let in_cycles = emit_cycles_fit(b, cycles, margin, k.cycle_limit);
     let end_steps = b.ins().iadd_imm_u(steps, pass_steps as i64);
-    let step_limit = b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, step_limit)));
-    let in_steps = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_steps, step_limit);
-    let ok = b.ins().band(at_target, in_cycles);
-    let ok = b.ins().band(ok, in_steps);
+    let in_steps = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_steps, k.step_limit);
+    let mut ok = b.ins().band(in_cycles, in_steps);
+    if const_pc != Some(target_pc) {
+        let at_target = b.ins().icmp_imm_u(IntCC::Equal, pc, i64::from(target_pc));
+        ok = b.ins().band(ok, at_target);
+    }
     // A loop head the dispatcher must see leaves the run instead (see `emit_stop_test`).
     let check = b.create_block();
     b.ins().brif(ok, check, &[], no_loop, &[]);
     b.switch_to_block(check);
+    let take = b.create_block();
     let target = b.ins().iconst(types::I32, i64::from(target_pc));
-    emit_stop_test(b, ctx_ptr, target, no_loop, head);
+    emit_stop_test(b, ctx_ptr, Some(target_pc), target, no_loop, take);
+
+    b.switch_to_block(take);
+    let saved = (em.pending_cycles, em.pending_steps, em.meta);
+    em.materialize(b, ctx_ptr);
+    b.ins().jump(head, &[]);
+    // Restore `em` for the `no_loop` path, which branches around `take`.
+    (em.pending_cycles, em.pending_steps, em.meta) = saved;
 }

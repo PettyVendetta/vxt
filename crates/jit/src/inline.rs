@@ -269,10 +269,9 @@ mod off {
 }
 
 /// The run state a block keeps in Cranelift variables: the run's totals (`cycles`, `steps`,
-/// `last_pc` in the context) and the CPU's retirement and PC fields. The variables are the
-/// authority while the block runs. They are written back ([`Vars::store`]) before a helper call
-/// (which reads and writes the same fields), before a chain, and before the block returns, and
-/// read back ([`Vars::load`]) after a helper call and at block entry.
+/// `last_pc` in the context) and the CPU's PC / slot fields. Straight-line inline steps defer
+/// updates in [`InlineEmitter`]'s pending state and materialize them into these variables only at
+/// control-flow merges, helper calls, and exits. `Cpu::retired` is accounted in `runtime::execute`.
 #[derive(Clone, Copy)]
 pub struct Vars {
     /// Cycles of the completed steps of the run (`BlockCtx::cycles`).
@@ -281,14 +280,33 @@ pub struct Vars {
     pub steps: Variable,
     /// PC of the last completed step (`BlockCtx::last_pc`).
     pub last_pc: Variable,
-    /// `Cpu::retired`.
-    pub retired: Variable,
     /// `Cpu::pc`.
     pub pc: Variable,
     /// `Cpu::cur_pc`.
     pub cur_pc: Variable,
     /// `Cpu::in_slot`.
     pub in_slot: Variable,
+}
+
+/// Where the next PC lives when a step's metadata is known at compile time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PcVal {
+    /// Known compile-time constant PC.
+    Const(u32),
+    /// Held in [`Vars::pc`].
+    Var,
+}
+
+/// Where `pc`, `last_pc`, `cur_pc` and `in_slot` currently live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetaState {
+    /// Memory already holds the exact `last_pc`, `cur_pc`, `in_slot` and `pc` (at entry before any
+    /// inline step has completed, or right after a non-exiting helper call).
+    Unchanged,
+    /// Known from the most recently completed inline step; not yet written to [`Vars`] or memory.
+    Known { next_pc: PcVal, cur_pc: u32, in_slot: bool, last_pc: u32 },
+    /// Live in [`Vars`] (at merge points: loop heads, region unit heads, after `BT/S`/`BF/S`).
+    InVars,
 }
 
 impl Vars {
@@ -298,49 +316,35 @@ impl Vars {
             cycles: b.declare_var(types::I64),
             steps: b.declare_var(types::I64),
             last_pc: b.declare_var(types::I32),
-            retired: b.declare_var(types::I64),
             pc: b.declare_var(types::I32),
             cur_pc: b.declare_var(types::I32),
             in_slot: b.declare_var(types::I8),
         }
     }
 
-    /// Define every variable from the context and the CPU (`cpu` is the function's CPU pointer).
-    pub fn load(self, b: &mut FunctionBuilder, ctx: Value, cpu: Value) {
+    /// Load `cycles` and `steps` from `ctx` (always needed at function entry).
+    pub fn load_counts(self, b: &mut FunctionBuilder, ctx: Value) {
         let trusted = MemFlagsData::trusted();
         let v = b.ins().load(types::I64, trusted, ctx, off::CTX_CYCLES);
         b.def_var(self.cycles, v);
         let v = b.ins().load(types::I64, trusted, ctx, off::CTX_STEPS);
         b.def_var(self.steps, v);
+    }
+
+    /// Load the metadata fields (`last_pc`, `cur_pc`, `in_slot`, and optionally `pc`) from memory.
+    pub fn load_meta(self, b: &mut FunctionBuilder, ctx: Value, cpu: Value, const_pc: Option<u32>) {
+        let trusted = MemFlagsData::trusted();
         let v = b.ins().load(types::I32, trusted, ctx, off::CTX_LAST_PC);
         b.def_var(self.last_pc, v);
-        let v = b.ins().load(types::I64, trusted, cpu, cpu_off::RETIRED as i32);
-        b.def_var(self.retired, v);
-        let v = b.ins().load(types::I32, trusted, cpu, cpu_off::PC as i32);
+        let v = match const_pc {
+            Some(pc) => b.ins().iconst(types::I32, i64::from(pc)),
+            None => b.ins().load(types::I32, trusted, cpu, cpu_off::PC as i32),
+        };
         b.def_var(self.pc, v);
         let v = b.ins().load(types::I32, trusted, cpu, cpu_off::CUR_PC as i32);
         b.def_var(self.cur_pc, v);
         let v = b.ins().load(types::I8, trusted, cpu, cpu_off::IN_SLOT as i32);
         b.def_var(self.in_slot, v);
-    }
-
-    /// Write every variable to the context and the CPU.
-    pub fn store(self, b: &mut FunctionBuilder, ctx: Value, cpu: Value) {
-        let trusted = MemFlagsData::trusted();
-        let v = b.use_var(self.cycles);
-        b.ins().store(trusted, v, ctx, off::CTX_CYCLES);
-        let v = b.use_var(self.steps);
-        b.ins().store(trusted, v, ctx, off::CTX_STEPS);
-        let v = b.use_var(self.last_pc);
-        b.ins().store(trusted, v, ctx, off::CTX_LAST_PC);
-        let v = b.use_var(self.retired);
-        b.ins().store(trusted, v, cpu, cpu_off::RETIRED as i32);
-        let v = b.use_var(self.pc);
-        b.ins().store(trusted, v, cpu, cpu_off::PC as i32);
-        let v = b.use_var(self.cur_pc);
-        b.ins().store(trusted, v, cpu, cpu_off::CUR_PC as i32);
-        let v = b.use_var(self.in_slot);
-        b.ins().store(trusted, v, cpu, cpu_off::IN_SLOT as i32);
     }
 }
 
@@ -363,56 +367,371 @@ pub struct InlineEmitter {
     pub key: Key,
     /// The cached guest registers (see [`RegCache`]).
     pub regs: RegCache,
+    /// Shared cold tail block `(pc: I32)` that invokes `helper(ctx, pc)` and returns 0. Created
+    /// lazily on the first inline memory slow path so pure-ALU blocks stay leaf functions.
+    pub slow_call: Option<Block>,
+    /// Deferred cycle delta since `vars.cycles`.
+    pub pending_cycles: u64,
+    /// Deferred step delta since `vars.steps`.
+    pub pending_steps: u64,
+    /// Where `pc`, `last_pc`, `cur_pc` and `in_slot` currently live.
+    pub meta: MetaState,
 }
 
 impl InlineEmitter {
-    /// Emit one step. Returns the packed `(cycles << 1) | exit` value.
-    pub fn emit(&mut self, b: &mut FunctionBuilder, ctx: Value, step: StepInfo) -> Value {
-        let v = self.vars;
+    /// Current run cycles (`vars.cycles + pending_cycles`).
+    pub fn current_cycles(&self, b: &mut FunctionBuilder) -> Value {
+        let c = b.use_var(self.vars.cycles);
+        if self.pending_cycles == 0 { c } else { b.ins().iadd_imm_u(c, self.pending_cycles as i64) }
+    }
+
+    /// Current run steps (`vars.steps + pending_steps`).
+    pub fn current_steps(&self, b: &mut FunctionBuilder) -> Value {
+        let s = b.use_var(self.vars.steps);
+        if self.pending_steps == 0 { s } else { b.ins().iadd_imm_u(s, self.pending_steps as i64) }
+    }
+
+    /// Current next PC as `(Some(const_pc), value)` when known at compile time, else `(None, value)`.
+    pub fn current_pc(&self, b: &mut FunctionBuilder) -> (Option<u32>, Value) {
+        match self.meta {
+            MetaState::Known { next_pc: PcVal::Const(pc), .. } => {
+                (Some(pc), b.ins().iconst(types::I32, i64::from(pc)))
+            }
+            MetaState::Known { next_pc: PcVal::Var, .. } | MetaState::InVars => (None, b.use_var(self.vars.pc)),
+            MetaState::Unchanged => {
+                let pc = b.ins().load(types::I32, MemFlagsData::trusted(), self.regs.k.cpu, cpu_off::PC as i32);
+                (None, pc)
+            }
+        }
+    }
+
+    /// Materialize pending deltas and metadata into [`Vars`] (for merge points: loop heads, region
+    /// edges, conditional delayed branches).
+    pub fn materialize(&mut self, b: &mut FunctionBuilder, ctx: Value) {
+        if self.pending_cycles != 0 {
+            let c = self.current_cycles(b);
+            b.def_var(self.vars.cycles, c);
+            self.pending_cycles = 0;
+        }
+        if self.pending_steps != 0 {
+            let s = self.current_steps(b);
+            b.def_var(self.vars.steps, s);
+            self.pending_steps = 0;
+        }
+        match self.meta {
+            MetaState::InVars => {}
+            MetaState::Unchanged => {
+                self.vars.load_meta(b, ctx, self.regs.k.cpu, None);
+                self.meta = MetaState::InVars;
+            }
+            MetaState::Known { next_pc, cur_pc, in_slot, last_pc } => {
+                if let PcVal::Const(pc) = next_pc {
+                    let v = b.ins().iconst(types::I32, i64::from(pc));
+                    b.def_var(self.vars.pc, v);
+                }
+                let cur = b.ins().iconst(types::I32, i64::from(cur_pc));
+                b.def_var(self.vars.cur_pc, cur);
+                let slot = b.ins().iconst(types::I8, i64::from(in_slot));
+                b.def_var(self.vars.in_slot, slot);
+                let last = b.ins().iconst(types::I32, i64::from(last_pc));
+                b.def_var(self.vars.last_pc, last);
+                self.meta = MetaState::InVars;
+            }
+        }
+    }
+
+    /// Store the run state to `ctx` and `cpu`. When `full` is false (chaining into another block),
+    /// `cpu.cur_pc` and `cpu.in_slot` are deferred to [`Self::store_tail_meta`] on the no-chain
+    /// exit, because the chained block's first step always overwrites them before returning.
+    /// Returns `(cycles, steps, const_pc, pc_val)`.
+    pub fn store_state(&self, b: &mut FunctionBuilder, ctx: Value, full: bool) -> (Value, Value, Option<u32>, Value) {
+        let trusted = MemFlagsData::trusted();
+        let cpu = self.regs.k.cpu;
+        let cycles = self.current_cycles(b);
+        let steps = self.current_steps(b);
+        let (const_pc, pc_val) = self.current_pc(b);
+        if self.meta == MetaState::Unchanged && self.pending_cycles == 0 && self.pending_steps == 0 {
+            // Memory already holds every field; nothing to store.
+            return (cycles, steps, const_pc, pc_val);
+        }
+        b.ins().store(trusted, cycles, ctx, off::CTX_CYCLES);
+        b.ins().store(trusted, steps, ctx, off::CTX_STEPS);
+        match self.meta {
+            MetaState::Unchanged => {}
+            MetaState::Known { cur_pc, in_slot, last_pc, .. } => {
+                let last = b.ins().iconst(types::I32, i64::from(last_pc));
+                b.ins().store(trusted, last, ctx, off::CTX_LAST_PC);
+                b.ins().store(trusted, pc_val, cpu, cpu_off::PC as i32);
+                if full {
+                    let cur = b.ins().iconst(types::I32, i64::from(cur_pc));
+                    b.ins().store(trusted, cur, cpu, cpu_off::CUR_PC as i32);
+                    let slot = b.ins().iconst(types::I8, i64::from(in_slot));
+                    b.ins().store(trusted, slot, cpu, cpu_off::IN_SLOT as i32);
+                }
+            }
+            MetaState::InVars => {
+                let last = b.use_var(self.vars.last_pc);
+                b.ins().store(trusted, last, ctx, off::CTX_LAST_PC);
+                b.ins().store(trusted, pc_val, cpu, cpu_off::PC as i32);
+                if full {
+                    let cur = b.use_var(self.vars.cur_pc);
+                    b.ins().store(trusted, cur, cpu, cpu_off::CUR_PC as i32);
+                    let slot = b.use_var(self.vars.in_slot);
+                    b.ins().store(trusted, slot, cpu, cpu_off::IN_SLOT as i32);
+                }
+            }
+        }
+        (cycles, steps, const_pc, pc_val)
+    }
+
+    /// Store `cpu.cur_pc` and `cpu.in_slot` on the no-chain path (when `store_state(..., false)`
+    /// omitted them).
+    pub fn store_tail_meta(&self, b: &mut FunctionBuilder) {
+        let trusted = MemFlagsData::trusted();
+        let cpu = self.regs.k.cpu;
+        match self.meta {
+            MetaState::Unchanged => {}
+            MetaState::Known { cur_pc, in_slot, .. } => {
+                let cur = b.ins().iconst(types::I32, i64::from(cur_pc));
+                b.ins().store(trusted, cur, cpu, cpu_off::CUR_PC as i32);
+                let slot = b.ins().iconst(types::I8, i64::from(in_slot));
+                b.ins().store(trusted, slot, cpu, cpu_off::IN_SLOT as i32);
+            }
+            MetaState::InVars => {
+                let cur = b.use_var(self.vars.cur_pc);
+                b.ins().store(trusted, cur, cpu, cpu_off::CUR_PC as i32);
+                let slot = b.use_var(self.vars.in_slot);
+                b.ins().store(trusted, slot, cpu, cpu_off::IN_SLOT as i32);
+            }
+        }
+    }
+
+    /// Get or create the shared cold tail block `(pc: I32)` for memory slow paths.
+    fn slow_call_block(&mut self, b: &mut FunctionBuilder) -> Block {
+        if let Some(blk) = self.slow_call {
+            return blk;
+        }
+        let blk = b.create_block();
+        b.append_block_param(blk, types::I32);
+        b.set_cold_block(blk);
+        self.slow_call = Some(blk);
+        blk
+    }
+
+    /// Emit the body of a cold memory slow path: flush all dirty registers, write the pre-step
+    /// run state to memory, and jump to the shared `slow_call(step_pc)` tail (which runs
+    /// `jit_step` and returns 0 without rejoining the hot path).
+    fn emit_slow_tail(&mut self, b: &mut FunctionBuilder, ctx: Value, slow: Block, step_pc: u32) {
+        let slow_call = self.slow_call_block(b);
+        let cur = b.current_block().expect("hot block active");
+        b.switch_to_block(slow);
+        self.regs.flush(b);
+        let _ = self.store_state(b, ctx, true);
+        let pc_val = b.ins().iconst(types::I32, i64::from(step_pc));
+        b.ins().jump(slow_call, &[pc_val.into()]);
+        b.switch_to_block(cur);
+    }
+
+    /// Emit one step. Inline steps never exit on their fast path (a failed memory check takes a
+    /// non-rejoining cold tail exit); non-inline helper steps branch to a cold exit block if
+    /// `jit_step` signals exit.
+    pub fn emit(&mut self, b: &mut FunctionBuilder, ctx: Value, step: StepInfo, is_last: bool) {
         let mode = Mode::of(self.key);
         let fp = Footprint::of_step(step, self.key);
         let Some(plan) = plan(step, self.key) else {
-            return helper_call(b, ctx, self.helper, v, &mut self.regs, step.pc, fp);
+            self.emit_helper_step(b, ctx, step.pc, fp, is_last);
+            return;
         };
-        let helper = self.helper;
-        let rc = &mut self.regs;
         let next_pc = step.pc.wrapping_add(2);
         match plan {
             Plan::Simple(op) => {
-                let access = mem_access(b, rc, op, step.pc, step.raw, mode);
-                with_access(b, ctx, access, helper, step.pc, fp, v, rc, |b, rc, ptr| {
-                    effect(b, rc, op, step.raw, step.pc, ptr, mode);
-                    finish(b, v, next_pc, step.pc, false, 1, 1, step.pc);
-                })
+                let access = mem_access(b, &mut self.regs, op, step.pc, step.raw, mode);
+                let ptr = access.map(|acc| {
+                    let slow = b.create_block();
+                    b.set_cold_block(slow);
+                    let ptr = check_ram(b, self.regs.k, acc, slow);
+                    self.emit_slow_tail(b, ctx, slow, step.pc);
+                    ptr
+                });
+                effect(b, &mut self.regs, op, step.raw, step.pc, ptr, mode);
+                self.pending_cycles += 1;
+                self.pending_steps += 1;
+                self.meta = MetaState::Known {
+                    next_pc: PcVal::Const(next_pc),
+                    cur_pc: step.pc,
+                    in_slot: false,
+                    last_pc: step.pc,
+                };
             }
             Plan::Branch { op, slot: None } => {
-                // BT/BF: taken jumps to the target, not taken falls through; one cycle either way.
-                let t = t_bit(b, rc);
+                // BT/BF at the end of a unit: taken jumps to the target, not taken falls through.
+                let t = t_bit(b, &mut self.regs);
                 let taken = if op == Op::Bt { t } else { b.ins().bxor_imm_u(t, 1) };
                 let target = b.ins().iconst(types::I32, i64::from(branch_target(step.pc, step.raw, false)));
                 let fall = b.ins().iconst(types::I32, i64::from(next_pc));
                 let pc_next = b.ins().select(taken, target, fall);
-                finish_dyn(b, v, pc_next, step.pc, false, 1, 1, step.pc);
-                b.ins().iconst(types::I32, 0)
+                b.def_var(self.vars.pc, pc_next);
+                self.pending_cycles += 1;
+                self.pending_steps += 1;
+                self.meta = MetaState::Known {
+                    next_pc: PcVal::Var,
+                    cur_pc: step.pc,
+                    in_slot: false,
+                    last_pc: step.pc,
+                };
             }
             Plan::Branch { op: op @ (Op::BtS | Op::BfS), slot: Some(slot) } => {
-                cond_slot(b, ctx, helper, rc, v, fp, step, op, slot, mode)
+                self.emit_cond_slot(b, ctx, step, op, slot, mode);
             }
             Plan::Branch { op, slot: Some(slot) } => {
                 // Unconditional delayed branch. Its target is read before the slot runs.
                 let slot_pc = next_pc;
-                let slot_access = mem_access(b, rc, slot, slot_pc, step.slot, mode);
-                with_access(b, ctx, slot_access, helper, step.pc, fp, v, rc, |b, rc, ptr| {
-                    let target = unconditional_target(b, rc, op, step.pc, step.raw);
-                    if matches!(op, Op::Bsr | Op::Jsr) {
-                        let link = b.ins().iconst(types::I32, i64::from(step.pc.wrapping_add(4)));
-                        rc.set(b, Reg::PR, link);
+                let slot_access = mem_access(b, &mut self.regs, slot, slot_pc, step.slot, mode);
+                let ptr = slot_access.map(|acc| {
+                    let slow = b.create_block();
+                    b.set_cold_block(slow);
+                    let ptr = check_ram(b, self.regs.k, acc, slow);
+                    self.emit_slow_tail(b, ctx, slow, step.pc);
+                    ptr
+                });
+                let const_target = match op {
+                    Op::Bra | Op::Bsr => Some(branch_target(step.pc, step.raw, true)),
+                    _ => None,
+                };
+                let target = if const_target.is_none() {
+                    Some(unconditional_target(b, &mut self.regs, op, step.pc, step.raw))
+                } else {
+                    None
+                };
+                if matches!(op, Op::Bsr | Op::Jsr) {
+                    let link = b.ins().iconst(types::I32, i64::from(step.pc.wrapping_add(4)));
+                    self.regs.set(b, Reg::PR, link);
+                }
+                effect(b, &mut self.regs, slot, step.slot, slot_pc, ptr, mode);
+                self.pending_cycles += 2;
+                self.pending_steps += 1;
+                let next_pc = match (const_target, target) {
+                    (Some(c), _) => PcVal::Const(c),
+                    (None, Some(v)) => {
+                        b.def_var(self.vars.pc, v);
+                        PcVal::Var
                     }
-                    effect(b, rc, slot, step.slot, slot_pc, ptr, mode);
-                    finish_dyn(b, v, target, slot_pc, true, 2, 2, step.pc);
-                })
+                    _ => unreachable!(),
+                };
+                self.meta = MetaState::Known {
+                    next_pc,
+                    cur_pc: slot_pc,
+                    in_slot: true,
+                    last_pc: step.pc,
+                };
             }
         }
+    }
+
+    /// Emit a non-inline step via `jit_step`. If `jit_step` signals exit, a cold exit block
+    /// flushes only the remaining dirty registers (those outside `fp`) and returns 0 without
+    /// touching `ctx`/`cpu` run state (already written by `jit_step`).
+    fn emit_helper_step(&mut self, b: &mut FunctionBuilder, ctx: Value, pc: u32, fp: Footprint, is_last: bool) {
+        let flush_mask = fp.read | fp.write;
+        self.regs.flush_regs(b, flush_mask);
+        let _ = self.store_state(b, ctx, true);
+        let pc_val = b.ins().iconst(types::I32, i64::from(pc));
+        let call = b.ins().call(self.helper, &[ctx, pc_val]);
+        let packed = b.inst_results(call)[0];
+        let leave = b.ins().band_imm_u(packed, 1);
+        let exit_blk = b.create_block();
+        b.set_cold_block(exit_blk);
+        let cont = b.create_block();
+        b.ins().brif(leave, exit_blk, &[], cont, &[]);
+
+        b.switch_to_block(exit_blk);
+        self.regs.flush_regs(b, !flush_mask);
+        let zero = b.ins().iconst(types::I64, 0);
+        b.ins().return_(&[zero]);
+
+        b.switch_to_block(cont);
+        self.vars.load_counts(b, ctx);
+        self.pending_cycles = 0;
+        self.pending_steps = 0;
+        if is_last {
+            self.vars.load_meta(b, ctx, self.regs.k.cpu, None);
+            self.meta = MetaState::InVars;
+        } else {
+            self.meta = MetaState::Unchanged;
+        }
+        self.regs.reload_regs(b, fp.write);
+        self.regs.forget(fp.write);
+    }
+
+    /// BT/S and BF/S: when taken, the branch and its slot run in this step (2 cycles); when not
+    /// taken, the step is the branch alone (1 cycle) and the slot is the next step. A failed slot
+    /// memory check takes the cold tail exit with the pre-step state so `jit_step` runs the whole
+    /// step from the start.
+    fn emit_cond_slot(&mut self, b: &mut FunctionBuilder, ctx: Value, step: StepInfo, op: Op, slot: Op, mode: Mode) {
+        let t = t_bit(b, &mut self.regs);
+        let taken_flag = if op == Op::BtS { t } else { b.ins().bxor_imm_u(t, 1) };
+        let taken = b.create_block();
+        let not_taken = b.create_block();
+        let end = b.create_block();
+        b.ins().brif(taken_flag, taken, &[], not_taken, &[]);
+
+        let before_unflushed = self.regs.unflushed_mask();
+        let saved_cyc = self.pending_cycles;
+        let saved_stp = self.pending_steps;
+        let saved_meta = self.meta;
+
+        b.switch_to_block(taken);
+        let slot_pc = step.pc.wrapping_add(2);
+        let access = mem_access(b, &mut self.regs, slot, slot_pc, step.slot, mode);
+        let ptr = access.map(|acc| {
+            let slow = b.create_block();
+            b.set_cold_block(slow);
+            let ptr = check_ram(b, self.regs.k, acc, slow);
+            self.emit_slow_tail(b, ctx, slow, step.pc);
+            ptr
+        });
+        effect(b, &mut self.regs, slot, step.slot, slot_pc, ptr, mode);
+        let cyc = b.use_var(self.vars.cycles);
+        let cyc = b.ins().iadd_imm_u(cyc, (saved_cyc + 2) as i64);
+        b.def_var(self.vars.cycles, cyc);
+        let stp = b.use_var(self.vars.steps);
+        let stp = b.ins().iadd_imm_u(stp, (saved_stp + 1) as i64);
+        b.def_var(self.vars.steps, stp);
+        let target = b.ins().iconst(types::I32, i64::from(branch_target(step.pc, step.raw, false)));
+        b.def_var(self.vars.pc, target);
+        let cur = b.ins().iconst(types::I32, i64::from(slot_pc));
+        b.def_var(self.vars.cur_pc, cur);
+        let sl = b.ins().iconst(types::I8, 1);
+        b.def_var(self.vars.in_slot, sl);
+        let last = b.ins().iconst(types::I32, i64::from(step.pc));
+        b.def_var(self.vars.last_pc, last);
+        let taken_mask = self.regs.unflushed_mask();
+        b.ins().jump(end, &[]);
+
+        b.switch_to_block(not_taken);
+        self.regs.set_unflushed_mask(before_unflushed);
+        let _ = saved_meta;
+        let cyc = b.use_var(self.vars.cycles);
+        let cyc = b.ins().iadd_imm_u(cyc, (saved_cyc + 1) as i64);
+        b.def_var(self.vars.cycles, cyc);
+        let stp = b.use_var(self.vars.steps);
+        let stp = b.ins().iadd_imm_u(stp, (saved_stp + 1) as i64);
+        b.def_var(self.vars.steps, stp);
+        let next = b.ins().iconst(types::I32, i64::from(slot_pc));
+        b.def_var(self.vars.pc, next);
+        let cur = b.ins().iconst(types::I32, i64::from(step.pc));
+        b.def_var(self.vars.cur_pc, cur);
+        let sl = b.ins().iconst(types::I8, 0);
+        b.def_var(self.vars.in_slot, sl);
+        let last = b.ins().iconst(types::I32, i64::from(step.pc));
+        b.def_var(self.vars.last_pc, last);
+        b.ins().jump(end, &[]);
+
+        b.switch_to_block(end);
+        self.regs.set_unflushed_mask(taken_mask & before_unflushed);
+        self.pending_cycles = 0;
+        self.pending_steps = 0;
+        self.meta = MetaState::InVars;
     }
 }
 
@@ -439,55 +758,6 @@ fn unconditional_target(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, pc: 
         Op::Rts => rc.get(b, Reg::PR),
         _ => unreachable!("not an unconditional delayed branch: {op:?}"),
     }
-}
-
-/// BT/S and BF/S: when taken, the branch and its slot run in this step (2 cycles); when not taken,
-/// the step is the branch alone (1 cycle) and the slot is the next step. The slot may access memory:
-/// when that access is not plain RAM, the whole step runs on the helper, which takes the same branch
-/// (T has not changed) and runs the slot.
-#[allow(clippy::too_many_arguments, reason = "the step's context, one value each")]
-fn cond_slot(
-    b: &mut FunctionBuilder,
-    ctx: Value,
-    helper: FuncRef,
-    rc: &mut RegCache,
-    v: Vars,
-    fp: Footprint,
-    step: StepInfo,
-    op: Op,
-    slot: Op,
-    mode: Mode,
-) -> Value {
-    let t = t_bit(b, rc);
-    let taken_flag = if op == Op::BtS { t } else { b.ins().bxor_imm_u(t, 1) };
-    let taken = b.create_block();
-    let not_taken = b.create_block();
-    let end = b.create_block();
-    b.append_block_param(end, types::I32);
-    b.ins().brif(taken_flag, taken, &[], not_taken, &[]);
-
-    let before = rc.unflushed_mask();
-    b.switch_to_block(taken);
-    let slot_pc = step.pc.wrapping_add(2);
-    let access = mem_access(b, rc, slot, slot_pc, step.slot, mode);
-    let packed = with_access(b, ctx, access, helper, step.pc, fp, v, rc, |b, rc, ptr| {
-        let target = b.ins().iconst(types::I32, i64::from(branch_target(step.pc, step.raw, false)));
-        effect(b, rc, slot, step.slot, slot_pc, ptr, mode);
-        finish_dyn(b, v, target, slot_pc, true, 2, 2, step.pc);
-    });
-    let taken_mask = rc.unflushed_mask();
-    b.ins().jump(end, &[packed.into()]);
-
-    b.switch_to_block(not_taken);
-    rc.set_unflushed_mask(before);
-    let next = b.ins().iconst(types::I32, i64::from(step.pc.wrapping_add(2)));
-    finish_dyn(b, v, next, step.pc, false, 1, 1, step.pc);
-    let zero = b.ins().iconst(types::I32, 0);
-    b.ins().jump(end, &[zero.into()]);
-
-    b.switch_to_block(end);
-    rc.set_unflushed_mask(taken_mask & before);
-    b.block_params(end)[0]
 }
 
 /// Bytes a memory operation of `op` accesses with FPSCR.SZ = 0: 1, 2 or 4. With SZ = 1 the FMOV
@@ -642,46 +912,6 @@ fn mem_access(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, pc: u32, raw: 
     Some(Access { addr, write, width })
 }
 
-/// Run `body` once the access (if any) is known to be plain RAM. Without an access the body runs
-/// in the current block. With one, a failed check branches to the helper, and `body` gets the host
-/// pointer of the access; the returned value is the step's packed result.
-#[allow(clippy::too_many_arguments, reason = "the step's context, one value each")]
-fn with_access(
-    b: &mut FunctionBuilder,
-    ctx: Value,
-    access: Option<Access>,
-    helper: FuncRef,
-    pc: u32,
-    fp: Footprint,
-    v: Vars,
-    rc: &mut RegCache,
-    body: impl FnOnce(&mut FunctionBuilder, &mut RegCache, Option<Value>),
-) -> Value {
-    let Some(access) = access else {
-        body(b, rc, None);
-        return b.ins().iconst(types::I32, 0);
-    };
-    let slow = b.create_block();
-    let join = b.create_block();
-    b.append_block_param(join, types::I32);
-    let before = rc.unflushed_mask();
-    let ptr = check_ram(b, rc.k, access, slow);
-    body(b, rc, Some(ptr));
-    let fast = rc.unflushed_mask();
-    let zero = b.ins().iconst(types::I32, 0);
-    b.ins().jump(join, &[zero.into()]);
-
-    b.switch_to_block(slow);
-    rc.set_unflushed_mask(before);
-    let packed = helper_call(b, ctx, helper, v, rc, pc, fp);
-    let slow_mask = rc.unflushed_mask();
-    b.ins().jump(join, &[packed.into()]);
-
-    b.switch_to_block(join);
-    rc.set_unflushed_mask(fast & slow_mask);
-    b.block_params(join)[0]
-}
-
 /// Check that an access is aligned, lies in a RAM bank, and (for a store) that its page holds no
 /// compiled code. Leaves the builder in the block where the access may proceed, and returns the
 /// host pointer of the access. Any failed check branches to `slow`.
@@ -740,22 +970,6 @@ fn check_ram(b: &mut FunctionBuilder, k: Consts, access: Access, slow: Block) ->
         b.switch_to_block(clean);
     }
     ptr
-}
-
-/// Call the step helper for the step at `pc`, whose registers are `fp`; returns its packed result.
-/// Before the call the dirty registers the step may read or write, and the run state, go to
-/// memory. After it, the run state and the held registers the step may write are read back (see
-/// `footprint`).
-fn helper_call(b: &mut FunctionBuilder, ctx: Value, helper: FuncRef, v: Vars, rc: &mut RegCache, pc: u32, fp: Footprint) -> Value {
-    rc.flush_regs(b, fp.read | fp.write);
-    v.store(b, ctx, rc.k.cpu);
-    let pc = b.ins().iconst(types::I32, i64::from(pc));
-    let call = b.ins().call(helper, &[ctx, pc]);
-    let packed = b.inst_results(call)[0];
-    v.load(b, ctx, rc.k.cpu);
-    rc.reload_regs(b, fp.write);
-    rc.forget(fp.write);
-    packed
 }
 
 /// Read guest register `i`.
@@ -1343,52 +1557,4 @@ fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32,
         Op::Fschg => toggle_fpscr(b, cpu, sh4::cpu::fpscr::SZ),
         _ => unreachable!("no inline effect for {op:?} at {pc:08x}"),
     }
-}
-
-/// Finish a step whose next PC is a constant: see [`finish_dyn`].
-#[allow(clippy::too_many_arguments, reason = "the step's bookkeeping, one value per field it writes")]
-fn finish(
-    b: &mut FunctionBuilder,
-    v: Vars,
-    next_pc: u32,
-    cur_pc: u32,
-    in_slot: bool,
-    retired: u64,
-    cycles: u64,
-    last_pc: u32,
-) {
-    let next = b.ins().iconst(types::I32, i64::from(next_pc));
-    finish_dyn(b, v, next, cur_pc, in_slot, retired, cycles, last_pc);
-}
-
-/// Finish a step: the next PC, the current PC and slot flag the interpreter leaves, the retired
-/// count, and the run totals (one more step, `cycles` cycles, last PC `last_pc`). The values go to
-/// the run state variables; they reach memory at the next spill.
-#[allow(clippy::too_many_arguments, reason = "the step's bookkeeping, one value per field it writes")]
-pub(crate) fn finish_dyn(
-    b: &mut FunctionBuilder,
-    vars: Vars,
-    next_pc: Value,
-    cur_pc: u32,
-    in_slot: bool,
-    retired: u64,
-    cycles: u64,
-    last_pc: u32,
-) {
-    b.def_var(vars.pc, next_pc);
-    let cur = b.ins().iconst(types::I32, i64::from(cur_pc));
-    b.def_var(vars.cur_pc, cur);
-    let slot = b.ins().iconst(types::I8, i64::from(in_slot));
-    b.def_var(vars.in_slot, slot);
-    let ret = b.use_var(vars.retired);
-    let ret = b.ins().iadd_imm_u(ret, retired as i64);
-    b.def_var(vars.retired, ret);
-    let cyc = b.use_var(vars.cycles);
-    let cyc = b.ins().iadd_imm_u(cyc, cycles as i64);
-    b.def_var(vars.cycles, cyc);
-    let stp = b.use_var(vars.steps);
-    let stp = b.ins().iadd_imm_u(stp, 1);
-    b.def_var(vars.steps, stp);
-    let last = b.ins().iconst(types::I32, i64::from(last_pc));
-    b.def_var(vars.last_pc, last);
 }

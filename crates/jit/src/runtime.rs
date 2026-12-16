@@ -271,6 +271,10 @@ impl<H: JitHost> Env<H> {
             let mut wrap = Wrap { host, clk, ctx };
             cpu.step_at(&mut wrap, pc)
         };
+        // `execute` adds `ctx.cycles` to `cpu.retired` when the run ends, which matches every
+        // inline step (where `retired == cycles`). Subtract `result.cycles` here so helper steps
+        // keep only the instructions `Cpu::step_at` actually retired (0 on exception or sleep).
+        cpu.retired = cpu.retired.wrapping_sub(u64::from(result.cycles));
         ctx.cycles += u64::from(result.cycles);
         ctx.steps += 1;
         ctx.last_pc = pc;
@@ -390,6 +394,7 @@ pub fn execute<H: JitHost>(
         // SAFETY: a non-zero return is the entry of a live compiled block (see above).
         f = unsafe { std::mem::transmute::<usize, BlockFn>(next) };
     }
+    cpu.retired = cpu.retired.wrapping_add(ctx.cycles);
     RunOutcome {
         steps: ctx.steps,
         cycles: ctx.cycles,
