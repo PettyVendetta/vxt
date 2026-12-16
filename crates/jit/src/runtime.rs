@@ -49,19 +49,40 @@ fn leave_hw_dn(prev: u64) {
     }
 }
 
+/// MXCSR, read with `STMXCSR` (the `_mm_getcsr` intrinsic is deprecated in favour of inline
+/// assembly).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn read_mxcsr() -> u32 {
+    let mut value: u32 = 0;
+    // SAFETY: STMXCSR stores the 32-bit MXCSR into `value`, a live local.
+    unsafe {
+        std::arch::asm!("stmxcsr dword ptr [{}]", in(reg) &raw mut value, options(nostack, preserves_flags));
+    }
+    value
+}
+
+/// Load MXCSR with `LDMXCSR` (the `_mm_setcsr` intrinsic is deprecated in favour of inline
+/// assembly). Callers pass a value read from MXCSR with only FTZ and DAZ changed.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn write_mxcsr(value: u32) {
+    // SAFETY: LDMXCSR reads the 32-bit `value`; it holds no reserved bits (it comes from MXCSR).
+    unsafe {
+        std::arch::asm!("ldmxcsr dword ptr [{}]", in(reg) &raw const value, options(nostack, preserves_flags, readonly));
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn enter_hw_dn() -> u64 {
     const MASK: u32 = 0x8040; // FTZ | DAZ
-    // SAFETY: SSE2 is guaranteed on x86_64; reading/setting MXCSR.FTZ|DAZ affects only this
-    // thread's FP subnormal handling and is restored by `leave_hw_dn`.
-    unsafe {
-        let prev = std::arch::x86_64::_mm_getcsr();
-        if prev & MASK != MASK {
-            std::arch::x86_64::_mm_setcsr(prev | MASK);
-        }
-        u64::from(prev)
+    // MXCSR.FTZ|DAZ affects only this thread's subnormal handling; `leave_hw_dn` restores it.
+    let prev = read_mxcsr();
+    if prev & MASK != MASK {
+        write_mxcsr(prev | MASK);
     }
+    u64::from(prev)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -70,10 +91,8 @@ fn leave_hw_dn(prev: u64) {
     const MASK: u32 = 0x8040;
     let prev = prev as u32;
     if prev & MASK != MASK {
-        // SAFETY: restores MXCSR saved by `enter_hw_dn` on this thread.
-        unsafe {
-            std::arch::x86_64::_mm_setcsr(prev);
-        }
+        // Restores the MXCSR saved by `enter_hw_dn` on this thread.
+        write_mxcsr(prev);
     }
 }
 
@@ -175,14 +194,12 @@ fn restore_hw_dn_raw(prev: u64) {
 #[inline]
 fn clear_hw_dn() -> u64 {
     const MASK: u32 = 0x8040;
-    // SAFETY: clears MXCSR.FTZ|DAZ for a DN=0 block; restored by `HwDnPause::drop`.
-    unsafe {
-        let prev = std::arch::x86_64::_mm_getcsr();
-        if prev & MASK != 0 {
-            std::arch::x86_64::_mm_setcsr(prev & !MASK);
-        }
-        u64::from(prev)
+    // Clears MXCSR.FTZ|DAZ for a DN=0 block; `HwDnPause::drop` restores it.
+    let prev = read_mxcsr();
+    if prev & MASK != 0 {
+        write_mxcsr(prev & !MASK);
     }
+    u64::from(prev)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -191,10 +208,8 @@ fn restore_hw_dn_raw(prev: u64) {
     const MASK: u32 = 0x8040;
     let prev = prev as u32;
     if prev & MASK != 0 {
-        // SAFETY: restores MXCSR saved by `clear_hw_dn`.
-        unsafe {
-            std::arch::x86_64::_mm_setcsr(prev);
-        }
+        // Restores the MXCSR saved by `clear_hw_dn`.
+        write_mxcsr(prev);
     }
 }
 

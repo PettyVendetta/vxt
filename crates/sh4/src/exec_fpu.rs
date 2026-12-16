@@ -18,9 +18,9 @@ impl Cpu {
         let rn = n(raw);
         let rm = m(raw);
         match op {
-            Op::Fadd => self.binary(rn, rm, |a, b| a + b, |a, b| a + b),
+            Op::Fadd => self.binary(rn, rm, |a, b| first_nan(a + b, a, b), |a, b| first_nan_d(a + b, a, b)),
             Op::Fsub => self.binary(rn, rm, |a, b| a - b, |a, b| a - b),
-            Op::Fmul => self.binary(rn, rm, |a, b| a * b, |a, b| a * b),
+            Op::Fmul => self.binary(rn, rm, |a, b| first_nan(a * b, a, b), |a, b| first_nan_d(a * b, a, b)),
             Op::Fdiv => self.binary(rn, rm, |a, b| a / b, |a, b| a / b),
             Op::Fsqrt => {
                 if self.pr() {
@@ -389,6 +389,37 @@ impl Cpu {
             self.write32(bus, addr, v)?;
         }
         Ok(())
+    }
+}
+
+/// FADD's and FMUL's result `r` of `FRn op FRm`: when it is a NaN, the first NaN of FRn and FRm,
+/// quieted. Which input NaN the host returns depends on the operand order the compiler emits, and
+/// compilers swap an addition or a multiplication (Cranelift's x86 backend does, to fold a load;
+/// the JIT computes the same, see `sh4_jit::inline`). FSUB and FDIV are never swapped.
+fn first_nan(r: f32, a: f32, b: f32) -> f32 {
+    const QUIET: u32 = 0x0040_0000;
+    if !r.is_nan() {
+        r
+    } else if a.is_nan() {
+        f32::from_bits(a.to_bits() | QUIET)
+    } else if b.is_nan() {
+        f32::from_bits(b.to_bits() | QUIET)
+    } else {
+        r
+    }
+}
+
+/// [`first_nan`] in double precision.
+fn first_nan_d(r: f64, a: f64, b: f64) -> f64 {
+    const QUIET: u64 = 0x0008_0000_0000_0000;
+    if !r.is_nan() {
+        r
+    } else if a.is_nan() {
+        f64::from_bits(a.to_bits() | QUIET)
+    } else if b.is_nan() {
+        f64::from_bits(b.to_bits() | QUIET)
+    } else {
+        r
     }
 }
 

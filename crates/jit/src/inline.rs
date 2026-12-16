@@ -2162,6 +2162,33 @@ pub(crate) const HW_DN_FLUSH: bool = cfg!(any(target_arch = "aarch64", target_ar
 /// is already its own signed zero, a NaN fails the comparison (it is unordered) and an infinity
 /// is not below the smallest normal. The whole flush stays in FP registers.
 #[cfg_attr(any(target_arch = "aarch64", target_arch = "x86_64"), allow(dead_code, reason = "used on hosts without hardware DN flush"))]
+/// FADD's and FMUL's result `r` of `a op c` (FRn, FRm): a NaN result takes the first NaN of FRn and
+/// FRm, quieted, as the interpreter's `first_nan` defines it. Which input NaN the host returns
+/// depends on the operand order, and Cranelift's x86 backend swaps an addition or multiplication
+/// whose left operand is a load it can fold. The fix-up is a cold block; the common path costs
+/// one compare and branch.
+fn first_nan_f32(b: &mut FunctionBuilder, r: Value, a: Value, c: Value) -> Value {
+    let fix = b.create_block();
+    let join = b.create_block();
+    b.append_block_param(join, types::F32);
+    b.set_cold_block(fix);
+    let nan = b.ins().fcmp(FloatCC::Unordered, r, r);
+    b.ins().brif(nan, fix, &[], join, &[r.into()]);
+    b.switch_to_block(fix);
+    // Widening quiets a signalling NaN and keeps its payload; narrowing keeps both.
+    let a_wide = b.ins().fpromote(types::F64, a);
+    let c_wide = b.ins().fpromote(types::F64, c);
+    let r_wide = b.ins().fpromote(types::F64, r);
+    let c_nan = b.ins().fcmp(FloatCC::Unordered, c, c);
+    let pick = b.ins().select(c_nan, c_wide, r_wide);
+    let a_nan = b.ins().fcmp(FloatCC::Unordered, a, a);
+    let pick = b.ins().select(a_nan, a_wide, pick);
+    let pick = b.ins().fdemote(types::F32, pick);
+    b.ins().jump(join, &[pick.into()]);
+    b.switch_to_block(join);
+    b.block_params(join)[0]
+}
+
 fn flush_f32(b: &mut FunctionBuilder, x: Value) -> Value {
     let mag = b.ins().fabs(x);
     let tiny = b.ins().f32const(Ieee32::with_float(f32::MIN_POSITIVE));
@@ -2544,6 +2571,7 @@ fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32,
                 Op::Fdiv => b.ins().fdiv(a, c),
                 _ => b.ins().fmul(a, c),
             };
+            let r = if matches!(op, Op::Fadd | Op::Fmul) { first_nan_f32(b, r, a, c) } else { r };
             let r = result_f32(b, dn, r);
             store_fr_f32(b, rc, bank, ni, r, dn);
         }
