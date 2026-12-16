@@ -538,8 +538,10 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
     // While SETUP is open no picker opens on the screen around it.
     state.native_ui.overlays_locked = state.setup_open;
     let mut native_actions = Vec::new();
-    // Where SETUP's page goes, when it is the screen's page.
+    // Where SETUP's page goes, when it is the screen's page, and whether it carries its own title
+    // (no editor's navigation line names it).
     let mut setup_body = None;
+    let mut setup_titled = false;
     match &loading {
         None if use_native_hd && state.card == CardMode::VSynth => {
             let painted_3d = bg3d_frame(ui, state, rect);
@@ -558,6 +560,7 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
             free_bg3d(ui, state, rect);
             ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, theme::VOID);
             setup_body = Some(crate::panels::hd::page_body(rect));
+            setup_titled = true;
         }
         Some(view) => {
             free_bg3d(ui, state, rect);
@@ -568,15 +571,18 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
             draw_lcd(ui.painter(), state, rect);
         }
     }
-    if let Some(body) = setup_body {
-        setup_page(ui, state, snap, body);
-    }
-
+    // The editor's actions belong to the screen it drew this frame: they go out before the page can
+    // change the card or the skin.
     dispatch(state, native_actions);
+    if let Some(body) = setup_body {
+        setup_page(ui, state, snap, body, setup_titled);
+    }
 }
 
 /// SETUP's sections as the HD screen's page: a scrolling column in `body`, as wide as the popover.
-fn setup_page(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot, body: Rect) {
+/// `titled` puts the window's SETUP header and close key above them, for a page no navigation line
+/// names (over the loading view or the firmware's LCD).
+fn setup_page(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot, body: Rect, titled: bool) {
     let mut page = ui.new_child(egui::UiBuilder::new().max_rect(body));
     page.set_clip_rect(body);
     popover_style(&mut page);
@@ -586,6 +592,12 @@ fn setup_page(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot, body: Rect)
         .max_height(body.height())
         .show(&mut page, |ui| {
             ui.set_width(POPOVER_WIDTH);
+            if titled {
+                if popover_header(ui, "SETUP") {
+                    set_setup_open(state, false);
+                }
+                rule(ui);
+            }
             setup_sections(ui, state, snap);
         });
 }
@@ -644,7 +656,7 @@ fn bg_view(state: &State) -> BgView {
     }
 }
 
-/// Carry out the native editors' actions: MIDI to the engine, the LCD skin, the setup window and
+/// Carry out the native editors' actions: MIDI to the engine, the LCD skin, SETUP and
 /// all notes off.
 pub(crate) fn dispatch(state: &mut State, actions: Vec<NativeAction>) {
     for action in actions {
@@ -2111,7 +2123,7 @@ mod tests {
         assert!(s.bg3d.is_visible() && s.bg3d.needs_repaint());
     }
 
-    /// The background frames the SETUP window, the card editor's page or the V-Synth editor's page.
+    /// The background frames the SETUP page, the card editor's page or the V-Synth editor's page.
     #[test]
     fn the_3d_background_follows_the_page_on_screen() {
         let mut s = state();
@@ -2378,7 +2390,7 @@ mod tests {
         s.setup_open = true;
         render("setup_vsynth.png", &mut |ui, screen| {
             let (_, body) = crate::native_ui::draw(ui, screen, &mut s.native_ui, Some(&catalog), true, true);
-            setup_page(ui, &mut s, &snap, body);
+            setup_page(ui, &mut s, &snap, body, false);
         });
 
         let mut s = state();
@@ -2386,7 +2398,7 @@ mod tests {
         s.setup_open = true;
         render("setup_vc2.png", &mut |ui, screen| {
             let (_, body) = crate::native_ui::card::draw(ui, screen, &mut s.card_ui, true, true);
-            setup_page(ui, &mut s, &snap, body);
+            setup_page(ui, &mut s, &snap, body, false);
         });
 
         let mut s = state();
@@ -2398,7 +2410,7 @@ mod tests {
         ctx.set_fonts(crate::skin::fonts());
         let (rgba, w, h) = crate::native_ui::tests::render_view(&ctx, &mut Atlas::default(), Vec2::new(640.0, 1200.0), 2.0, &mut |ui, screen| {
             ui.painter().rect_filled(screen, 0.0, theme::VOID);
-            setup_page(ui, &mut s, &snap, screen.shrink(24.0));
+            setup_page(ui, &mut s, &snap, screen.shrink(24.0), false);
         });
         write_png(&dir.join("setup_full.png"), w as u32, h as u32, &rgba);
     }

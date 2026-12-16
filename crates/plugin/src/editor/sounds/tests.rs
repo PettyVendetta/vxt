@@ -1406,3 +1406,29 @@ fn work_survives_a_rejected_state() {
     s.hub.stop();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The disk info is wanted only while the SOUNDS rows are on screen: drawn outside the clip, an info
+/// from another engine is kept (no request was considered); drawn in view, it is dropped.
+#[test]
+fn the_disk_info_is_wanted_only_while_the_rows_show() {
+    let mut s = state();
+    let snap = s.hub.snapshot();
+    let draw = |s: &mut State, visible: bool| {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::skin::fonts());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if !visible {
+                    ui.set_clip_rect(egui::Rect::NOTHING);
+                }
+                rows(ui, s, &snap);
+            });
+        });
+    };
+    s.sounds.info = Some(DiskInfo { free_bytes: 1, cluster_bytes: 2048, user_waves: Vec::new(), links: Vec::new(), current: None, sample_free: None });
+    s.sounds.info_generation = s.hub.generation().wrapping_add(1);
+    draw(&mut s, false);
+    assert!(s.sounds.info.is_some(), "scrolled out of view, SOUNDS asks for nothing");
+    draw(&mut s, true);
+    assert!(s.sounds.info.is_none(), "in view, the stale info is dropped for a new request");
+}

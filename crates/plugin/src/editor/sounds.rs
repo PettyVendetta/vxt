@@ -38,7 +38,7 @@ use crate::work_copy::{MAX_SAMPLE_FILE, SentFiles, keep_imported, keep_project};
 const CARD_SIZES: [(u64, &str); 5] =
     [(128 << 20, "128 MB"), (256 << 20, "256 MB"), (512 << 20, "512 MB"), (1 << 30, "1 GB"), (2 << 30, "2 GB")];
 const DEFAULT_CARD_SIZE: usize = 1;
-/// The disk info is asked for again after this long while the tab shows.
+/// The disk info is asked for again after this long while the SOUNDS rows are on screen.
 const INFO_EVERY: Duration = Duration::from_secs(10);
 /// An info request with no answer after this long is given up (the next one is sent).
 const INFO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -436,7 +436,8 @@ fn disk_reply(state: &mut State, ask: &DiskAsk, sent_to: u64, result: DiskResult
     }
 }
 
-/// Ask for the disk info when the tab shows and the last one is old or from another engine.
+/// Ask for the disk info when the last one is old or from another engine (called only while the
+/// SOUNDS rows are on screen).
 fn want_info(state: &mut State, snap: &Snapshot, busy: bool) {
     let tab = &state.sounds;
     let ready = matches!(snap.status, Some(Status::Ready { .. })) && state.card == CardMode::VSynth;
@@ -1093,8 +1094,8 @@ fn safe_file_name(name: &str) -> String {
 pub(super) fn rows(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     let card_status = state.hub.pc_card_status();
     let busy = is_busy(state, &card_status);
-    want_info(state, snap, busy);
     let vsynth = state.card == CardMode::VSynth;
+    let top = ui.cursor().top();
 
     samples_row(ui, state, busy, vsynth, &card_status);
     ui.add_space(10.0);
@@ -1107,6 +1108,12 @@ pub(super) fn rows(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     memory_row(ui, state, &card_status);
     rule(ui);
     reset_row(ui, state, busy);
+    // The disk info is asked for only while these rows are on screen: the request copies the
+    // internal disk and scans the sample memory on the engine's worker.
+    let shown = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
+    if ui.is_rect_visible(shown) {
+        want_info(state, snap, busy);
+    }
 }
 
 /// Whether an operation of this tab (or another load that shares the engine's answers) runs or

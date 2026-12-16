@@ -122,7 +122,7 @@ pub enum NativeAction {
     MidiRaw(Vec<u8>),
     /// Switch to the original `320×240` LCD skin (for Roland utilities, System, Sampling, Write).
     SwitchToLcd,
-    /// Open or close the plugin's setup window.
+    /// Open or close SETUP (a page in the HD skin, a window in the LCD skin).
     ToggleSetup,
     /// Open (true) or close (false) SETUP, as a click on the navigation line's SETUP item or on a page
     /// while it is open does.
