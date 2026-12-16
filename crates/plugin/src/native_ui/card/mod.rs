@@ -349,12 +349,6 @@ pub fn switch(ui: &mut egui::Ui, id: &str, rect: Rect, label: &str, st: &mut Car
     }
 }
 
-/// The navigation line: `labels` spread across `rect`, the active one ink with an orange dot above
-/// it. Returns the clicked index, if a different one was clicked.
-pub fn nav(ui: &mut egui::Ui, id: &str, rect: Rect, labels: &[&str], active: usize) -> Option<usize> {
-    kit::nav_line(ui, id, rect, labels, active, BODY_MARGIN)
-}
-
 /// The status line's right end: the LCD, SETUP and PANIC keys.
 pub fn system_keys(ui: &mut egui::Ui, rect: Rect, st: &CardUiState, actions: &mut Vec<NativeAction>) {
     super::system_keys(ui, rect, &st.engine, actions);
@@ -374,8 +368,9 @@ pub fn frame(screen: Rect) -> (Rect, Rect, Rect) {
 }
 
 /// Draw the editor of the card the image is of inside `screen` (640 × 480). The opaque backdrop is
-/// painted only when `backdrop` is set (see `native_ui::draw`).
-pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, backdrop: bool) -> Vec<NativeAction> {
+/// painted only when `backdrop` is set (see `native_ui::draw`). While `setup` is open the body is left
+/// empty for SETUP's page. Returns the actions and the body's rect, where that page goes.
+pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, backdrop: bool, setup: bool) -> (Vec<NativeAction>, Rect) {
     let mut actions = Vec::new();
     st.tick(&mut actions, Instant::now());
     if st.is_random_running() {
@@ -387,11 +382,12 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, backdrop: boo
         child.painter().rect_filled(screen, CornerRadius::ZERO, theme::VOID);
     }
     match st.model {
-        Some(Model::Vc1) => vc1::draw(&mut child, screen, st, &mut actions),
-        Some(Model::Vc2) => vc2::draw(&mut child, screen, st, &mut actions),
+        Some(Model::Vc1) => vc1::draw(&mut child, screen, st, &mut actions, setup),
+        Some(Model::Vc2) => vc2::draw(&mut child, screen, st, &mut actions, setup),
         None => {}
     }
-    actions
+    let (_, content, _) = frame(screen);
+    (actions, content)
 }
 
 /// Shared by both editors' preview tests: a complete image of `model` filled by `fill`.

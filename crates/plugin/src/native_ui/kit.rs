@@ -657,6 +657,26 @@ pub fn nav_line(ui: &mut egui::Ui, id_salt: &str, rect: Rect, labels: &[&str], a
     picked
 }
 
+/// Whether the labels of a navigation line `width` wide fit with `margin` at each end, as `nav_line`
+/// sets them (9 pt, 2 pt letter spacing), and with at least 12 pt between neighbours.
+#[cfg(test)]
+pub(crate) fn nav_labels_fit(labels: &[&str], width: f32, margin: f32) -> bool {
+    const MIN_GAP: f32 = 12.0;
+    let ctx = nih_plug_egui::egui::Context::default();
+    ctx.set_fonts(crate::skin::fonts());
+    let mut fits = false;
+    let _ = ctx.run(nih_plug_egui::egui::RawInput::default(), |ctx| {
+        nih_plug_egui::egui::CentralPanel::default().show(ctx, |ui| {
+            let painter = ui.painter();
+            let font = font_mono(painter, 9.0);
+            let total: f32 = labels.iter().map(|label| spaced_width(painter, &font, label, 2.0)).sum();
+            let gaps = MIN_GAP * labels.len().saturating_sub(1) as f32;
+            fits = total + gaps <= width - 2.0 * margin;
+        });
+    });
+    fits
+}
+
 /// Patch list columns and rows: 4 × 16 cells per page.
 const PATCH_COLS: usize = 4;
 const PATCH_ROWS: usize = 16;

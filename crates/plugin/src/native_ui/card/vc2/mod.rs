@@ -46,26 +46,29 @@ fn three_digits(p: u8) -> String {
     format!("{:03}", p + 1)
 }
 
-/// Draw the editor in `screen` (640 × 480): status line, page and navigation line.
-pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>) {
+/// Draw the editor in `screen` (640 × 480): status line, page and navigation line. While `setup` is
+/// open the page is left out, and SETUP is the navigation line's active item.
+pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>, setup: bool) {
     let (status, content, nav) = super::frame(screen);
     draw_status(ui, status, st, actions);
-    match st.vc2.page {
-        1 => {
-            if let Some(p) = super::patches_page(ui, "vc2_patches", content, st, three_digits, st.vc2.program)
-                && st.program_change(actions, None, p)
-            {
-                st.vc2.program = p;
+    if !setup {
+        match st.vc2.page {
+            1 => {
+                if let Some(p) = super::patches_page(ui, "vc2_patches", content, st, three_digits, st.vc2.program)
+                    && st.program_change(actions, None, p)
+                {
+                    st.vc2.program = p;
+                }
             }
+            2 => page_carrier::draw(ui, content, st, actions),
+            3 => page_mod::draw(ui, content, st, actions),
+            4 => page_vocoder::draw(ui, content, st, actions),
+            5 => page_eq::draw(ui, content, st, actions),
+            6 => page_fx::draw(ui, content, st, actions),
+            _ => page_home::draw(ui, content, st, actions),
         }
-        2 => page_carrier::draw(ui, content, st, actions),
-        3 => page_mod::draw(ui, content, st, actions),
-        4 => page_vocoder::draw(ui, content, st, actions),
-        5 => page_eq::draw(ui, content, st, actions),
-        6 => page_fx::draw(ui, content, st, actions),
-        _ => page_home::draw(ui, content, st, actions),
     }
-    if let Some(page) = super::nav(ui, "vc2", nav, &PAGES, st.vc2.page) {
+    if let Some(page) = crate::native_ui::nav_line_with_setup(ui, "vc2", nav, &PAGES, st.vc2.page, setup, actions) {
         st.vc2.page = page;
     }
 }
@@ -270,7 +273,7 @@ mod tests {
             let raw = egui::RawInput { screen_rect: Some(screen()), ..Default::default() };
             let out = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    let _ = draw(ui, screen(), &mut st, true);
+                    let _ = draw(ui, screen(), &mut st, true, false);
                 });
             });
             assert!(!out.shapes.is_empty(), "page {page} carrier {carrier} produced no shapes");
@@ -307,7 +310,7 @@ mod tests {
             st.vc2.page = page;
             st.vc2.carrier = carrier;
             let rgba = render_screen(&ctx, &mut atlas, &mut |ui, s| {
-                let _ = draw(ui, s, &mut st, true);
+                let _ = draw(ui, s, &mut st, true, false);
             });
             write_png(&dir.join(format!("vc2_{name}.png")), 1280, 960, &rgba);
         }
@@ -320,7 +323,7 @@ mod tests {
             st.vc2.page = 0;
             st.preview_run(kind, share, std::time::Instant::now());
             let rgba = render_screen(&ctx, &mut atlas, &mut |ui, s| {
-                let _ = draw(ui, s, &mut st, true);
+                let _ = draw(ui, s, &mut st, true, false);
             });
             write_png(&dir.join(file), 1280, 960, &rgba);
         }
@@ -352,5 +355,13 @@ mod tests {
         let NativeAction::MidiRaw(bytes) = &actions[0] else { panic!("not MIDI") };
         assert_eq!(&bytes[7..11], &[0x10, 0x00, 0x03, 0x28], "address of the OSC 2 formant");
         assert_eq!(bytes[11], 70, "the value");
+    }
+
+    /// The VC-2 navigation line: its seven pages, then SETUP, and the labels fit the 640 pt screen.
+    #[test]
+    fn the_nav_lists_the_pages_then_setup_and_fits_the_screen() {
+        let labels = crate::native_ui::nav_labels(&PAGES);
+        assert_eq!(labels, ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX", "SETUP"]);
+        assert!(crate::native_ui::kit::nav_labels_fit(&labels, 640.0, crate::native_ui::BODY_MARGIN));
     }
 }

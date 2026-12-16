@@ -310,8 +310,21 @@ pub fn draw(ctx: &egui::Context, state: &mut State) {
             state.settled_scale = Some((state.skin, scale));
         }
     });
-    setup_window(ctx, state, &snap);
+    setup_overlay(ctx, state, &snap);
     bank_window(ctx, state);
+}
+
+/// Whether SETUP is a window this frame: on the LCD skin only. On the HD skin it is the page in the
+/// screen (see [`screen_area`]).
+fn setup_window_shown(state: &State) -> bool {
+    state.skin == SkinMode::Lcd && state.setup_open
+}
+
+/// SETUP's window, when it is shown (see [`setup_window_shown`]).
+fn setup_overlay(ctx: &egui::Context, state: &mut State, snap: &Snapshot) {
+    if setup_window_shown(state) {
+        setup_window(ctx, state, snap);
+    }
 }
 
 /// Send the panel state to the engine when the engine has been replaced. A new engine boots with
@@ -505,8 +518,10 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
     let has_picture = use_native_hd || !state.lcd_shown.is_empty();
     let loading = skin::loading_of(snap, has_picture);
 
-    // The pen goes to the firmware only while its LCD is visible.
-    if !use_native_hd && loading.is_none() {
+    // SETUP on the HD skin is a page over whatever the screen shows, and the pen goes to the
+    // firmware only while its LCD is visible.
+    let setup_page_on_hd = state.skin == SkinMode::Hd && state.setup_open;
+    if !use_native_hd && loading.is_none() && !setup_page_on_hd {
         let lcd = ui.interact(rect, ui.id().with("lcd"), Sense::click_and_drag());
         update_pen(ui, state, &lcd, rect);
     }
@@ -520,26 +535,56 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
     // While SETUP is open no picker opens on the screen around it.
     state.native_ui.overlays_locked = state.setup_open;
     let mut native_actions = Vec::new();
+    // Where SETUP's page goes, when it is the screen's page.
+    let mut setup_body = None;
     match &loading {
-        Some(view) => {
-            free_bg3d(ui, state, rect);
-            skin::draw_loading(ui.painter(), rect, view, state.backlight);
-        }
         None if use_native_hd && state.card == CardMode::VSynth => {
             let painted_3d = bg3d_frame(ui, state, rect);
-            native_actions = native_ui::draw(ui, rect, &mut state.native_ui, state.catalog.as_deref(), !painted_3d);
+            let (actions, body) = native_ui::draw(ui, rect, &mut state.native_ui, state.catalog.as_deref(), !painted_3d, state.setup_open);
+            native_actions = actions;
+            setup_body = state.setup_open.then_some(body);
         }
         None if use_native_hd => {
             let painted_3d = bg3d_frame(ui, state, rect);
-            native_actions = native_ui::card::draw(ui, rect, &mut state.card_ui, !painted_3d);
+            let (actions, body) = native_ui::card::draw(ui, rect, &mut state.card_ui, !painted_3d, state.setup_open);
+            native_actions = actions;
+            setup_body = state.setup_open.then_some(body);
+        }
+        _ if setup_page_on_hd => {
+            // Over the loading view or the firmware's LCD: an opaque page under the floating keys.
+            free_bg3d(ui, state, rect);
+            ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, theme::VOID);
+            setup_body = Some(crate::panels::hd::page_body(rect));
+        }
+        Some(view) => {
+            free_bg3d(ui, state, rect);
+            skin::draw_loading(ui.painter(), rect, view, state.backlight);
         }
         None => {
             free_bg3d(ui, state, rect);
             draw_lcd(ui.painter(), state, rect);
         }
     }
+    if let Some(body) = setup_body {
+        setup_page(ui, state, snap, body);
+    }
 
     dispatch(state, native_actions);
+}
+
+/// SETUP's sections as the HD screen's page: a scrolling column in `body`, as wide as the popover.
+fn setup_page(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot, body: Rect) {
+    let mut page = ui.new_child(egui::UiBuilder::new().max_rect(body));
+    page.set_clip_rect(body);
+    popover_style(&mut page);
+    egui::ScrollArea::vertical()
+        .id_salt("setup_page")
+        .auto_shrink([false, false])
+        .max_height(body.height())
+        .show(&mut page, |ui| {
+            ui.set_width(POPOVER_WIDTH);
+            setup_sections(ui, state, snap);
+        });
 }
 
 /// Draws the 3D background over `rect` behind a native HD editor, when it is on, and returns
@@ -606,6 +651,7 @@ pub(crate) fn dispatch(state: &mut State, actions: Vec<NativeAction>) {
             }
             NativeAction::SwitchToLcd => set_skin_mode(state, SkinMode::Lcd),
             NativeAction::ToggleSetup => toggle_setup(state),
+            NativeAction::SetSetup(open) => set_setup_open(state, open),
             NativeAction::Panic => state.hub.request_all_notes_off(),
             NativeAction::HoldMute => state.hub.extend_mute(Duration::from_millis(500)),
             NativeAction::RestartMuteCap => state.hub.restart_mute_cap(),
@@ -1196,20 +1242,10 @@ fn general_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     rule(ui);
 
     row(ui, "V-CARD", |ui| {
-        let before = state.card;
         let labels: Vec<String> = CardMode::ALL.iter().map(|card| card.label().to_uppercase()).collect();
         let selected = CardMode::ALL.iter().position(|&card| card == state.card).unwrap_or(0);
         if let Some(i) = segment_row(ui, "card", &labels, selected) {
-            state.card = CardMode::ALL[i];
-        }
-        if state.card != before {
-            if let Ok(mut saved) = state.params.card.lock() {
-                state.card.name().clone_into(&mut saved);
-            }
-            state.native_ui.reset();
-            state.card_ui.reset();
-            state.lcd_shown.clear();
-            state.hub.set_card(state.card);
+            choose_card(state, CardMode::ALL[i]);
         }
     });
     ui.add_space(10.0);
@@ -1278,6 +1314,21 @@ fn engine_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     engine_section(ui, state, snap);
     rule(ui);
     adc_section(ui, state);
+}
+
+/// The user's V-CARD: the editor of that card shows at once, and its name is saved with the project.
+fn choose_card(state: &mut State, card: CardMode) {
+    if state.card == card {
+        return;
+    }
+    state.card = card;
+    if let Ok(mut saved) = state.params.card.lock() {
+        state.card.name().clone_into(&mut saved);
+    }
+    state.native_ui.reset();
+    state.card_ui.reset();
+    state.lcd_shown.clear();
+    state.hub.set_card(state.card);
 }
 
 /// The user's backlight: shown, saved with the project and kept for new instances.
@@ -1881,15 +1932,17 @@ mod tests {
         assert!(s.adc.iter().enumerate().all(|(ch, &v)| ch == ADC_BOOT_CHANNEL || v == ADC_RESET));
     }
 
+    /// The text under `shape`, in paint order.
+    fn walk_text(shape: &Shape, out: &mut String) {
+        match shape {
+            Shape::Text(text) => out.push_str(text.galley.text()),
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk_text(shape, out)),
+            _ => {}
+        }
+    }
+
     /// The text SETUP's sections paint, in order, from a headless frame.
     fn setup_text(s: &mut State) -> String {
-        fn walk(shape: &Shape, out: &mut String) {
-            match shape {
-                Shape::Text(text) => out.push_str(text.galley.text()),
-                Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, out)),
-                _ => {}
-            }
-        }
         let snap = Snapshot { package: None, status: None, error: None, stats: None };
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
@@ -1897,8 +1950,102 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| setup_sections(ui, s, &snap));
         });
         let mut text = String::new();
-        output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut text));
+        output.shapes.iter().for_each(|clipped| walk_text(&clipped.shape, &mut text));
         text
+    }
+
+    /// The text of one headless frame over a 640 × 480 window, drawn by `paint`. Two passes run, as
+    /// the window does: a window is sized on its first pass and shows on the second.
+    fn frame_text(s: &mut State, mut paint: impl FnMut(&egui::Context, &mut State, &Snapshot)) -> String {
+        let snap = s.hub.snapshot();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::skin::fonts());
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+            ..egui::RawInput::default()
+        };
+        let mut frame = |ctx: &egui::Context| paint(ctx, s, &snap);
+        let _ = ctx.run(raw.clone(), &mut frame);
+        let output = ctx.run(raw, &mut frame);
+        let mut text = String::new();
+        output.shapes.iter().for_each(|clipped| walk_text(&clipped.shape, &mut text));
+        text
+    }
+
+    /// The window as the editor draws it: the screen, and SETUP's window over it.
+    fn paint_screen(ctx: &egui::Context, s: &mut State, snap: &Snapshot) {
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+            let screen = ui.max_rect();
+            screen_area(ui, s, snap, screen);
+        });
+    }
+
+    /// Opening SETUP by its own action, and a click on a page while it is open, which closes it and
+    /// selects the page.
+    #[test]
+    fn setup_opens_and_closes_by_its_action_and_a_page_click_closes_it() {
+        let mut s = state();
+        dispatch(&mut s, vec![NativeAction::SetSetup(true)]);
+        assert!(s.setup_open);
+        dispatch(&mut s, vec![NativeAction::SetSetup(false)]);
+        assert!(!s.setup_open);
+
+        dispatch(&mut s, vec![NativeAction::SetSetup(true)]);
+        let (page, action) = native_ui::nav_click(2, true);
+        assert_eq!(page, Some(2), "the page clicked is selected");
+        dispatch(&mut s, action.into_iter().collect());
+        assert!(!s.setup_open, "the page click closed SETUP");
+    }
+
+    /// SETUP is a window on the LCD skin and a page of the screen on the HD skin.
+    #[test]
+    fn setup_is_a_window_on_the_lcd_skin_and_a_page_on_the_hd_skin() {
+        let mut s = state();
+        s.setup_open = true;
+        assert_eq!(s.skin, SkinMode::Hd);
+        assert!(!setup_window_shown(&s));
+        let window = frame_text(&mut s, setup_overlay);
+        assert!(!window.contains("GENERAL"), "HD: no Setup window");
+        let page = frame_text(&mut s, paint_screen);
+        assert!(page.contains("GENERAL") && page.contains("ENGINE"), "HD: the sections are the page");
+
+        s.skin = SkinMode::Lcd;
+        assert!(setup_window_shown(&s));
+        let window = frame_text(&mut s, setup_overlay);
+        assert!(window.contains("GENERAL"), "LCD: the Setup window");
+    }
+
+    /// Over the loading view (no package yet) the gear opens SETUP's page, which then shows PACKAGE.
+    #[test]
+    fn over_the_loading_view_the_gear_shows_the_setup_page() {
+        let mut s = state();
+        assert_eq!(s.skin, SkinMode::Hd);
+        let before = frame_text(&mut s, paint_screen);
+        assert!(!before.contains("GENERAL"), "no SETUP page before the gear");
+        dispatch(&mut s, vec![NativeAction::ToggleSetup]);
+        let after = frame_text(&mut s, paint_screen);
+        assert!(after.contains("PACKAGE"), "the page shows the package row");
+    }
+
+    /// Choosing another V-CARD while the page is open keeps SETUP open.
+    #[test]
+    fn choosing_another_card_keeps_setup_open() {
+        let mut s = state();
+        s.setup_open = true;
+        choose_card(&mut s, CardMode::Vc1);
+        assert_eq!(s.card, CardMode::Vc1);
+        assert!(s.setup_open);
+    }
+
+    /// Choosing the LCD skin while the page is open keeps SETUP open, and the next frame draws its window.
+    #[test]
+    fn choosing_the_lcd_skin_keeps_setup_open_and_its_window_shows() {
+        let mut s = state();
+        s.setup_open = true;
+        set_skin_mode(&mut s, SkinMode::Lcd);
+        assert!(s.setup_open);
+        let text = frame_text(&mut s, setup_overlay);
+        assert!(text.contains("GENERAL"), "the next frame draws the Setup window");
     }
 
     #[test]

@@ -45,26 +45,29 @@ pub fn program_label(p: u8) -> String {
     (bank * 10 + number).to_string()
 }
 
-/// Draw the editor in `screen` (640 × 480): status line, page and navigation line.
-pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>) {
+/// Draw the editor in `screen` (640 × 480): status line, page and navigation line. While `setup` is
+/// open the page is left out, and SETUP is the navigation line's active item.
+pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>, setup: bool) {
     let (status, content, nav) = super::frame(screen);
     draw_status(ui, status, st, actions);
-    match st.vc1.page {
-        1 => {
-            if let Some(p) = super::patches_page(ui, "vc1_patches", content, st, program_label, st.vc1.program)
-                && st.program_change(actions, None, p)
-            {
-                st.vc1.program = p;
+    if !setup {
+        match st.vc1.page {
+            1 => {
+                if let Some(p) = super::patches_page(ui, "vc1_patches", content, st, program_label, st.vc1.program)
+                    && st.program_change(actions, None, p)
+                {
+                    st.vc1.program = p;
+                }
             }
+            2 => page_tone::draw(ui, content, st, actions),
+            3 => page_wg::draw(ui, content, st, actions),
+            4 => page_env::draw(ui, content, st, actions, page_env::Stage::Tvf),
+            5 => page_env::draw(ui, content, st, actions, page_env::Stage::Tva),
+            6 => page_patch::draw(ui, content, st, actions),
+            _ => page_home::draw(ui, content, st, actions),
         }
-        2 => page_tone::draw(ui, content, st, actions),
-        3 => page_wg::draw(ui, content, st, actions),
-        4 => page_env::draw(ui, content, st, actions, page_env::Stage::Tvf),
-        5 => page_env::draw(ui, content, st, actions, page_env::Stage::Tva),
-        6 => page_patch::draw(ui, content, st, actions),
-        _ => page_home::draw(ui, content, st, actions),
     }
-    if let Some(page) = super::nav(ui, "vc1", nav, &PAGES, st.vc1.page) {
+    if let Some(page) = crate::native_ui::nav_line_with_setup(ui, "vc1", nav, &PAGES, st.vc1.page, setup, actions) {
         st.vc1.page = page;
     }
 }
@@ -144,7 +147,7 @@ mod tests {
                     };
                     let out = ctx.run(raw, |ctx| {
                         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                            let _ = super::super::draw(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0)), &mut st, true);
+                            let _ = super::super::draw(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0)), &mut st, true, false);
                         });
                     });
                     assert!(!out.shapes.is_empty(), "page {name} tone {tone} partial {partial} produced no shapes");
@@ -220,7 +223,7 @@ mod tests {
                 st.local[128 + 0x0A] = s;
             }
             let rgba = crate::native_ui::tests::render_screen(&ctx, &mut atlas, &mut |ui, screen| {
-                let _ = super::super::draw(ui, screen, &mut st, true);
+                let _ = super::super::draw(ui, screen, &mut st, true, false);
             });
             crate::native_ui::tests::write_png(&dir.join(file), 1280, 960, &rgba);
             if structure.is_some() {
@@ -236,7 +239,7 @@ mod tests {
             st.vc1.page = 0;
             st.preview_run(kind, share, std::time::Instant::now());
             let rgba = crate::native_ui::tests::render_screen(&ctx, &mut atlas, &mut |ui, screen| {
-                let _ = super::super::draw(ui, screen, &mut st, true);
+                let _ = super::super::draw(ui, screen, &mut st, true, false);
             });
             crate::native_ui::tests::write_png(&dir.join(file), 1280, 960, &rgba);
         }
@@ -256,5 +259,13 @@ mod tests {
         assert_eq!(params::P_TVF_BIAS_PT.show.text(0), "<A1");
         assert_eq!(params::P_TVF_BIAS_PT.show.text(64), ">A1");
         assert!(matches!(params::P_TVF_BIAS_PT.show, Show::Text(_)));
+    }
+
+    /// The VC-1 navigation line: its seven pages, then SETUP, and the labels fit the 640 pt screen.
+    #[test]
+    fn the_nav_lists_the_pages_then_setup_and_fits_the_screen() {
+        let labels = crate::native_ui::nav_labels(&PAGES);
+        assert_eq!(labels, ["HOME", "PATCHES", "TONE", "WG", "TVF", "TVA", "COMMON", "SETUP"]);
+        assert!(crate::native_ui::kit::nav_labels_fit(&labels, 640.0, crate::native_ui::BODY_MARGIN));
     }
 }

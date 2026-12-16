@@ -38,6 +38,16 @@ fn strip_of(rect: Rect) -> Rect {
     Rect::from_min_size(rect.right_top() - Vec2::new(KEYS_W, 0.0), Vec2::new(KEYS_W, KEYS_H))
 }
 
+/// Where SETUP's page sits over the loading view and the firmware's LCD: below the floating keys'
+/// strip with a gap of 20 pt, inside the editors' side margins and bottom margin.
+pub(crate) fn page_body(rect: Rect) -> Rect {
+    let top = KEYS_H + 20.0;
+    Rect::from_min_max(
+        rect.min + Vec2::new(native_ui::BODY_MARGIN, top),
+        rect.max - Vec2::new(native_ui::BODY_MARGIN, native_ui::BODY_MARGIN),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -50,6 +60,17 @@ mod tests {
         assert!((strip.right() - 640.0).abs() < 1e-3 && strip.top().abs() < 1e-3);
         // The key group is 84 pt wide and sits 24 pt from the strip's right end.
         assert!(strip.width() >= 84.0 + 24.0, "the key group fits in the strip");
+    }
+
+    /// The SETUP page over the loading view sits below the floating keys, inside the editors' margins.
+    #[test]
+    fn the_setup_page_sits_below_the_floating_keys() {
+        let window = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let body = page_body(window);
+        assert!(body.top() >= strip_of(window).bottom() + 20.0, "a gap below the keys");
+        assert!((body.left() - native_ui::BODY_MARGIN).abs() < 1e-3);
+        assert!((body.right() - (640.0 - native_ui::BODY_MARGIN)).abs() < 1e-3);
+        assert!((body.bottom() - (480.0 - native_ui::BODY_MARGIN)).abs() < 1e-3);
     }
 
     /// Render the whole HD window while it waits for the engine (the loading view and the floating

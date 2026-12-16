@@ -124,6 +124,9 @@ pub enum NativeAction {
     SwitchToLcd,
     /// Open or close the plugin's setup window.
     ToggleSetup,
+    /// Open (true) or close (false) SETUP, as a click on the navigation line's SETUP item or on a page
+    /// while it is open does.
+    SetSetup(bool),
     /// All notes off.
     Panic,
     /// Keep the output muted for the next 500 ms (a random patch is being written).
@@ -375,7 +378,7 @@ const STATUS_H: f32 = 24.0;
 /// Height of the navigation line at the bottom of the editor.
 const NAV_H: f32 = 40.0;
 /// Side margin of the page body.
-const BODY_MARGIN: f32 = 24.0;
+pub(crate) const BODY_MARGIN: f32 = 24.0;
 /// Space between the status line's hairline and the first row of every page. Pages draw from the
 /// content rect, which starts this far below the body, so all six share it.
 const PAGE_TOP: f32 = 16.0;
@@ -393,17 +396,63 @@ const LEVEL_RING_R: f32 = 6.0;
 /// Width the level rings take in a status line, with the gap that follows them.
 pub(crate) const LEVEL_RINGS_SPAN: f32 = LEVEL_CELL_W[0] + LEVEL_CELL_W[1] + LEVEL_CELL_GAP + STATUS_GAP;
 
+/// The navigation item of SETUP: the eighth, after the editor's seven pages.
+pub(crate) const SETUP_ITEM: usize = 7;
+/// The label of SETUP in a navigation line.
+pub(crate) const SETUP_LABEL: &str = "SETUP";
+
+/// The labels of a navigation line: the editor's seven pages, then SETUP.
+#[must_use]
+pub(crate) fn nav_labels(pages: &[&'static str; 7]) -> [&'static str; 8] {
+    let mut labels = [SETUP_LABEL; 8];
+    labels[..7].copy_from_slice(pages);
+    labels
+}
+
+/// What a click on navigation item `item` does while SETUP is `setup` open: the page it selects (none
+/// for SETUP) and the SETUP action it sends. A page leaves SETUP when it is open; SETUP opens it.
+#[must_use]
+pub(crate) fn nav_click(item: usize, setup: bool) -> (Option<usize>, Option<NativeAction>) {
+    if item == SETUP_ITEM {
+        (None, Some(NativeAction::SetSetup(true)))
+    } else {
+        (Some(item), setup.then_some(NativeAction::SetSetup(false)))
+    }
+}
+
+/// An editor's navigation line: its `pages`, then SETUP. `page` is the page shown; while `setup` is
+/// open SETUP is the active item instead. Returns the page clicked, and pushes the SETUP action the
+/// click sends.
+pub(crate) fn nav_line_with_setup(
+    ui: &mut egui::Ui,
+    id: &str,
+    rect: Rect,
+    pages: &[&'static str; 7],
+    page: usize,
+    setup: bool,
+    actions: &mut Vec<NativeAction>,
+) -> Option<usize> {
+    let labels = nav_labels(pages);
+    let active = if setup { SETUP_ITEM } else { page };
+    let item = kit::nav_line(ui, id, rect, &labels, active, BODY_MARGIN)?;
+    let (page, action) = nav_click(item, setup);
+    actions.extend(action);
+    page
+}
+
 /// Draw the complete native `640×480` HD synth editor inside `screen_rect`: the 24 px status line,
 /// the current page in the 640 × 416 body (24 px side margins, 16 px above the first row) and the 40 px
 /// navigation line. The opaque backdrop is painted only when `backdrop` is set: a 3D background
-/// behind the editor is drawn in its place.
+/// behind the editor is drawn in its place. While `setup` is open the body is left empty for SETUP's
+/// page, and SETUP is the active navigation item. Returns the actions and the body's rect.
 pub fn draw(
     ui: &mut egui::Ui,
     screen_rect: Rect,
     state: &mut NativeUiState,
     catalog: Option<&SynthCatalog>,
     backdrop: bool,
-) -> Vec<NativeAction> {
+    setup: bool,
+) -> (Vec<NativeAction>, Rect) {
     let mut actions = Vec::new();
     state.tick(&mut actions, Instant::now());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(screen_rect));
@@ -428,27 +477,29 @@ pub fn draw(
         child.ctx().request_repaint();
     }
 
-    match state.page {
-        Page::Home => page_home::draw(&mut child, content, state, catalog, &mut actions),
-        Page::Patches => page_patches::draw(&mut child, content, state, catalog, &mut actions),
-        Page::Osc => page_osc::draw(&mut child, content, state, catalog, &mut actions),
-        Page::Filter => page_filter::draw(&mut child, content, state, catalog, &mut actions),
-        Page::Amp => page_amp::draw(&mut child, content, state, catalog, &mut actions),
-        Page::Fx => page_fx::draw(&mut child, content, state, catalog, &mut actions),
-        Page::Matrix => page_matrix::draw(&mut child, content, state, catalog, &mut actions),
+    if !setup {
+        match state.page {
+            Page::Home => page_home::draw(&mut child, content, state, catalog, &mut actions),
+            Page::Patches => page_patches::draw(&mut child, content, state, catalog, &mut actions),
+            Page::Osc => page_osc::draw(&mut child, content, state, catalog, &mut actions),
+            Page::Filter => page_filter::draw(&mut child, content, state, catalog, &mut actions),
+            Page::Amp => page_amp::draw(&mut child, content, state, catalog, &mut actions),
+            Page::Fx => page_fx::draw(&mut child, content, state, catalog, &mut actions),
+            Page::Matrix => page_matrix::draw(&mut child, content, state, catalog, &mut actions),
+        }
+
+        // Inline overlay picker (PCM waveform or MFX list), if open. None shows while SETUP is open.
+        if state.overlays_locked {
+            state.close_overlays();
+        }
+        if let Some(picker) = state.picker {
+            picker::draw_picker_overlay(&mut child, body_r, state, catalog, picker, &mut actions);
+        }
     }
 
-    // Inline overlay picker (PCM waveform or MFX list), if open. None shows while SETUP is open.
-    if state.overlays_locked {
-        state.close_overlays();
-    }
-    if let Some(picker) = state.picker {
-        picker::draw_picker_overlay(&mut child, body_r, state, catalog, picker, &mut actions);
-    }
+    draw_nav(&mut child, nav_r, state, setup, &mut actions);
 
-    draw_nav(&mut child, nav_r, state);
-
-    actions
+    (actions, content)
 }
 
 /// Under the status line's zone indicator: 16 dots, one per zone, filled ACCENT once the writes of
@@ -781,11 +832,12 @@ fn set_tempo(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, raw: i3
     }
 }
 
-/// Navigation line: the six pages spread across the bottom at the body margins (see `kit::nav_line`).
-fn draw_nav(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState) {
-    let labels: Vec<&str> = Page::ALL.iter().map(|page| page.label()).collect();
-    let active = Page::ALL.iter().position(|&page| page == state.page).unwrap_or(0);
-    if let Some(i) = kit::nav_line(ui, "nav_page", rect, &labels, active, BODY_MARGIN) {
+/// Navigation line: the seven pages and SETUP spread across the bottom at the body margins (see
+/// `kit::nav_line`).
+fn draw_nav(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, setup: bool, actions: &mut Vec<NativeAction>) {
+    let pages = Page::ALL.map(Page::label);
+    let current = Page::ALL.iter().position(|&page| page == state.page).unwrap_or(0);
+    if let Some(i) = nav_line_with_setup(ui, "nav_page", rect, &pages, current, setup, actions) {
         state.page = Page::ALL[i];
         state.picker = None;
     }
@@ -942,7 +994,7 @@ pub(crate) mod tests {
             let raw = egui::RawInput { screen_rect: Some(screen), events, predicted_dt: 1.0 / 60.0, ..Default::default() };
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    let _ = draw(ui, screen, st, Some(&catalog), true);
+                    let _ = draw(ui, screen, st, Some(&catalog), true, false);
                 });
             });
         };
@@ -972,7 +1024,7 @@ pub(crate) mod tests {
             let raw = egui::RawInput { screen_rect: Some(screen), events, predicted_dt: 1.0 / 60.0, ..Default::default() };
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    let _ = draw(ui, screen, st, Some(catalog), true);
+                    let _ = draw(ui, screen, st, Some(catalog), true, false);
                 });
             });
         };
@@ -1044,7 +1096,7 @@ pub(crate) mod tests {
             };
             let out = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    let _ = draw(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0)), &mut ui_state, Some(&catalog), true);
+                    let _ = draw(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0)), &mut ui_state, Some(&catalog), true, false);
                 });
             });
             assert!(!out.shapes.is_empty(), "page {name} produced no shapes");
@@ -1106,7 +1158,7 @@ pub(crate) mod tests {
     /// Render one frame at 2× Retina and return it as RGBA.
     fn render_rgba(ctx: &egui::Context, ui_state: &mut NativeUiState, catalog: &SynthCatalog, atlas: &mut Atlas) -> Vec<u8> {
         render_screen(ctx, atlas, &mut |ui, screen| {
-            let _ = draw(ui, screen, ui_state, Some(catalog), true);
+            let _ = draw(ui, screen, ui_state, Some(catalog), true, false);
         })
     }
 
@@ -1378,5 +1430,49 @@ pub(crate) mod tests {
         enc.set_depth(png::BitDepth::Eight);
         let mut writer = enc.write_header().expect("png header");
         writer.write_image_data(rgba).expect("png data");
+    }
+
+    /// The V-Synth navigation line: its seven pages, then SETUP, and the labels fit the 640 pt screen.
+    #[test]
+    fn the_v_synth_nav_lists_its_pages_then_setup_and_fits_the_screen() {
+        let labels = nav_labels(&Page::ALL.map(Page::label));
+        assert_eq!(labels, ["HOME", "PATCHES", "OSC", "FILTER", "AMP", "FX", "MATRIX", "SETUP"]);
+        assert!(kit::nav_labels_fit(&labels, 640.0, BODY_MARGIN));
+    }
+
+    /// With SETUP open the V-Synth editor leaves its body empty for SETUP's page, and its navigation
+    /// line marks SETUP as the active item (the body rect is returned for the page).
+    #[test]
+    fn with_setup_open_the_v_synth_body_is_left_for_the_setup_page() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::skin::fonts());
+        let mut st = NativeUiState::default();
+        let mut body = Rect::NOTHING;
+        let raw = egui::RawInput { screen_rect: Some(screen), ..egui::RawInput::default() };
+        let output = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                let (_, rect) = draw(ui, screen, &mut st, None, true, true);
+                body = rect;
+            });
+        });
+        let mut text = String::new();
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                text.push_str(t.galley.text());
+            }
+        }
+        assert!(text.contains("MATRIX") && text.contains("SETUP"), "the navigation line ends in SETUP: {text:?}");
+        assert_eq!(body.left(), BODY_MARGIN);
+        assert_eq!(body.right(), 640.0 - BODY_MARGIN);
+    }
+
+    /// A click on a page leaves SETUP when it is open; a click on SETUP opens it. The page clicked is
+    /// the one it selects.
+    #[test]
+    fn a_nav_click_selects_its_page_and_sets_setup() {
+        assert!(matches!(nav_click(2, true), (Some(2), Some(NativeAction::SetSetup(false)))));
+        assert!(matches!(nav_click(2, false), (Some(2), None)));
+        assert!(matches!(nav_click(SETUP_ITEM, false), (None, Some(NativeAction::SetSetup(true)))));
     }
 }
