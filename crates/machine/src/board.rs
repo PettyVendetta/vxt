@@ -754,6 +754,18 @@ impl Board {
         self.xt_ram_index(addr).map(|i| ram_read(&self.xt_ram, i, size))
     }
 
+    /// Borrow a contiguous slice of `len` bytes from physical RAM starting at `addr`, or `None`
+    /// if the range does not lie entirely inside one RAM bank.
+    #[inline]
+    #[must_use]
+    pub fn ram_slice(&self, addr: u32, len: usize) -> Option<&[u8]> {
+        if let Some(i) = Self::sdram_index(addr) {
+            return self.sdram.get(i..i.checked_add(len)?);
+        }
+        let i = self.xt_ram_index(addr)?;
+        self.xt_ram.get(i..i.checked_add(len)?)
+    }
+
     #[inline]
     fn sdram_index(addr: u32) -> Option<usize> {
         addr.checked_sub(SDRAM_BASE).map(|o| o as usize).filter(|&o| o < SDRAM_SIZE)

@@ -281,6 +281,11 @@ pub struct Jit {
     base_stops: Box<[u8]>,
     /// Whether the loop heads of compiled blocks are in `stops` (see [`Jit::set_loop_stops`]).
     loop_stops: bool,
+    /// Loop heads observed changing state repeatedly (active compute loops), suppressed from
+    /// `loop_stops` so native loops run uninterrupted without exiting to the dispatcher.
+    suppressed_stops: std::collections::HashSet<u32>,
+    /// Loop heads proven idle at least once; always kept in `stops` while `loop_stops` is on.
+    proven_idle_stops: std::collections::HashSet<u32>,
     /// Fixed host hook PCs that always break blocks/regions and return to the host dispatcher.
     extra_stops: Vec<u32>,
     /// Up to two transient return-PC stops (set/cleared in O(1) without flushing).
@@ -372,6 +377,8 @@ impl Jit {
             stops: vec![0; runtime::STOP_BYTES].into_boxed_slice(),
             base_stops: vec![0; runtime::STOP_BYTES].into_boxed_slice(),
             loop_stops: false,
+            suppressed_stops: std::collections::HashSet::new(),
+            proven_idle_stops: std::collections::HashSet::new(),
             extra_stops: Vec::new(),
             temp_stops: [None, None],
             hot_after: 1,
@@ -454,13 +461,39 @@ impl Jit {
         }
     }
 
+    /// Suppress `pc` from automatic `loop_stops` (used when the host observes `pc` changing state
+    /// repeatedly, i.e. an active compute loop rather than an idle loop). Proven idle heads and
+    /// explicit `extra_stops`/`temp_stops` are never cleared.
+    pub fn suppress_loop_stop(&mut self, pc: u32) {
+        if !self.loop_stops || self.proven_idle_stops.contains(&pc) {
+            return;
+        }
+        if self.suppressed_stops.insert(pc) {
+            self.rebuild_stops();
+        }
+    }
+
+    /// Mark `pc` as a proven idle loop head so it always stays in `stops` while `loop_stops` is on.
+    pub fn add_idle_stop(&mut self, pc: u32) {
+        self.suppressed_stops.remove(&pc);
+        if self.proven_idle_stops.insert(pc) && self.loop_stops {
+            set_stop(&mut self.base_stops, pc);
+            set_stop(&mut self.stops, pc);
+        }
+    }
+
     fn rebuild_stops(&mut self) {
         self.base_stops.fill(0);
         if self.loop_stops {
             for entry in self.entries.iter().flatten() {
                 for pc in codegen::loop_heads(&entry.steps) {
-                    set_stop(&mut self.base_stops, pc);
+                    if !self.suppressed_stops.contains(&pc) {
+                        set_stop(&mut self.base_stops, pc);
+                    }
                 }
+            }
+            for &pc in &self.proven_idle_stops {
+                set_stop(&mut self.base_stops, pc);
             }
         }
         for &pc in &self.extra_stops {
@@ -1001,8 +1034,10 @@ impl Jit {
         }
         if self.loop_stops {
             for pc in codegen::loop_heads(&steps) {
-                set_stop(&mut self.base_stops, pc);
-                set_stop(&mut self.stops, pc);
+                if !self.suppressed_stops.contains(&pc) {
+                    set_stop(&mut self.base_stops, pc);
+                    set_stop(&mut self.stops, pc);
+                }
             }
         }
         let entry = Entry {

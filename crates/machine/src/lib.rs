@@ -160,10 +160,10 @@ const PANEL_POLL_CYCLES: u64 = 4096;
 /// Step interval of the PC sampler (see [`Machine::hot`]).
 pub const HOT_PERIOD: u64 = 997;
 
-/// A JIT unit runs at most this many steps when idle skipping is on. Loop heads are stops of the
-/// JIT (see `Jit::set_loop_stops`), so the heads are seen without this cap; the cap is still needed
-/// for the live bench to skip, which is measured, not explained (see docs/jit.md).
-const IDLE_UNIT: u64 = 256;
+/// A JIT unit runs at most this many steps when idle skipping is on. Active compute loop heads
+/// are suppressed from `jit.stops` once observed changing state, while proven idle heads stay
+/// armed; this cap still catches any newly-entered idle loop that lacked a static stop.
+const IDLE_UNIT: u64 = 4096;
 
 const fn no_step_limit() -> u64 {
     u64::MAX
@@ -664,20 +664,26 @@ impl Machine {
         let mut obs = idle::Observation::default();
         let mut pcs = Vec::new();
         let mut ends = Vec::new();
-        // `None`: the budget ran out before the iteration ended (the caller's step limit, its
-        // stop point, or the iteration length). That says nothing about the loop.
+        // `None`: the caller's step limit or stop point ran out before the iteration ended.
         let verdict: Option<Result<(), idle::Reject>> = loop {
-            if self.steps >= self.step_limit || self.cycles >= self.stop_at || self.steps - s0 >= idle::MAX_ITERATION_STEPS {
+            if self.steps >= self.step_limit || self.cycles >= self.stop_at {
                 break None;
+            }
+            if self.steps - s0 >= idle::MAX_ITERATION_STEPS {
+                break Some(Err(idle::Reject::State));
             }
             pcs.push(self.cpu.pc);
             self.step_recorded_inner(&mut obs);
             ends.push(self.cycles - c0);
+            if let Some(why) = obs.failed {
+                break Some(Err(why));
+            }
+            if self.cpu.store_ops() != store0 {
+                break Some(Err(idle::Reject::Store));
+            }
             if self.cpu.pc == head {
                 break Some(if !self.cpu.same_architectural_state(&start) {
                     Err(idle::Reject::State)
-                } else if self.cpu.store_ops() != store0 {
-                    Err(idle::Reject::Store)
                 } else {
                     idle::check(&obs, &self.board)
                 });
@@ -699,6 +705,9 @@ impl Machine {
             }
             Some(Ok(())) => {
                 self.idle.accepted_at(head);
+                if let Some(jit) = self.jit.as_deref_mut() {
+                    jit.add_idle_stop(head);
+                }
                 let fp = idle::Footprint::of(&obs, &pcs, &self.board);
                 let internal = (self.cpu.ccn_reads() - ccn0, self.cpu.exceptions() - exc0);
                 let (n, len, instructions) = (self.steps - s0, self.cycles - c0, self.cpu.retired - r0);
@@ -721,11 +730,10 @@ impl Machine {
     /// `head` applies (see [`idle`]). False when there is none, it does not apply, or no whole
     /// iteration fits before the next event; the caller then observes the iteration.
     fn try_cached(&mut self, head: u32) -> bool {
-        let Some(proof) = self.idle.take_cached(head) else {
+        let Some(proof) = self.idle.take_matching_cached(&self.cpu, &self.board) else {
             return false;
         };
-        let hit = proof.applies(&self.cpu, &self.board) && !self.interrupt_would_be_taken();
-        let skipped = hit && {
+        let skipped = !self.interrupt_would_be_taken() && {
             let before = self.steps;
             self.skip_proven(&proof.pcs, &proof.ends, &proof.fp, (proof.n, proof.len, proof.instructions));
             self.steps > before
@@ -904,21 +912,42 @@ impl Machine {
         }
         if self.idle_skip {
             max_steps = max_steps.min(IDLE_UNIT);
-            if self.idle.candidate(&self.cpu) {
+            let pc = self.cpu.pc;
+            if self.idle.has_cached(pc) && self.steps < self.step_limit {
                 let before = self.steps;
-                self.observe_and_skip();
-                #[cfg(feature = "profiling")]
-                {
-                    self.dispatch.observe_calls += 1;
-                    self.dispatch.observe_steps += self.steps - before;
-                }
-                if self.steps > before {
+                if self.try_cached(pc) && self.steps > before {
                     #[cfg(feature = "profiling")]
                     {
+                        self.dispatch.observe_calls += 1;
+                        self.dispatch.observe_steps += self.steps - before;
                         self.dispatch.units += 1;
                     }
                     return self.steps - before;
                 }
+            }
+            match self.idle.candidate_or_suppress(&self.cpu) {
+                idle::Candidate::Yes => {
+                    let before = self.steps;
+                    self.observe_and_skip();
+                    #[cfg(feature = "profiling")]
+                    {
+                        self.dispatch.observe_calls += 1;
+                        self.dispatch.observe_steps += self.steps - before;
+                    }
+                    if self.steps > before {
+                        #[cfg(feature = "profiling")]
+                        {
+                            self.dispatch.units += 1;
+                        }
+                        return self.steps - before;
+                    }
+                }
+                idle::Candidate::Suppress => {
+                    if let Some(jit) = self.jit.as_deref_mut() {
+                        jit.suppress_loop_stop(pc);
+                    }
+                }
+                idle::Candidate::No => {}
             }
         }
         let next = {
