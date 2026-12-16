@@ -1007,60 +1007,7 @@ fn readout(ui: &mut egui::Ui, caption: &str, value: &str, hover: Option<String>)
     }
 }
 
-/// The tabs of the SETUP page.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SetupTab {
-    #[default]
-    General,
-    Sounds,
-    Display,
-    Engine,
-}
-
-impl SetupTab {
-    /// The tabs in the order the tab bar shows them.
-    const ALL: [Self; 4] = [Self::General, Self::Sounds, Self::Display, Self::Engine];
-
-    /// The caption on the tab bar.
-    const fn label(self) -> &'static str {
-        match self {
-            Self::General => "GENERAL",
-            Self::Sounds => "SOUNDS",
-            Self::Display => "DISPLAY",
-            Self::Engine => "ENGINE",
-        }
-    }
-
-    /// The name saved in the plugin state.
-    const fn name(self) -> &'static str {
-        match self {
-            Self::General => "general",
-            Self::Sounds => "sounds",
-            Self::Display => "display",
-            Self::Engine => "engine",
-        }
-    }
-
-    /// The tab a saved name stands for; none for a name this build doesn't know.
-    fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|tab| tab.name() == name)
-    }
-
-    /// The saved tab, GENERAL when the state has none (an older save) or an unknown one. Read from
-    /// the params each time, so the choice outlives closing SETUP and the editor.
-    fn read(params: &VxtParams) -> Self {
-        params.setup_tab.lock().ok().and_then(|name| Self::from_name(&name)).unwrap_or_default()
-    }
-
-    /// Save this tab as the chosen one.
-    fn save(self, params: &VxtParams) {
-        if let Ok(mut saved) = params.setup_tab.lock() {
-            self.name().clone_into(&mut saved);
-        }
-    }
-}
-
-/// The SETUP popover: a status header over four tabs (GENERAL, SOUNDS, DISPLAY, ENGINE).
+/// The SETUP popover: a status header over the four sections (GENERAL, SOUNDS, DISPLAY, ENGINE).
 fn setup_window(ctx: &egui::Context, state: &mut State, snap: &Snapshot) {
     let mut open = state.setup_open;
     egui::Window::new("Setup")
@@ -1200,28 +1147,47 @@ fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     let body_max = (ui.ctx().screen_rect().height() - SETUP_TOP - SETUP_CHROME).max(120.0);
     egui::ScrollArea::vertical().id_salt("setup_scroll").max_height(body_max).show(ui, |ui| {
         ui.set_width(POPOVER_WIDTH);
-        let (text, dot) = status_pill(snap);
-        status_line(ui, &text, dot);
-        if let Some(note) = state.hub.restore_note() {
-            ui.add_space(6.0);
-            ui.label(RichText::new(note).font(theme::font_ui(ui.painter(), 11.0)).color(theme::INK_SEC));
-        }
-        rule(ui);
-
-        let labels: Vec<String> = SetupTab::ALL.iter().map(|tab| tab.label().to_owned()).collect();
-        if let Some(i) = segment_row(ui, "setup_tab", &labels, SetupTab::read(&state.params) as usize) {
-            SetupTab::ALL[i].save(&state.params);
-        }
-        ui.add_space(10.0);
-        rule(ui);
-
-        match SetupTab::read(&state.params) {
-            SetupTab::General => general_tab(ui, state, snap),
-            SetupTab::Sounds => sounds_tab(ui, state, snap),
-            SetupTab::Display => display_tab(ui, state),
-            SetupTab::Engine => engine_tab(ui, state, snap),
-        }
+        setup_sections(ui, state, snap);
     });
+}
+
+/// The SETUP settings as one list: the status line, then GENERAL, SOUNDS, DISPLAY and ENGINE, each
+/// under its heading and a rule, with a rule between sections.
+pub(crate) fn setup_sections(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
+    let (text, dot) = status_pill(snap);
+    status_line(ui, &text, dot);
+    if let Some(note) = state.hub.restore_note() {
+        ui.add_space(6.0);
+        ui.label(RichText::new(note).font(theme::font_ui(ui.painter(), 11.0)).color(theme::INK_SEC));
+    }
+    rule(ui);
+
+    section_heading(ui, "GENERAL");
+    rule(ui);
+    general_tab(ui, state, snap);
+    rule(ui);
+
+    section_heading(ui, "SOUNDS");
+    rule(ui);
+    sounds_tab(ui, state, snap);
+    rule(ui);
+
+    section_heading(ui, "DISPLAY");
+    rule(ui);
+    display_tab(ui, state);
+    rule(ui);
+
+    section_heading(ui, "ENGINE");
+    rule(ui);
+    engine_tab(ui, state, snap);
+}
+
+/// A section's title: spaced caps in the ink colour, 14 pt above and 6 pt below.
+fn section_heading(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(14.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 14.0), Sense::hover());
+    let _ = kit::spaced_label(ui.painter(), rect.left_top(), Align2::LEFT_TOP, title, 11.0, 1.5, theme::INK);
+    ui.add_space(6.0);
 }
 
 /// GENERAL: the package, the V-Card, DAW sync and the update check.
@@ -1697,7 +1663,6 @@ mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new(String::new()),
-            setup_tab: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             bg3d: std::sync::atomic::AtomicBool::new(true),
@@ -1832,7 +1797,6 @@ mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new(String::new()),
-            setup_tab: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             bg3d: std::sync::atomic::AtomicBool::new(true),
@@ -1917,29 +1881,39 @@ mod tests {
         assert!(s.adc.iter().enumerate().all(|(ch, &v)| ch == ADC_BOOT_CHANNEL || v == ADC_RESET));
     }
 
-    #[test]
-    fn setup_tabs_are_named_in_order() {
-        let labels: Vec<_> = SetupTab::ALL.iter().map(|tab| tab.label()).collect();
-        assert_eq!(labels, ["GENERAL", "SOUNDS", "DISPLAY", "ENGINE"]);
-    }
-
-    #[test]
-    fn setup_tab_saved_name_parses_back() {
-        for tab in SetupTab::ALL {
-            assert_eq!(SetupTab::from_name(tab.name()), Some(tab));
+    /// The text SETUP's sections paint, in order, from a headless frame.
+    fn setup_text(s: &mut State) -> String {
+        fn walk(shape: &Shape, out: &mut String) {
+            match shape {
+                Shape::Text(text) => out.push_str(text.galley.text()),
+                Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, out)),
+                _ => {}
+            }
         }
-        assert_eq!(SetupTab::from_name("bogus"), None);
-        assert_eq!(SetupTab::from_name(""), None);
+        let snap = Snapshot { package: None, status: None, error: None, stats: None };
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::skin::fonts());
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| setup_sections(ui, s, &snap));
+        });
+        let mut text = String::new();
+        output.shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut text));
+        text
     }
 
     #[test]
-    fn setup_tab_defaults_to_general_and_is_remembered() {
-        let params = state().params;
-        assert_eq!(SetupTab::read(&params), SetupTab::General, "an old save has no tab");
-        "bogus".clone_into(&mut params.setup_tab.lock().expect("not poisoned"));
-        assert_eq!(SetupTab::read(&params), SetupTab::General, "an unknown name opens GENERAL");
-        SetupTab::Engine.save(&params);
-        assert_eq!(SetupTab::read(&params), SetupTab::Engine);
+    fn setup_sections_show_the_four_headings_in_order() {
+        let mut s = state();
+        assert_eq!(s.skin, SkinMode::Hd, "the 3D BACKGROUND row shows on the HD skin");
+        let text = setup_text(&mut s);
+        let at: Vec<usize> = ["GENERAL", "SOUNDS", "DISPLAY", "ENGINE"]
+            .into_iter()
+            .map(|heading| text.find(heading).unwrap_or_else(|| panic!("{heading} is not painted")))
+            .collect();
+        assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "headings out of order: {at:?}");
+        for row in ["PACKAGE", "SKIN", "3D BACKGROUND", "BUFFER"] {
+            assert_eq!(text.matches(row).count(), 1, "{row} is painted once");
+        }
     }
 
     /// The text the DISPLAY tab paints, in order, from a headless frame.
@@ -2016,7 +1990,6 @@ mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new("green".into()),
             skin: std::sync::Mutex::new("lcd".into()),
-            setup_tab: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             bg3d: std::sync::atomic::AtomicBool::new(true),

@@ -116,7 +116,6 @@ fn sounds_text(s: &mut State) -> String {
         }
     }
     s.setup_open = true;
-    crate::editor::SetupTab::Sounds.save(&s.params);
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::skin::fonts());
     let input = egui::RawInput {
@@ -517,7 +516,6 @@ fn the_sounds_tab_draws_with_notes_and_confirms() {
     let ctx = egui::Context::default();
     let mut s = state();
     s.setup_open = true;
-    crate::editor::SetupTab::Sounds.save(&s.params);
     s.sounds.note = Some(Note { place: Place::Samples, text: imported_note(&[wave(225, "Kick")], None), error: false });
     s.sounds.offer_save = true;
     s.sounds.confirm = Some(Confirm::Reset);
@@ -558,7 +556,6 @@ fn render_sounds_preview() {
     for (name, busy) in [("setup_sounds.png", false), ("setup_sounds_busy.png", true)] {
         let mut s = state();
         s.setup_open = true;
-        crate::editor::SetupTab::Sounds.save(&s.params);
         s.sounds.info = Some(info.clone());
         s.sounds.info_at = Some(Instant::now());
         if busy {
