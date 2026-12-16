@@ -172,6 +172,7 @@ Changes (search for "Patched in by vxt-plugin" or "vxt-plugin" in `vendor/`):
   thread `close` still only sets the flag. Dropping the handle without `close` now closes the same way;
   before, nothing closed that window.
 - `vendor/egui-baseview/src/window.rs`: handles `WillClose` by calling `Renderer::destroy`.
+- `vendor/egui-baseview` and `vendor/nih_plug_egui` re-export `egui_glow`, for the HD skin's 3D background.
 - `vendor/egui-baseview/src/renderer/opengl/renderer.rs`: `Renderer::destroy` deletes the painter's GL
   objects while the window's own context is current, then restores the previous one. The painter is
   no longer dropped on whatever context the host has current. If `destroy` never ran, the painter's

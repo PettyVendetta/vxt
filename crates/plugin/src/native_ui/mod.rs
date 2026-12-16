@@ -13,6 +13,7 @@
 )]
 
 pub mod theme;
+pub mod bg3d;
 pub mod card;
 pub mod kit;
 mod matrix_labels;
