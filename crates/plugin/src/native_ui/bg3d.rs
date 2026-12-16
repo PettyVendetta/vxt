@@ -24,7 +24,8 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
 use nih_plug_egui::egui::{self, PaintCallback, Rect};
@@ -1155,6 +1156,8 @@ pub struct Bg3d {
     spin_accum: f32,
     last_instant: Option<Instant>,
     gl_state: Arc<Mutex<Option<GlScene>>>,
+    /// Set when a GL scene cannot be built, so the background is hidden and nothing is retried.
+    gl_failed: Arc<AtomicBool>,
 }
 
 impl Bg3d {
@@ -1186,6 +1189,7 @@ impl Bg3d {
             spin_accum: 0.0,
             last_instant: None,
             gl_state: Arc::new(Mutex::new(None)),
+            gl_failed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1225,13 +1229,13 @@ impl Bg3d {
     /// Whether the background is enabled and should render.
     #[must_use]
     pub fn is_visible(&self) -> bool {
-        self.enabled
+        self.enabled && !self.gl_failed.load(Ordering::Relaxed)
     }
 
     /// Whether continuous per-frame animation repaints are needed.
     #[must_use]
     pub fn needs_repaint(&self) -> bool {
-        self.enabled
+        self.enabled && !self.gl_failed.load(Ordering::Relaxed)
     }
 
     /// Whether GL resources are still allocated and waiting for `release_callback`.
@@ -1243,6 +1247,22 @@ impl Bg3d {
             .is_some()
     }
 
+    /// Forgets the GL scene of a window that has closed, with no GL call: the window and its
+    /// context are gone, and their objects went with the context.
+    pub fn forget_gl(&self) {
+        let mut guard = self
+            .gl_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = None;
+    }
+
+    /// Marks the GL scene as failed to build (tests only, the real path sets it from the callback).
+    #[cfg(test)]
+    fn fail_gl_for_test(&self) {
+        self.gl_failed.store(true, Ordering::Relaxed);
+    }
+
     /// One-shot callback that frees GPU resources when the background is turned off.
     #[must_use]
     pub fn release_callback(&self, rect: Rect) -> PaintCallback {
@@ -1251,12 +1271,11 @@ impl Bg3d {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
                 let gl = painter.gl();
-                let ctx_id = Arc::as_ptr(gl) as usize;
                 let mut guard = gl_state
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .unwrap_or_else(PoisonError::into_inner);
                 if let Some(mut scene) = guard.take()
-                    && scene.ctx_id == ctx_id
+                    && std::ptr::eq(scene.gl.as_ptr(), Arc::as_ptr(gl))
                 {
                     scene.destroy(gl);
                 }
@@ -1382,19 +1401,33 @@ impl Bg3d {
     pub fn paint_callback(&self, rect: Rect) -> PaintCallback {
         let snap = self.snapshot();
         let gl_state = Arc::clone(&self.gl_state);
+        let gl_failed = Arc::clone(&self.gl_failed);
         PaintCallback {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
+                if gl_failed.load(Ordering::Relaxed) {
+                    return;
+                }
                 let gl = painter.gl();
-                let ctx_id = Arc::as_ptr(gl) as usize;
                 let mut guard = gl_state
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let needs_init = guard.as_ref().is_none_or(|s| s.ctx_id != ctx_id);
-                if needs_init {
+                    .unwrap_or_else(PoisonError::into_inner);
+                let is_current = guard
+                    .as_ref()
+                    .is_some_and(|s| std::ptr::eq(s.gl.as_ptr(), Arc::as_ptr(gl)));
+                if !is_current {
                     // The previous GL context (if any) was closed when the editor closed;
                     // replace the handle cleanly on the new context.
-                    *guard = GlScene::new(gl, ctx_id).ok();
+                    match GlScene::new(gl) {
+                        Ok(scene) => *guard = Some(scene),
+                        Err(error) => {
+                            *guard = None;
+                            gl_failed.store(true, Ordering::Relaxed);
+                            if cfg!(any(debug_assertions, feature = "profiling")) {
+                                nih_plug::nih_log!("3D background disabled: {error}");
+                            }
+                        }
+                    }
                 }
                 if let Some(scene) = guard.as_mut() {
                     scene.render(gl, &info, painter.intermediate_fbo(), &snap);
@@ -1559,6 +1592,10 @@ impl VertexArrayBuf {
     }
 }
 
+/// The largest offscreen area, in pixels, that gets 4 MSAA samples. Above it the target gets 2:
+/// at the largest window scale on a 2x display, 4 samples of colour and depth take about 157 MB.
+const MSAA_4X_MAX_PIXELS: i64 = 2_400_000;
+
 struct MsaaTarget {
     fbo: glow::Framebuffer,
     color_rbo: glow::Renderbuffer,
@@ -1568,7 +1605,10 @@ struct MsaaTarget {
 }
 
 struct GlScene {
-    ctx_id: usize,
+    /// The GL context the scene's objects belong to. The `Weak` keeps that context's allocation
+    /// reserved, so a later context can never sit at the same address and pass for this one:
+    /// compare with `std::ptr::eq(scene.gl.as_ptr(), Arc::as_ptr(gl))`.
+    gl: Weak<glow::Context>,
     solid_prog: glow::Program,
     solid_u: SolidUniforms,
     sil_prog: glow::Program,
@@ -1601,33 +1641,86 @@ unsafe fn slice_as_bytes<T>(slice: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
 }
 
+/// The GL objects a scene build has created so far. A finished scene owns its objects; a build
+/// that fails deletes every object registered here, so no early `?` can leak one.
+#[derive(Default)]
+struct Made {
+    programs: Vec<glow::Program>,
+    shaders: Vec<glow::Shader>,
+    buffers: Vec<glow::Buffer>,
+    arrays: Vec<glow::VertexArray>,
+}
+
+impl Made {
+    unsafe fn program(&mut self, gl: &glow::Context) -> Result<glow::Program, String> {
+        use glow::HasContext as _;
+        let object = unsafe { gl.create_program()? };
+        self.programs.push(object);
+        Ok(object)
+    }
+
+    unsafe fn shader(&mut self, gl: &glow::Context, kind: u32) -> Result<glow::Shader, String> {
+        use glow::HasContext as _;
+        let object = unsafe { gl.create_shader(kind)? };
+        self.shaders.push(object);
+        Ok(object)
+    }
+
+    unsafe fn buffer(&mut self, gl: &glow::Context) -> Result<glow::Buffer, String> {
+        use glow::HasContext as _;
+        let object = unsafe { gl.create_buffer()? };
+        self.buffers.push(object);
+        Ok(object)
+    }
+
+    unsafe fn vertex_array(&mut self, gl: &glow::Context) -> Result<glow::VertexArray, String> {
+        use glow::HasContext as _;
+        let object = unsafe { gl.create_vertex_array()? };
+        self.arrays.push(object);
+        Ok(object)
+    }
+
+    /// Deletes everything registered here. Only for a failed build, on the context it was made on.
+    unsafe fn delete(self, gl: &glow::Context) {
+        use glow::HasContext as _;
+        unsafe {
+            for program in self.programs {
+                gl.delete_program(program);
+            }
+            for shader in self.shaders {
+                gl.delete_shader(shader);
+            }
+            for buffer in self.buffers {
+                gl.delete_buffer(buffer);
+            }
+            for array in self.arrays {
+                gl.delete_vertex_array(array);
+            }
+        }
+    }
+}
+
 unsafe fn compile_program(
     gl: &glow::Context,
+    made: &mut Made,
     vs_src: &str,
     fs_src: &str,
     attribs: &[(u32, &str)],
 ) -> Result<glow::Program, String> {
     use glow::HasContext as _;
     unsafe {
-        let program = gl.create_program()?;
-        let vs = gl.create_shader(glow::VERTEX_SHADER)?;
+        let program = made.program(gl)?;
+        let vs = made.shader(gl, glow::VERTEX_SHADER)?;
         gl.shader_source(vs, vs_src);
         gl.compile_shader(vs);
         if !gl.get_shader_compile_status(vs) {
-            let log = gl.get_shader_info_log(vs);
-            gl.delete_shader(vs);
-            gl.delete_program(program);
-            return Err(format!("vertex shader error: {log}"));
+            return Err(format!("vertex shader error: {}", gl.get_shader_info_log(vs)));
         }
-        let fs = gl.create_shader(glow::FRAGMENT_SHADER)?;
+        let fs = made.shader(gl, glow::FRAGMENT_SHADER)?;
         gl.shader_source(fs, fs_src);
         gl.compile_shader(fs);
         if !gl.get_shader_compile_status(fs) {
-            let log = gl.get_shader_info_log(fs);
-            gl.delete_shader(vs);
-            gl.delete_shader(fs);
-            gl.delete_program(program);
-            return Err(format!("fragment shader error: {log}"));
+            return Err(format!("fragment shader error: {}", gl.get_shader_info_log(fs)));
         }
         gl.attach_shader(program, vs);
         gl.attach_shader(program, fs);
@@ -1635,29 +1728,30 @@ unsafe fn compile_program(
             gl.bind_attrib_location(program, loc, name);
         }
         gl.link_program(program);
+        if !gl.get_program_link_status(program) {
+            return Err(format!("program link error: {}", gl.get_program_info_log(program)));
+        }
         gl.detach_shader(program, vs);
         gl.detach_shader(program, fs);
+        // The shaders are done once linked; `made` no longer needs to delete them on success.
         gl.delete_shader(vs);
         gl.delete_shader(fs);
-        if !gl.get_program_link_status(program) {
-            let log = gl.get_program_info_log(program);
-            gl.delete_program(program);
-            return Err(format!("program link error: {log}"));
-        }
+        made.shaders.clear();
         Ok(program)
     }
 }
 
 unsafe fn upload_indexed(
     gl: &glow::Context,
+    made: &mut Made,
     verts: &[PosVertex],
     indices: &[u32],
 ) -> Result<IndexedMesh, String> {
     use glow::HasContext as _;
     unsafe {
-        let vao = gl.create_vertex_array()?;
-        let vbo = gl.create_buffer()?;
-        let ebo = gl.create_buffer()?;
+        let vao = made.vertex_array(gl)?;
+        let vbo = made.buffer(gl)?;
+        let ebo = made.buffer(gl)?;
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, slice_as_bytes(verts), glow::STATIC_DRAW);
@@ -1683,13 +1777,14 @@ unsafe fn upload_indexed(
 
 unsafe fn upload_pos_array(
     gl: &glow::Context,
+    made: &mut Made,
     verts: &[PosVertex],
     usage: u32,
 ) -> Result<VertexArrayBuf, String> {
     use glow::HasContext as _;
     unsafe {
-        let vao = gl.create_vertex_array()?;
-        let vbo = gl.create_buffer()?;
+        let vao = made.vertex_array(gl)?;
+        let vbo = made.buffer(gl)?;
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, slice_as_bytes(verts), usage);
@@ -1707,12 +1802,13 @@ unsafe fn upload_pos_array(
 
 unsafe fn upload_sil_array(
     gl: &glow::Context,
+    made: &mut Made,
     verts: &[SilVertex],
 ) -> Result<VertexArrayBuf, String> {
     use glow::HasContext as _;
     unsafe {
-        let vao = gl.create_vertex_array()?;
-        let vbo = gl.create_buffer()?;
+        let vao = made.vertex_array(gl)?;
+        let vbo = made.buffer(gl)?;
         let stride = size_of::<SilVertex>() as i32;
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
@@ -1760,12 +1856,27 @@ impl GlScene {
         }
     }
 
-    fn new(gl: &glow::Context, ctx_id: usize) -> Result<Self, String> {
+    /// Builds the scene on the current context `gl`. A failed build deletes every object it made.
+    fn new(gl: &Arc<glow::Context>) -> Result<Self, String> {
+        let mut made = Made::default();
+        // SAFETY: only called from a paint callback, where `gl` is the current context.
+        match unsafe { Self::build(gl, &mut made) } {
+            Ok(scene) => Ok(scene),
+            Err(error) => {
+                // SAFETY: every object in `made` was created on `gl` by `build`.
+                unsafe { made.delete(gl) };
+                Err(error)
+            }
+        }
+    }
+
+    /// The body of [`GlScene::new`]: registers each object it creates in `made`.
+    unsafe fn build(gl: &Arc<glow::Context>, made: &mut Made) -> Result<Self, String> {
         use glow::HasContext as _;
         let geom = shared_geometry();
 
         unsafe {
-            let solid_prog = compile_program(gl, SOLID_VS, FOG_FS, &[(0, "aPos")])?;
+            let solid_prog = compile_program(gl, made, SOLID_VS, FOG_FS, &[(0, "aPos")])?;
             let solid_u = SolidUniforms {
                 model_view: gl.get_uniform_location(solid_prog, "uModelView"),
                 proj: gl.get_uniform_location(solid_prog, "uProj"),
@@ -1778,6 +1889,7 @@ impl GlScene {
 
             let sil_prog = compile_program(
                 gl,
+                made,
                 SIL_VS,
                 FOG_FS,
                 &[(0, "aPos"), (1, "aMid"), (2, "aNormalA"), (3, "aNormalB")],
@@ -1794,7 +1906,7 @@ impl GlScene {
                 fog_density: gl.get_uniform_location(sil_prog, "uFogDensity"),
             };
 
-            let dot_prog = compile_program(gl, DOT_VS, DOT_FS, &[(0, "aPos")])?;
+            let dot_prog = compile_program(gl, made, DOT_VS, DOT_FS, &[(0, "aPos")])?;
             let dot_u = DotUniforms {
                 model_view: gl.get_uniform_location(dot_prog, "uModelView"),
                 proj: gl.get_uniform_location(dot_prog, "uProj"),
@@ -1804,29 +1916,29 @@ impl GlScene {
                 opacity: gl.get_uniform_location(dot_prog, "uOpacity"),
             };
 
-            let occluder = upload_indexed(gl, &geom.occluder_verts, &geom.occluder_indices)?;
-            let lit_accent = upload_indexed(gl, &geom.lit_verts, &geom.lit_indices)?;
+            let occluder = upload_indexed(gl, made, &geom.occluder_verts, &geom.occluder_indices)?;
+            let lit_accent = upload_indexed(gl, made, &geom.lit_verts, &geom.lit_indices)?;
 
-            let primary_creases = upload_pos_array(gl, &geom.primary_creases, glow::STATIC_DRAW)?;
-            let control_creases = upload_pos_array(gl, &geom.control_creases, glow::STATIC_DRAW)?;
-            let detail_creases = upload_pos_array(gl, &geom.detail_creases, glow::STATIC_DRAW)?;
-            let xray_creases = upload_pos_array(gl, &geom.xray_creases, glow::STATIC_DRAW)?;
+            let primary_creases = upload_pos_array(gl, made, &geom.primary_creases, glow::STATIC_DRAW)?;
+            let control_creases = upload_pos_array(gl, made, &geom.control_creases, glow::STATIC_DRAW)?;
+            let detail_creases = upload_pos_array(gl, made, &geom.detail_creases, glow::STATIC_DRAW)?;
+            let xray_creases = upload_pos_array(gl, made, &geom.xray_creases, glow::STATIC_DRAW)?;
 
-            let primary_sils = upload_sil_array(gl, &geom.primary_sils)?;
-            let control_sils = upload_sil_array(gl, &geom.control_sils)?;
-            let detail_sils = upload_sil_array(gl, &geom.detail_sils)?;
+            let primary_sils = upload_sil_array(gl, made, &geom.primary_sils)?;
+            let control_sils = upload_sil_array(gl, made, &geom.control_sils)?;
+            let detail_sils = upload_sil_array(gl, made, &geom.detail_sils)?;
 
-            let floor_dots = upload_pos_array(gl, &geom.floor_dots, glow::STATIC_DRAW)?;
-            let floor_rules = upload_pos_array(gl, &geom.floor_rules, glow::STATIC_DRAW)?;
-            let dim_lines = upload_pos_array(gl, &geom.dim_lines, glow::STATIC_DRAW)?;
+            let floor_dots = upload_pos_array(gl, made, &geom.floor_dots, glow::STATIC_DRAW)?;
+            let floor_rules = upload_pos_array(gl, made, &geom.floor_rules, glow::STATIC_DRAW)?;
+            let dim_lines = upload_pos_array(gl, made, &geom.dim_lines, glow::STATIC_DRAW)?;
             let cutoff_slice =
-                upload_pos_array(gl, &build_cutoff_slice_vertices(), glow::STATIC_DRAW)?;
+                upload_pos_array(gl, made, &build_cutoff_slice_vertices(), glow::STATIC_DRAW)?;
 
             let init_bracket = build_focus_bracket_vertices(2.0, 0.5, 1.0);
-            let focus_bracket = upload_pos_array(gl, &init_bracket, glow::DYNAMIC_DRAW)?;
+            let focus_bracket = upload_pos_array(gl, made, &init_bracket, glow::DYNAMIC_DRAW)?;
 
             Ok(Self {
-                ctx_id,
+                gl: Arc::downgrade(gl),
                 solid_prog,
                 solid_u,
                 sil_prog,
@@ -1871,7 +1983,8 @@ impl GlScene {
                 gl.delete_renderbuffer(old.depth_rbo);
             }
 
-            let max_samples = gl.get_parameter_i32(glow::MAX_SAMPLES).clamp(0, 4);
+            let wanted = if i64::from(width) * i64::from(height) <= MSAA_4X_MAX_PIXELS { 4 } else { 2 };
+            let max_samples = gl.get_parameter_i32(glow::MAX_SAMPLES).clamp(0, wanted);
             let Ok(fbo) = gl.create_framebuffer() else {
                 self.msaa_failed = true;
                 return;
@@ -2006,8 +2119,11 @@ impl GlScene {
                 gl.clear_depth_f64(1.0);
                 gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
             } else {
+                // Drawn straight into egui's framebuffer: clear the colour too, so the occluder
+                // is not a dark silhouette over the panel fill.
+                gl.clear_color(VOID[0], VOID[1], VOID[2], 1.0);
                 gl.clear_depth_f64(1.0);
-                gl.clear(glow::DEPTH_BUFFER_BIT);
+                gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
             }
 
             // Pass 1 (opaque): matte VOID depth occluder for true hidden-line removal.
@@ -2042,7 +2158,7 @@ impl GlScene {
             if snap.floor_alpha > 0.001 {
                 gl.depth_func(glow::LESS);
 
-                let dpr = info.pixels_per_point.clamp(1.0, 2.0);
+                let dpr = info.pixels_per_point.clamp(0.5, 4.0);
                 gl.enable(glow::PROGRAM_POINT_SIZE);
                 gl.use_program(Some(self.dot_prog));
                 gl.uniform_matrix_4_f32_slice(self.dot_u.model_view.as_ref(), false, &mv_root);
@@ -2502,6 +2618,20 @@ mod tests {
         assert!(!bg.is_visible());
         assert!(!bg.needs_repaint());
         assert!(!bg.has_gl_resources());
+    }
+
+    #[test]
+    fn a_failed_gl_scene_hides_the_background() {
+        let mut bg = Bg3d::new(true);
+        assert!(bg.is_visible() && bg.needs_repaint());
+
+        bg.fail_gl_for_test();
+        assert!(!bg.is_visible() && !bg.needs_repaint());
+
+        // Switching the background off and on again does not retry the failed scene.
+        bg.set_enabled(false);
+        bg.set_enabled(true);
+        assert!(!bg.is_visible() && !bg.needs_repaint());
     }
 
     #[test]

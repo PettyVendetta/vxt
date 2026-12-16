@@ -270,6 +270,8 @@ pub fn build(ctx: &egui::Context, state: &mut State) {
     state.lcd_shown.clear();
     state.native_ui.reset();
     state.card_ui.reset();
+    // The window's context is new: the old background scene's objects went with the old one.
+    state.bg3d.forget_gl();
     state.catalog = None;
     state.hub.set_hd_wanted(state.skin == SkinMode::Hd);
 }
