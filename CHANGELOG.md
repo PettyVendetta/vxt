@@ -2,6 +2,19 @@
 
 Each release's notes. The section of a version also goes into its GitHub release.
 
+## 0.2.1
+
+### New
+
+- The HD skin draws a dim 3D model of the V-Synth XT behind the editor, framed for each page; turn it off under SETUP → DISPLAY → 3D BACKGROUND, and no 3D context is created.
+- SETUP is a page of the HD editors, the last item of their navigation line, with GENERAL, SOUNDS, DISPLAY and ENGINE in one scrolling list.
+
+### Changed
+
+- The SH-4 JIT inlines more instructions, compiles hot loops into larger regions and promotes them in the background, so the emulator needs less CPU.
+- The LCD skin's SETUP window shows the same scrolling list instead of tabs.
+- SETUP → SOUNDS reads the disk's free space and sample memory only while those rows are on screen.
+
 ## 0.2.0
 
 ### New

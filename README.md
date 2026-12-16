@@ -36,6 +36,8 @@ The first start boots the OS from scratch, which takes about a minute. After tha
 
 The default HD skin is a new editor for the synth: oscillators, COSM filters, amp, effects, a patch browser, and a RANDOM button that rolls a new patch from the current one. The VC-1 (D-50) and VC-2 (Vocal Designer) cards get editors of their own, with RANDOM too. Input and output level knobs (−12 to +12 dB) sit in both skins and are host parameters you can automate.
 
+Behind the HD editors a dim 3D model of the XT turns to frame each page. SETUP → DISPLAY → 3D BACKGROUND turns it off, and then the plugin creates no 3D context at all.
+
 ![The OSC page](docs/media/hd-osc.png)
 
 The LCD skin is the front panel, with the synth's own screen, for when you'd rather work the way the hardware does.
