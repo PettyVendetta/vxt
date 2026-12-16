@@ -78,6 +78,8 @@ pub(crate) struct Job {
 pub(crate) enum Source {
     /// Compile the region. With `save`, the code is also sent to the code cache's writer.
     Compile {
+        /// Chain-attempt threshold before hot blocks leave for region promotion (`None` disables).
+        hot: Option<u64>,
         /// Whether to add profile counters.
         profile: bool,
         /// The timing mode to generate code for (see `Jit::set_block_timing`).
@@ -254,11 +256,11 @@ fn make(
 ) -> (Result<Built, String>, bool, bool) {
     match source {
         Source::Saved(entry) => (define_saved_entry(m, helper, name, &entry), false, false),
-        Source::Compile { profile, block_timing, save: None } => {
-            (build(m, helper, name, region, None, profile, block_timing, false).map(|(built, _)| built), false, false)
+        Source::Compile { hot, profile, block_timing, save: None } => {
+            (build(m, helper, name, region, hot, profile, block_timing, false).map(|(built, _)| built), false, false)
         }
-        Source::Compile { profile, block_timing, save: Some(tx) } => {
-            match build(m, helper, name, region, None, profile, block_timing, true) {
+        Source::Compile { hot, profile, block_timing, save: Some(tx) } => {
+            match build(m, helper, name, region, hot, profile, block_timing, true) {
                 Ok((built, Some(code))) => {
                     let unit = &region.units[0];
                     let rec = WriterMsg::Record(Record { pc: unit.pc, key: unit.key, steps: unit.steps.clone(), code });

@@ -310,6 +310,9 @@ pub struct Jit {
     code_cache: Option<CodeCache>,
     /// Requests in flight, by entry (async mode).
     pending: HashMap<(u32, Key), Pending>,
+    /// Async hot-region promotion requests in flight (kept separate from `pending` so the existing
+    /// single block keeps running seamlessly while the worker compiles the multi-unit region).
+    pending_regions: HashMap<(u32, Key), Pending>,
     /// Entries whose compile failed. They are interpreted until the cache is flushed.
     failed: std::collections::HashSet<(u32, Key)>,
     /// The id the next request gets. Ids are never reused, so a late result cannot match a later request.
@@ -395,6 +398,7 @@ impl Jit {
             worker: None,
             code_cache: None,
             pending: HashMap::new(),
+            pending_regions: HashMap::new(),
             failed: std::collections::HashSet::new(),
             next_req: 0,
             in_flight: 0,
@@ -634,7 +638,7 @@ impl Jit {
             return;
         }
         self.block_timing = on;
-        if self.live > 0 || !self.pending.is_empty() {
+        if self.live > 0 || !self.pending.is_empty() || !self.pending_regions.is_empty() {
             self.flush();
         }
     }
@@ -663,7 +667,7 @@ impl Jit {
     /// Compile requests queued or in flight (async mode).
     #[must_use]
     pub fn pending_count(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.pending_regions.len()
     }
 
     /// Set the chain attempts before a block becomes a region (0 turns regions off). Blocks
@@ -704,7 +708,7 @@ impl Jit {
         let d = self.direct[slot];
         if d.id != EMPTY && d.pc == pc && d.key == key {
             let entry = self.entries[d.id as usize].as_ref().expect("live entry");
-            if self.region_hot == 0 || self.worker.is_some() || entry.region || entry.no_region {
+            if self.region_hot == 0 || entry.region || entry.no_region {
                 return Some(BlockId(d.id));
             }
         }
@@ -724,15 +728,15 @@ impl Jit {
         let link = self.links[slot];
         let hits = if link.pc == pc && link.key_bits() == key.0 { self.link_hits[slot] + 1 } else { 1 };
         let entry = self.entries[id as usize].as_ref().expect("live entry");
-        if self.region_hot > 0
-            && self.worker.is_none()
-            && hits >= self.region_hot
-            && !entry.region
-            && !entry.no_region
-        {
-            match self.form_region(bus, pc, key) {
-                Some(region) => id = region,
-                None => self.entries[id as usize].as_mut().expect("live entry").no_region = true,
+        if self.region_hot > 0 && hits >= self.region_hot && !entry.region && !entry.no_region {
+            if self.worker.is_some() {
+                self.entries[id as usize].as_mut().expect("live entry").no_region = true;
+                self.request_async_region(bus, pc, key);
+            } else {
+                match self.form_region(bus, pc, key) {
+                    Some(region) => id = region,
+                    None => self.entries[id as usize].as_mut().expect("live entry").no_region = true,
+                }
             }
         }
         let entry = self.entries[id as usize].as_ref().expect("live entry");
@@ -834,19 +838,53 @@ impl Jit {
         }
     }
 
+    /// Queue background promotion of hot block `(pc, key)` into a multi-entry region on the worker
+    /// thread while the existing single block keeps running without stalling.
+    fn request_async_region<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key) {
+        if self.live >= MAX_LIVE
+            || self.regions.contains_key(&(pc, key))
+            || self.pending_regions.contains_key(&(pc, key))
+            || self.pending_regions.values().any(|p| p.pcs.contains(&pc))
+        {
+            return;
+        }
+        let Some(region) = self.build_region_plan(bus, pc, key) else {
+            return;
+        };
+        let pages = region_pages(&region);
+        for &page in &pages {
+            bus.mark_code_page(page << 12);
+            if let Some(ram) = self.ram.as_mut() {
+                runtime::mark_write_map_code_page(&mut ram.write_map, page);
+            }
+        }
+        let id = self.next_req;
+        self.next_req += 1;
+        let entry_pcs: Vec<u32> = region.entry_units().into_iter().map(|u| region.units[u].pc).collect();
+        self.pending_regions.insert((pc, key), Pending { id, pages, pcs: entry_pcs });
+        self.stats.async_requests += 1;
+        let hot = (self.region_hot > 0).then_some(self.region_hot);
+        let source = Source::Compile { hot, profile: self.profile, block_timing: self.block_timing, save: None };
+        if let Some(worker) = self.worker.as_mut() {
+            worker.submit(Job { id, region, source });
+            self.in_flight += 1;
+        }
+    }
+
     /// Where the code of the block of `region` comes from: the cache's saved code when it holds the
     /// block under these steps, else a compile (saved to the cache when the cache is usable). The flag
     /// is set when the cache holds the block under other steps, which is a rejected entry.
     fn source_for(&self, region: &Region) -> (Source, bool) {
         let unit = &region.units[0];
+        let hot = (self.region_hot > 0).then_some(self.region_hot);
         let Some(cache) = self.usable_cache() else {
-            return (Source::Compile { profile: self.profile, block_timing: self.block_timing, save: None }, false);
+            return (Source::Compile { hot, profile: self.profile, block_timing: self.block_timing, save: None }, false);
         };
         if let Some(entry) = cache.find(unit.pc, unit.key, &unit.steps) {
             return (Source::Saved(entry), false);
         }
         let rejected = cache.contains(unit.pc, unit.key);
-        (Source::Compile { profile: self.profile, block_timing: self.block_timing, save: cache.sink() }, rejected)
+        (Source::Compile { hot, profile: self.profile, block_timing: self.block_timing, save: cache.sink() }, rejected)
     }
 
     /// Install every finished request that is still wanted. A result is installed only when its
@@ -882,6 +920,31 @@ impl Jit {
         }
         let head = &done.region.units[0];
         let key = (head.pc, head.key);
+        let is_region = done.region.units.len() > 1;
+        if is_region {
+            if self.pending_regions.get(&key).is_none_or(|p| p.id != done.id) {
+                return;
+            }
+            self.pending_regions.remove(&key);
+            match done.result {
+                Err(e) => {
+                    if cfg!(any(debug_assertions, feature = "profiling")) {
+                        eprintln!("jit: async region {:08x} not compiled: {e}", key.0);
+                    }
+                    self.stats.region_failures += 1;
+                }
+                Ok(built) => {
+                    if !steps_match(bus, &done.region) {
+                        self.stats.async_stale += 1;
+                        return;
+                    }
+                    self.stats.async_installs += 1;
+                    self.stats.compile_nanos += built.nanos;
+                    self.install(bus, &done.region, true, built);
+                }
+            }
+            return;
+        }
         if self.pending.get(&key).is_none_or(|p| p.id != done.id) {
             // Cancelled (a page was written, or the cache was cleared) or superseded: drop it.
             return;
@@ -933,6 +996,14 @@ impl Jit {
                     }
                 }
             }
+            if !self.pending_regions.is_empty() {
+                let cancelled: Vec<(u32, Key)> =
+                    self.pending_regions.iter().filter(|(_, p)| p.pages.contains(&page)).map(|(k, _)| *k).collect();
+                for key in cancelled {
+                    self.pending_regions.remove(&key);
+                    self.stats.async_cancelled += 1;
+                }
+            }
         }
     }
 
@@ -945,8 +1016,9 @@ impl Jit {
                 self.stats.invalidated += 1;
             }
         }
-        self.stats.async_cancelled += self.pending.len() as u64;
+        self.stats.async_cancelled += (self.pending.len() + self.pending_regions.len()) as u64;
         self.pending.clear();
+        self.pending_regions.clear();
         self.covered.clear();
     }
 
@@ -1032,18 +1104,23 @@ impl Jit {
         self.define(bus, &region, false)
     }
 
+    /// Form the region plan whose entry is `(pc, key)`, respecting loop/extra stops.
+    fn build_region_plan<B: Bus>(&self, bus: &mut B, pc: u32, key: Key) -> Option<Region> {
+        if self.loop_stops && !self.proven_idle_stops.is_empty() {
+            let mut stops = self.extra_stops.clone();
+            stops.extend(self.proven_idle_stops.iter().copied());
+            Region::form_with_stops(bus, pc, key, &stops)
+        } else {
+            Region::form_with_stops(bus, pc, key, &self.extra_stops)
+        }
+    }
+
     /// Form the region whose entry is `(pc, key)`. `None` when it cannot be formed or compiled.
     fn form_region<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key) -> Option<u32> {
         if self.live >= MAX_LIVE {
             return None;
         }
-        let region = if self.loop_stops && !self.proven_idle_stops.is_empty() {
-            let mut stops = self.extra_stops.clone();
-            stops.extend(self.proven_idle_stops.iter().copied());
-            Region::form_with_stops(bus, pc, key, &stops)?
-        } else {
-            Region::form_with_stops(bus, pc, key, &self.extra_stops)?
-        };
+        let region = self.build_region_plan(bus, pc, key)?;
         let id = self.define(bus, &region, true);
         if id.is_none() {
             self.stats.region_failures += 1;
@@ -1122,6 +1199,11 @@ impl Jit {
         let id = self.alloc_entry(entry);
         if is_region {
             self.regions.insert((pc, key), id);
+            let slot = direct_slot(pc, key);
+            if self.direct[slot].pc == pc && self.direct[slot].key == key && self.direct[slot].id != EMPTY {
+                self.direct[slot].id = id;
+                self.links[slot] = Link { pc, key_steps: Link::pack(key.0, info.steps), func: func as usize };
+            }
             self.stats.regions_formed += 1;
             self.stats.region_units += region.units.len() as u64;
             self.install_region_aliases(id, region, func);
@@ -1266,6 +1348,7 @@ impl Jit {
         self.regions.clear();
         self.by_page.clear();
         self.pending.clear();
+        self.pending_regions.clear();
         self.covered.clear();
         self.interior.clear();
         self.failed.clear();
@@ -1319,6 +1402,16 @@ fn steps_match<B: Bus>(bus: &mut B, region: &Region) -> bool {
             bus.is_plain_memory(phys, false)
                 && bus.read16(phys) == s.raw
                 && (!s.delayed || bus.read16(s.pc.wrapping_add(2) & 0x1FFF_FFFF) == s.slot)
+        }) && u.pool.iter().all(|(&(addr, width), &val)| {
+            let phys = addr & 0x1FFF_FFFF;
+            if !bus.is_plain_memory(phys, false) {
+                return false;
+            }
+            if width == 4 {
+                bus.read32(phys) == val
+            } else {
+                i32::from(bus.read16(phys).cast_signed()).cast_unsigned() == val
+            }
         })
     })
 }
