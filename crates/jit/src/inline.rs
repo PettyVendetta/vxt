@@ -90,22 +90,44 @@ const fn is_int_simple(op: Op) -> bool {
             | Op::And
             | Op::Or
             | Op::Xor
+            | Op::Neg
             | Op::Not
+            | Op::Movt
             | Op::Tst
+            | Op::TstI
             | Op::CmpEq
             | Op::CmpEqI
+            | Op::CmpHs
             | Op::CmpHi
             | Op::CmpGe
             | Op::CmpGt
             | Op::CmpPz
             | Op::CmpPl
             | Op::Shll
+            | Op::Shal
             | Op::Shlr
             | Op::Shar
             | Op::Shll2
             | Op::Shll8
+            | Op::Shll16
             | Op::Shlr2
             | Op::Shlr8
+            | Op::Shlr16
+            | Op::Rotl
+            | Op::Rotr
+            | Op::Rotcl
+            | Op::Rotcr
+            | Op::MulL
+            | Op::MulsW
+            | Op::MuluW
+            | Op::Dmuls
+            | Op::Dmulu
+            | Op::LdsMach
+            | Op::LdsMacl
+            | Op::LdsPr
+            | Op::StsMach
+            | Op::StsMacl
+            | Op::StsPr
             | Op::Dt
             | Op::ExtsB
             | Op::ExtsW
@@ -250,7 +272,7 @@ pub fn plan(step: StepInfo, key: Key) -> Option<Plan> {
     let slot_ok = |slot: Op| supported(slot, mode) && !matches!(slot, Op::LdsFpscr | Op::LdsLFpscr);
     match op {
         Op::Bt | Op::Bf => Some(Plan::Branch { op, slot: None }),
-        Op::BtS | Op::BfS | Op::Bra | Op::Bsr | Op::Jmp | Op::Jsr | Op::Rts => {
+        Op::BtS | Op::BfS | Op::Bra | Op::Bsr | Op::Braf | Op::Bsrf | Op::Jmp | Op::Jsr | Op::Rts => {
             let slot = decode(step.slot);
             slot_ok(slot).then_some(Plan::Branch { op, slot: Some(slot) })
         }
@@ -494,13 +516,23 @@ impl InlineEmitter {
         match op {
             Op::Nop
             | Op::Tst
+            | Op::TstI
             | Op::CmpEq
             | Op::CmpEqI
+            | Op::CmpHs
             | Op::CmpHi
             | Op::CmpGe
             | Op::CmpGt
             | Op::CmpPz
             | Op::CmpPl
+            | Op::MulL
+            | Op::MulsW
+            | Op::MuluW
+            | Op::Dmuls
+            | Op::Dmulu
+            | Op::LdsMach
+            | Op::LdsMacl
+            | Op::LdsPr
             | Op::Fadd
             | Op::Fsub
             | Op::Fmul
@@ -1077,7 +1109,7 @@ impl InlineEmitter {
                 } else {
                     None
                 };
-                if matches!(op, Op::Bsr | Op::Jsr) {
+                if matches!(op, Op::Bsr | Op::Jsr | Op::Bsrf) {
                     let link = b.ins().iconst(types::I32, i64::from(step.pc.wrapping_add(4)));
                     self.regs.set(b, Reg::PR, link);
                 }
@@ -1137,6 +1169,18 @@ impl InlineEmitter {
         self.regs.reload_regs(b, fp.write);
         self.regs.forget(fp.write);
         self.reset_addr_cache();
+    }
+
+    /// Emit the delay slot of a conditional branch (`BT/S`, `BF/S`) on its taken path. Called with
+    /// pre-step `pending_cycles`, `pending_steps` and `meta` so a failed slot memory check hands
+    /// the whole step back to `jit_step`.
+    pub fn emit_branch_slot(&mut self, b: &mut FunctionBuilder, ctx: Value, step: StepInfo, slot: Op) {
+        let mode = Mode::of(self.key);
+        let slot_pc = step.pc.wrapping_add(2);
+        let access = mem_access(b, &mut self.regs, &self.const_r, slot, slot_pc, step.slot, mode);
+        let ptr = access.map(|acc| self.resolve_access(b, ctx, acc, step.pc, &[step], &[self.key]));
+        effect(b, &mut self.regs, slot, step.slot, slot_pc, ptr, mode);
+        self.update_tracking(slot, step.slot, slot_pc, mode);
     }
 
     /// BT/S and BF/S: when taken, the branch and its slot run in this step (2 cycles); when not
@@ -1223,6 +1267,10 @@ fn t_bit(b: &mut FunctionBuilder, rc: &mut RegCache) -> Value {
 fn unconditional_target(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, pc: u32, raw: u16) -> Value {
     match op {
         Op::Bra | Op::Bsr => b.ins().iconst(types::I32, i64::from(branch_target(pc, raw, true))),
+        Op::Braf | Op::Bsrf => {
+            let off = reg(b, rc, n(raw));
+            b.ins().iadd_imm_u(off, i64::from(pc.wrapping_add(4)))
+        }
         Op::Jmp | Op::Jsr => reg(b, rc, n(raw)),
         Op::Rts => rc.get(b, Reg::PR),
         _ => unreachable!("not an unconditional delayed branch: {op:?}"),
@@ -1386,13 +1434,23 @@ fn scan_base_uses(
         match op {
             Op::Nop
             | Op::Tst
+            | Op::TstI
             | Op::CmpEq
             | Op::CmpEqI
+            | Op::CmpHs
             | Op::CmpHi
             | Op::CmpGe
             | Op::CmpGt
             | Op::CmpPz
             | Op::CmpPl
+            | Op::MulL
+            | Op::MulsW
+            | Op::MuluW
+            | Op::Dmuls
+            | Op::Dmulu
+            | Op::LdsMach
+            | Op::LdsMacl
+            | Op::LdsPr
             | Op::Fadd
             | Op::Fsub
             | Op::Fmul
@@ -2047,10 +2105,19 @@ fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32,
             };
             set_reg(b, rc, ni, v);
         }
+        Op::Neg => {
+            let c = reg(b, rc, mi);
+            let v = b.ins().ineg(c);
+            set_reg(b, rc, ni, v);
+        }
         Op::Not => {
             let c = reg(b, rc, mi);
             let v = b.ins().bnot(c);
             set_reg(b, rc, ni, v);
+        }
+        Op::Movt => {
+            let t = t_bit(b, rc);
+            set_reg(b, rc, ni, t);
         }
         Op::ExtsB | Op::ExtsW => {
             let v = reg(b, rc, mi);
@@ -2123,11 +2190,18 @@ fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32,
             let zero = b.ins().icmp_imm_u(IntCC::Equal, and, 0);
             set_t_cond(b, rc, zero);
         }
-        Op::CmpEq | Op::CmpHi | Op::CmpGe | Op::CmpGt => {
+        Op::TstI => {
+            let a = reg(b, rc, 0);
+            let and = b.ins().band_imm_u(a, i64::from(u8imm(raw)));
+            let zero = b.ins().icmp_imm_u(IntCC::Equal, and, 0);
+            set_t_cond(b, rc, zero);
+        }
+        Op::CmpEq | Op::CmpHs | Op::CmpHi | Op::CmpGe | Op::CmpGt => {
             let a = reg(b, rc, ni);
             let c = reg(b, rc, mi);
             let cc = match op {
                 Op::CmpEq => IntCC::Equal,
+                Op::CmpHs => IntCC::UnsignedGreaterThanOrEqual,
                 Op::CmpHi => IntCC::UnsignedGreaterThan,
                 Op::CmpGe => IntCC::SignedGreaterThanOrEqual,
                 _ => IntCC::SignedGreaterThan,
@@ -2148,25 +2222,109 @@ fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32,
             let cond = b.ins().icmp(cc, a, zero);
             set_t_cond(b, rc, cond);
         }
-        Op::Shll | Op::Shlr | Op::Shar => {
+        Op::Shll | Op::Shal | Op::Shlr | Op::Shar => {
             let v = reg(b, rc, ni);
             let (t, r) = match op {
-                Op::Shll => (b.ins().ushr_imm_u(v, 31), b.ins().ishl_imm_u(v, 1)),
+                Op::Shll | Op::Shal => (b.ins().ushr_imm_u(v, 31), b.ins().ishl_imm_u(v, 1)),
                 Op::Shlr => (b.ins().band_imm_u(v, 1), b.ins().ushr_imm_u(v, 1)),
                 _ => (b.ins().band_imm_u(v, 1), b.ins().sshr_imm_u(v, 1)),
             };
             set_t(b, rc, t);
             set_reg(b, rc, ni, r);
         }
-        Op::Shll2 | Op::Shll8 | Op::Shlr2 | Op::Shlr8 => {
+        Op::Rotl | Op::Rotr => {
+            let v = reg(b, rc, ni);
+            let (t, r) = if op == Op::Rotl {
+                (b.ins().ushr_imm_u(v, 31), b.ins().rotl_imm_u(v, 1))
+            } else {
+                (b.ins().band_imm_u(v, 1), b.ins().rotr_imm_u(v, 1))
+            };
+            set_t(b, rc, t);
+            set_reg(b, rc, ni, r);
+        }
+        Op::Rotcl | Op::Rotcr => {
+            let v = reg(b, rc, ni);
+            let old_t = t_bit(b, rc);
+            let (new_t, r) = if op == Op::Rotcl {
+                let s = b.ins().ishl_imm_u(v, 1);
+                (b.ins().ushr_imm_u(v, 31), b.ins().bor(s, old_t))
+            } else {
+                let s = b.ins().ushr_imm_u(v, 1);
+                let hi = b.ins().ishl_imm_u(old_t, 31);
+                (b.ins().band_imm_u(v, 1), b.ins().bor(s, hi))
+            };
+            set_t(b, rc, new_t);
+            set_reg(b, rc, ni, r);
+        }
+        Op::Shll2 | Op::Shll8 | Op::Shll16 | Op::Shlr2 | Op::Shlr8 | Op::Shlr16 => {
             let v = reg(b, rc, ni);
             let r = match op {
                 Op::Shll2 => b.ins().ishl_imm_u(v, 2),
                 Op::Shll8 => b.ins().ishl_imm_u(v, 8),
+                Op::Shll16 => b.ins().ishl_imm_u(v, 16),
                 Op::Shlr2 => b.ins().ushr_imm_u(v, 2),
-                _ => b.ins().ushr_imm_u(v, 8),
+                Op::Shlr8 => b.ins().ushr_imm_u(v, 8),
+                _ => b.ins().ushr_imm_u(v, 16),
             };
             set_reg(b, rc, ni, r);
+        }
+        Op::MulL => {
+            let a = reg(b, rc, ni);
+            let c = reg(b, rc, mi);
+            let p = b.ins().imul(a, c);
+            b.ins().store(trusted, p, cpu, offset_of!(sh4::Cpu, macl) as i32);
+        }
+        Op::MulsW | Op::MuluW => {
+            let a = reg(b, rc, ni);
+            let c = reg(b, rc, mi);
+            let (a, c) = if op == Op::MulsW {
+                let a16 = b.ins().ireduce(types::I16, a);
+                let c16 = b.ins().ireduce(types::I16, c);
+                (b.ins().sextend(types::I32, a16), b.ins().sextend(types::I32, c16))
+            } else {
+                (b.ins().band_imm_u(a, 0xFFFF), b.ins().band_imm_u(c, 0xFFFF))
+            };
+            let p = b.ins().imul(a, c);
+            b.ins().store(trusted, p, cpu, offset_of!(sh4::Cpu, macl) as i32);
+        }
+        Op::Dmuls | Op::Dmulu => {
+            let a = reg(b, rc, ni);
+            let c = reg(b, rc, mi);
+            let (a64, c64) = if op == Op::Dmuls {
+                (b.ins().sextend(types::I64, a), b.ins().sextend(types::I64, c))
+            } else {
+                (b.ins().uextend(types::I64, a), b.ins().uextend(types::I64, c))
+            };
+            let prod = b.ins().imul(a64, c64);
+            let lo = b.ins().ireduce(types::I32, prod);
+            let hi64 = b.ins().ushr_imm_u(prod, 32);
+            let hi = b.ins().ireduce(types::I32, hi64);
+            b.ins().store(trusted, hi, cpu, offset_of!(sh4::Cpu, mach) as i32);
+            b.ins().store(trusted, lo, cpu, offset_of!(sh4::Cpu, macl) as i32);
+        }
+        Op::LdsMach => {
+            let v = reg(b, rc, ni);
+            b.ins().store(trusted, v, cpu, offset_of!(sh4::Cpu, mach) as i32);
+        }
+        Op::LdsMacl => {
+            let v = reg(b, rc, ni);
+            b.ins().store(trusted, v, cpu, offset_of!(sh4::Cpu, macl) as i32);
+        }
+        Op::LdsPr => {
+            let v = reg(b, rc, ni);
+            rc.set(b, Reg::PR, v);
+        }
+        Op::StsMach => {
+            let v = b.ins().load(types::I32, trusted, cpu, offset_of!(sh4::Cpu, mach) as i32);
+            set_reg(b, rc, ni, v);
+        }
+        Op::StsMacl => {
+            let v = b.ins().load(types::I32, trusted, cpu, offset_of!(sh4::Cpu, macl) as i32);
+            set_reg(b, rc, ni, v);
+        }
+        Op::StsPr => {
+            let v = rc.get(b, Reg::PR);
+            set_reg(b, rc, ni, v);
         }
         Op::MovLPc | Op::MovLLoad | Op::MovLLoadDisp | Op::MovLLoadR0 => {
             let v = b.ins().load(types::I32, trusted, host(), 0);

@@ -46,6 +46,18 @@ int32_t esp_native_read_iram(const EspNativeChip* chip, uint32_t core, uint8_t o
 // One frame: runProgram(clocks) then sync(), as the board does.
 void esp_native_run_program(EspNativeChip* chip, uint32_t clocks);
 void esp_native_sync(EspNativeChip* chip);
+// Combined audio frame: runProgram(clocks), read 8 DAC taps (0xa0..0xae) and 8 DMA return taps
+// (0x90..0x9e) shifted left by 8, write 8 inputs (0x20..0x2e, shifted right by 8; zeros if null)
+// and optional 2 ext inputs (0x10..0x12, shifted right by 8), sync(), and drain/count DINT edges.
+void esp_native_run_audio_frame(
+    EspNativeChip* chip,
+    uint32_t clocks,
+    const int32_t in_words[8],
+    const int32_t ext_in[2],
+    int32_t dac_outs[8],
+    int32_t dma_outs[8],
+    uint64_t* out_edges,
+    uint64_t* out_falls);
 
 uint8_t esp_native_read_dint(const EspNativeChip* chip);
 uint32_t esp_native_dint_edge_count(const EspNativeChip* chip);

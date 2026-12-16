@@ -207,8 +207,9 @@ const ENTRY_WEIGHT: u32 = 1024;
 /// Marks an empty direct-cache slot.
 const EMPTY: u32 = u32::MAX;
 /// Chain attempts into a block before it is turned into a region (0 turns regions off, the default:
-/// region compilation does not pay yet, see docs/jit.md). Set `SH4_JIT_REGION_HOT` to change it.
-const REGION_HOT: u64 = 0;
+/// Default chain-attempt threshold before a hot block is promoted to a multi-unit region.
+/// Set `SH4_JIT_REGION_HOT` to override (`0` disables region formation).
+const REGION_HOT: u64 = 2048;
 
 struct Entry {
     pc: u32,
@@ -225,6 +226,8 @@ struct Entry {
     region: bool,
     /// Region formation was tried from this block and failed, so it is not tried again.
     no_region: bool,
+    /// Non-entry `(pc, key)` units covered by this region (empty for single blocks).
+    covered_units: Vec<(u32, Key)>,
     /// Profile counters of a region (see `codegen::SITE_*`); empty unless profiling.
     #[cfg_attr(
         not(any(debug_assertions, feature = "profiling")),
@@ -263,6 +266,9 @@ pub struct Jit {
     index: HashMap<(u32, Key), u32>,
     /// Compiled regions, by entry.
     regions: HashMap<(u32, Key), u32>,
+    /// Internal non-entry `(pc, key)` units covered by live regions, ref-counted so overlapping
+    /// duplicate regions are not compiled for every entry point inside the same hot loop.
+    region_covered: HashMap<(u32, Key), u32>,
     direct: Vec<Direct>,
     /// Direct-linked successors, read by compiled code (same slots as `direct`, 16 bytes each).
     links: Vec<Link>,
@@ -367,6 +373,7 @@ impl Jit {
             free: Vec::new(),
             index: HashMap::new(),
             regions: HashMap::new(),
+            region_covered: HashMap::new(),
             direct: vec![Direct { pc: 0, key: Key(0), id: EMPTY }; DIRECT_SLOTS],
             links: vec![Link::default(); DIRECT_SLOTS],
             link_hits: vec![0; DIRECT_SLOTS],
@@ -712,7 +719,13 @@ impl Jit {
         let link = self.links[slot];
         let hits = if link.pc == pc && link.key_bits() == key.0 { self.link_hits[slot] + 1 } else { 1 };
         let entry = self.entries[id as usize].as_ref().expect("live entry");
-        if self.region_hot > 0 && self.worker.is_none() && hits >= self.region_hot && !entry.region && !entry.no_region {
+        if self.region_hot > 0
+            && self.worker.is_none()
+            && hits >= self.region_hot
+            && !entry.region
+            && !entry.no_region
+            && !self.region_covered.contains_key(&(pc, key))
+        {
             match self.form_region(bus, pc, key) {
                 Some(region) => id = region,
                 None => self.entries[id as usize].as_mut().expect("live entry").no_region = true,
@@ -996,7 +1009,13 @@ impl Jit {
         if self.live >= MAX_LIVE {
             return None;
         }
-        let region = Region::form_with_stops(bus, pc, key, &self.extra_stops)?;
+        let region = if self.loop_stops && !self.proven_idle_stops.is_empty() {
+            let mut stops = self.extra_stops.clone();
+            stops.extend(self.proven_idle_stops.iter().copied());
+            Region::form_with_stops(bus, pc, key, &stops)?
+        } else {
+            Region::form_with_stops(bus, pc, key, &self.extra_stops)?
+        };
         let id = self.define(bus, &region, true);
         if id.is_none() {
             self.stats.region_failures += 1;
@@ -1053,6 +1072,14 @@ impl Jit {
                 }
             }
         }
+        let covered_units: Vec<(u32, Key)> = if is_region {
+            region.units.iter().skip(1).map(|u| (u.pc, u.key)).collect()
+        } else {
+            Vec::new()
+        };
+        for &u_key in &covered_units {
+            *self.region_covered.entry(u_key).or_default() += 1;
+        }
         let entry = Entry {
             pc,
             key,
@@ -1062,6 +1089,7 @@ impl Jit {
             steps,
             region: is_region,
             no_region: false,
+            covered_units,
             counters: built.counters,
             kinds: built.kinds,
             runs: 0,
@@ -1099,6 +1127,14 @@ impl Jit {
                 *n -= 1;
                 if *n == 0 {
                     self.interior.remove(&st.pc);
+                }
+            }
+        }
+        for u_key in &entry.covered_units {
+            if let Some(n) = self.region_covered.get_mut(u_key) {
+                *n -= 1;
+                if *n == 0 {
+                    self.region_covered.remove(u_key);
                 }
             }
         }
@@ -1143,6 +1179,7 @@ impl Jit {
         self.free.clear();
         self.index.clear();
         self.regions.clear();
+        self.region_covered.clear();
         self.by_page.clear();
         self.pending.clear();
         self.covered.clear();

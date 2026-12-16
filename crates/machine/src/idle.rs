@@ -82,7 +82,7 @@ use crate::board::{Board, Region};
 const SLOTS: usize = 256;
 
 /// Cached proofs retained per head slot (LRU, most recently matched first).
-const MAX_PROOFS_PER_SLOT: usize = 4;
+const MAX_PROOFS_PER_SLOT: usize = 8;
 
 /// Consecutive visits at the same loop head with changing registers before the JIT suppresses its
 /// automatic loop stop (active compute loop rather than an idle loop).
@@ -149,7 +149,8 @@ impl Regs {
 /// The last visit of one loop head.
 #[derive(Clone, Copy, Debug, Default)]
 struct Visit {
-    valid: bool,
+    /// Epoch at which this slot was last filled (matches `Detector::epoch` when valid).
+    epoch: u64,
     pc: u32,
     regs: Regs,
     /// Rejections so far at this head (sets the back-off).
@@ -223,8 +224,11 @@ pub enum Reject {
 #[derive(Debug)]
 pub struct Detector {
     slots: Vec<Visit>,
+    /// Current visit epoch; incremented on [`Detector::reset`] for O(1) invalidation.
+    epoch: u64,
     /// Accepted proofs per head slot (kept across [`Detector::reset`], up to `MAX_PROOFS_PER_SLOT`).
-    cached: Vec<Vec<CachedProof>>,
+    #[allow(clippy::vec_box, reason = "CachedProof is ~650 B; boxing avoids memmove on LRU reorder")]
+    cached: Vec<Vec<Box<CachedProof>>>,
     /// Per-head profile, filled only while profiling.
     pub profile: BTreeMap<u32, LoopStat>,
     /// Skipper counts.
@@ -235,6 +239,7 @@ impl Default for Detector {
     fn default() -> Self {
         Self {
             slots: vec![Visit::default(); SLOTS],
+            epoch: 1,
             cached: vec![Vec::new(); SLOTS],
             profile: BTreeMap::new(),
             stats: Stats::default(),
@@ -245,8 +250,12 @@ impl Default for Detector {
 impl Detector {
     /// Forget every visit; called whenever the machine skips or an event may change the picture.
     pub fn reset(&mut self) {
-        for s in &mut self.slots {
-            s.valid = false;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            for s in &mut self.slots {
+                s.epoch = 0;
+            }
         }
     }
 
@@ -265,21 +274,21 @@ impl Detector {
 
     /// Take the first cached proof of head `pc` out of its slot, if there is one for that head.
     /// Give it back with [`Detector::keep`].
-    pub fn take_cached(&mut self, pc: u32) -> Option<CachedProof> {
+    pub fn take_cached(&mut self, pc: u32) -> Option<Box<CachedProof>> {
         let i = (pc as usize >> 1) & (SLOTS - 1);
         let pos = self.cached[i].iter().position(|c| c.head == pc)?;
         Some(self.cached[i].remove(pos))
     }
 
     /// Take a cached proof for `cpu.pc` that applies to `(cpu, board)` right now, if any.
-    pub fn take_matching_cached(&mut self, cpu: &Cpu, board: &Board) -> Option<CachedProof> {
+    pub fn take_matching_cached(&mut self, cpu: &Cpu, board: &Board) -> Option<Box<CachedProof>> {
         let i = (cpu.pc as usize >> 1) & (SLOTS - 1);
         let pos = self.cached[i].iter().position(|c| c.applies(cpu, board))?;
         Some(self.cached[i].remove(pos))
     }
 
     /// Store `proof` at the front of its head slot, keeping up to `MAX_PROOFS_PER_SLOT` proofs.
-    pub fn keep(&mut self, proof: CachedProof) {
+    pub fn keep(&mut self, proof: Box<CachedProof>) {
         let i = (proof.head as usize >> 1) & (SLOTS - 1);
         let slot = &mut self.cached[i];
         slot.insert(0, proof);
@@ -298,8 +307,9 @@ impl Detector {
     /// has been visited [`SUPPRESS_AFTER_CHANGED`] times in a row with changing registers.
     pub fn candidate_or_suppress(&mut self, cpu: &Cpu) -> Candidate {
         let pc = cpu.pc;
+        let epoch = self.epoch;
         let slot = self.slot(pc);
-        let same_pc = slot.valid && slot.pc == pc;
+        let same_pc = slot.epoch == epoch && slot.pc == pc;
         if same_pc && slot.regs.matches(cpu) {
             slot.changed_streak = 0;
             if slot.quiet > 0 {
@@ -313,7 +323,7 @@ impl Detector {
         } else {
             slot.changed_streak = 0;
         }
-        slot.valid = true;
+        slot.epoch = epoch;
         slot.pc = pc;
         slot.regs.fill_from(cpu);
         if slot.changed_streak == SUPPRESS_AFTER_CHANGED {
@@ -355,8 +365,9 @@ impl Detector {
     ) {
         let pc = cpu.pc;
         let regs = Regs::of(cpu);
+        let epoch = self.epoch;
         let slot = *self.slot(pc);
-        let same_state = slot.valid && slot.pc == pc && slot.regs == regs;
+        let same_state = slot.epoch == epoch && slot.pc == pc && slot.regs == regs;
         if !(same_state && slot.stores == stores && slot.devices == devices) {
             let stat = self.profile.entry(pc).or_default();
             if same_state {
@@ -370,7 +381,7 @@ impl Detector {
             } else {
                 stat.changed += 1;
             }
-            *self.slot(pc) = Visit { valid: true, pc, regs, stores, devices, cycles, retired, ..Visit::default() };
+            *self.slot(pc) = Visit { epoch, pc, regs, stores, devices, cycles, retired, ..Visit::default() };
             return;
         }
         let iter_instr = retired - slot.retired;
@@ -562,6 +573,26 @@ impl Footprint {
     pub fn stores_into(&self, lo: u32, hi: u32) -> bool {
         overlaps(&self.writes, lo, hi)
     }
+
+    /// Smallest address in `[lo, hi)` that overlaps a footprint range (reads or writes when
+    /// `include_reads` is true, else writes only), or `None` if `[lo, hi)` is disjoint.
+    #[must_use]
+    pub fn first_overlap(&self, lo: u32, hi: u32, include_reads: bool) -> Option<u32> {
+        let find = |ranges: &[(u32, u32)]| -> Option<u32> {
+            let i = ranges.partition_point(|&(_, end)| end <= lo);
+            let &(r_lo, _) = ranges.get(i)?;
+            (r_lo < hi).then_some(r_lo.max(lo))
+        };
+        let w = find(&self.writes);
+        if include_reads {
+            match (find(&self.reads), w) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        } else {
+            w
+        }
+    }
 }
 
 /// Most RAM bytes a [`CachedProof`] keeps; a larger footprint is not cached.
@@ -590,8 +621,12 @@ pub struct CachedProof {
     pub instructions: u64,
     /// What the iteration touched.
     pub fp: Footprint,
-    /// RAM bytes of the footprint at the start of the iteration, range by range.
-    bytes: Vec<(u32, Vec<u8>)>,
+    /// RAM bytes of the footprint on non-marked (data) pages, checked on every reuse.
+    data_bytes: Vec<(u32, Vec<u8>)>,
+    /// RAM bytes of the footprint on marked code pages, skipped while `board.code_gen() == code_gen`.
+    code_bytes: Vec<(u32, Vec<u8>)>,
+    /// `Board::code_gen()` when this proof was built.
+    code_gen: u64,
 }
 
 impl CachedProof {
@@ -624,6 +659,30 @@ impl CachedProof {
             bytes.push((lo, copy));
         }
         let uses = Uses::of(&pcs, &fp, &bytes);
+        let code_gen = board.code_gen();
+        let mut data_bytes = Vec::new();
+        let mut code_bytes = Vec::new();
+        for (lo, copy) in bytes {
+            let p0 = lo & !0xFFF;
+            let p1 = (lo + copy.len() as u32 - 1) & !0xFFF;
+            let mut all_code = true;
+            let mut p = p0;
+            while p <= p1 {
+                if !board.is_code_page_marked(p) {
+                    all_code = false;
+                    break;
+                }
+                p = p.wrapping_add(0x1000);
+                if p == 0 {
+                    break;
+                }
+            }
+            if all_code {
+                code_bytes.push((lo, copy));
+            } else {
+                data_bytes.push((lo, copy));
+            }
+        }
         // An exception writes SSR, SPC, SGR and the CCN event registers whatever the instruction,
         // and a sleeping CPU executes nothing at its PC: both need the full comparison.
         let strict = uses.strict || exceptions > 0 || start.is_sleeping();
@@ -644,7 +703,9 @@ impl CachedProof {
             len,
             instructions,
             fp,
-            bytes,
+            data_bytes,
+            code_bytes,
+            code_gen,
         })
     }
 
@@ -656,7 +717,9 @@ impl CachedProof {
     pub fn applies(&self, cpu: &Cpu, board: &Board) -> bool {
         cpu.pc == self.head
             && cpu.same_state_except(&self.start, self.may)
-            && self.bytes.iter().all(|(lo, copy)| board.ram_slice(*lo, copy.len()) == Some(copy.as_slice()))
+            && self.data_bytes.iter().all(|(lo, copy)| board.ram_slice(*lo, copy.len()) == Some(copy.as_slice()))
+            && (board.code_gen() == self.code_gen
+                || self.code_bytes.iter().all(|(lo, copy)| board.ram_slice(*lo, copy.len()) == Some(copy.as_slice())))
     }
 
     /// After a reuse that skipped at least one whole iteration: set the registers the iteration
@@ -1078,7 +1141,7 @@ mod tests {
     fn detector_keeps_a_proof_across_reset_and_checks_the_head() {
         let (_, _, proof) = proof_fixture();
         let mut det = Detector::default();
-        det.keep(proof);
+        det.keep(Box::new(proof));
         det.reset();
         assert!(det.take_cached(0x0C00_1002).is_none(), "another head");
         let got = det.take_cached(0x0C00_1000).expect("kept");

@@ -255,6 +255,8 @@ pub struct Dsp {
     irq0_total: u64,
     /// DINT edges of either line since power-on (diagnostics, not snapshotted).
     dint_total: u64,
+    /// Whether `frame_program` times each DSP pass (off by default to avoid per-sample clock calls).
+    pub time_program: bool,
     /// Wall time spent in the chip's program pass, per frame (diagnostics, not snapshotted).
     run_time: std::time::Duration,
 }
@@ -290,6 +292,7 @@ impl Dsp {
             discarded: 0,
             irq0_total: 0,
             dint_total: 0,
+            time_program: false,
             run_time: std::time::Duration::ZERO,
         }
     }
@@ -436,13 +439,57 @@ impl Dsp {
         self.frame_outputs(outs, dma_outs);
     }
 
+    /// Combined fast path for one DREQ-paced audio frame on the native ESP engine: runs the
+    /// program pass, reads the 8 DAC taps and 8 DMA return taps, writes the 8 DMA inputs (and
+    /// optional external stereo inputs), syncs, captures stereo/tap outputs, and drains DINT edges
+    /// in a single FFI call without touching the input/output FIFOs.
+    pub(crate) fn run_audio_frame_direct(&mut self, in_words: &[i32; 8]) -> [i32; 8] {
+        let ext = if self.ext_active { Some(self.ext_in_frames.pop_front().unwrap_or([0, 0])) } else { None };
+        let (dac_outs, dma_outs, edges, falls) = match &mut self.chip {
+            Chip::Native(c) => c.run_audio_frame(FRAME_CLOCKS, Some(in_words), ext.as_ref()),
+            Chip::Interpreter(c) => {
+                c.run_program(FRAME_CLOCKS);
+                let dac = OUTPUT_TAPS.map(|o| c.read_gram(o) << 8);
+                let dma = DMA_RETURN_TAPS.map(|o| c.read_gram(o) << 8);
+                for (&k, &v) in INPUT_OFFSETS.iter().zip(in_words) {
+                    c.write_gram(v >> 8, k);
+                }
+                if let Some(ext) = ext {
+                    c.write_gram(ext[0] >> 8, EXT_INPUT_OFFSETS[0]);
+                    c.write_gram(ext[1] >> 8, EXT_INPUT_OFFSETS[1]);
+                }
+                c.sync();
+                let (mut f, mut e) = (0u64, 0u64);
+                for edge in c.drain_dint_edges() {
+                    e += 1;
+                    f += u64::from(edge.before & 1 != 0 && edge.after & 1 == 0);
+                }
+                (dac, dma, e, f)
+            }
+        };
+        self.frames += 1;
+        if self.capture.len() < self.capture_limit {
+            self.capture.push([dac_outs[STEREO_TAPS.0], dac_outs[STEREO_TAPS.1]]);
+        }
+        if self.taps.len() < self.taps_limit {
+            self.taps.push(dac_outs);
+        }
+        self.irq0_total += falls;
+        self.dint_total += edges;
+        dma_outs
+    }
+
     /// First phase of a frame, in the reference order (gearmulator `MultiAsic::runForCycles`):
     /// the program pass, then the read of the eight DAC outputs (`0xa0..0xae`) and eight DMA ch0
     /// return outputs (`0x90..0x9e`). The DMA may run between the phases.
     pub(crate) fn frame_program(&mut self) -> ([i32; 8], [i32; 8]) {
-        let start = std::time::Instant::now();
-        self.chip.run_program();
-        self.run_time += start.elapsed();
+        if self.time_program {
+            let start = std::time::Instant::now();
+            self.chip.run_program();
+            self.run_time += start.elapsed();
+        } else {
+            self.chip.run_program();
+        }
         // The chip's 24-bit samples are left-justified in the 32-bit DMA word, as the DMA reads them.
         let dac_outs = OUTPUT_TAPS.map(|o| self.chip.read_gram(o) << 8);
         let dma_outs = DMA_RETURN_TAPS.map(|o| self.chip.read_gram(o) << 8);

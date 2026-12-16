@@ -176,8 +176,8 @@ impl Region {
 
     /// Add the unit at `pc` under `key` if it is new and fits the bounds. Returns its index, or
     /// `None` when it is not in the region.
-    fn add<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key, stops: &[u32], total: &mut usize) -> Option<usize> {
-        if !self.units.is_empty() && stops.contains(&pc) {
+    fn add<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key, stop_pcs: &[u32], total: &mut usize) -> Option<usize> {
+        if !self.units.is_empty() && stop_pcs.contains(&pc) {
             return None;
         }
         if let Some(&u) = self.index.get(&(pc, key)) {
@@ -186,7 +186,7 @@ impl Region {
         if self.units.len() >= MAX_REGION_UNITS {
             return None;
         }
-        let steps = discover_with_stops(bus, pc, key, stops);
+        let steps = discover_with_stops(bus, pc, key, stop_pcs);
         if steps.is_empty() || *total + steps.len() > MAX_REGION_STEPS {
             return None;
         }

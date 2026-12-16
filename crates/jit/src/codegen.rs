@@ -46,9 +46,9 @@ use cranelift_module::{FuncId, Linkage, Module, ModuleReloc};
 use sh4::decode::{Op, decode};
 
 use crate::discover::StepInfo;
-use crate::inline::{InlineEmitter, MetaState, PcVal, Vars, branch_target};
+use crate::inline::{InlineEmitter, MetaState, PcVal, Plan, Vars, branch_target, plan};
 use crate::region::{Region, Unit};
-use crate::regcache::{Consts, Reg, RegCache, Touch};
+use crate::regcache::{Consts, NREG, Reg, RegCache, Touch, select_held};
 use crate::runtime::{BlockCtx, Link, STOP_BITS, jit_step};
 use crate::{DIRECT_SLOTS, Key, MAX_STEP_CYCLES};
 
@@ -215,15 +215,15 @@ pub fn compile_region_code(
     let mut scratch = Function::new();
     scratch.signature = sig.clone();
     let margin = entry_margin(block_timing);
-    let (first, kinds) = emit_region(module, helper, &mut scratch, region, hot, margin, 0, 0, 0);
+    let (first, counts, kinds) = emit_region(module, helper, &mut scratch, region, hot, margin, 0, 0, 0);
     let counters: Box<[Cell<u64>]> = if profile { (0..kinds.len()).map(|_| Cell::new(0)).collect() } else { Box::new([]) };
     // The counters are a plain array of u64 cells. Their address is compiled in, and the array
     // lives in the function's entry, which owns it.
     let base = if profile { counters.as_ptr().expose_provenance() as u64 } else { 0 };
     let mut ctx = module.make_context();
     ctx.func.signature = sig;
-    let held = first.read | first.wrote;
-    let (second, kinds2) = emit_region(module, helper, &mut ctx.func, region, hot, margin, base, held, first.wrote);
+    let held = select_held(first, &counts);
+    let (second, _, kinds2) = emit_region(module, helper, &mut ctx.func, region, hot, margin, base, held, first.wrote & held);
     if second != first || kinds2 != kinds {
         module.clear_context(&mut ctx);
         return Err(format!("register accesses differ between emissions: {first:?} and {second:?}"));
@@ -356,7 +356,7 @@ fn emit_region(
     counters: u64,
     held: u64,
     dirty: u64,
-) -> (Touch, Vec<u8>) {
+) -> (Touch, [u32; NREG], Vec<u8>) {
     let helper_ref = module.declare_func_in_func(helper, func);
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(func, &mut fb_ctx);
@@ -366,7 +366,7 @@ fn emit_region(
     let ctx_ptr = b.block_params(entry)[0];
     let needs_entry_meta = head0_has_backedge(region);
     // The invariants of the function, loaded once here. Everything below uses these values.
-    let consts = Consts::load(&mut b, ctx_ptr);
+    let consts = Consts::load(&mut b, ctx_ptr, margin > 0);
     let vars = Vars::declare(&mut b);
     vars.load_counts(&mut b, ctx_ptr);
     if needs_entry_meta {
@@ -401,7 +401,7 @@ fn emit_region(
 
     b.seal_all_blocks();
     b.finalize(module.target_config());
-    (emitter.regs.touch(), cx.kinds)
+    (emitter.regs.touch(), emitter.regs.counts(), cx.kinds)
 }
 
 /// Emit unit `u`: its steps, then its end (a native loop, region edges, or a chain or exit).
@@ -451,7 +451,7 @@ fn emit_unit(
             // Exact timing: the step runs only when it ends strictly before the cycle limit;
             // otherwise the run leaves here, exactly as after step `i - 1`. Block timing has no
             // such check: the unit runs to its end.
-            emit_step_fits(b, em, consts, step_cycles(*step));
+            emit_step_fits(b, ctx_ptr, em, consts, step_cycles(*step));
         }
         let key = unit.keys[i];
         em.key = key;
@@ -460,6 +460,59 @@ fn emit_unit(
             // A conditional branch in the middle of the unit: taken leaves for its target, not
             // taken falls through.
             side_branch(b, ctx_ptr, em, cx, consts, *step, op, key);
+        } else if i + 1 == len
+            && may_chain_after(*step)
+            && let Some(Plan::Branch { op: br_op @ (Op::Bt | Op::Bf | Op::BtS | Op::BfS), slot }) = plan(*step, key)
+        {
+            // Direct conditional unit end: split taken and not-taken without merging into a
+            // variable PC, so both sides get compile-time constant targets for loop-back, region
+            // edges, stop checks, and link slot hashing.
+            let t_flag = em.regs.get(b, Reg::T);
+            let taken_flag = if matches!(br_op, Op::Bt | Op::BtS) { t_flag } else { b.ins().bxor_imm_u(t_flag, 1) };
+            let taken = b.create_block();
+            let not_taken = b.create_block();
+            b.ins().brif(taken_flag, taken, &[], not_taken, &[]);
+
+            let saved = (em.pending_cycles, em.pending_steps, em.meta, em.regs.unflushed_mask());
+
+            b.switch_to_block(taken);
+            let target_pc = branch_target(step.pc, step.raw, false);
+            if let Some(slot_op) = slot {
+                em.emit_branch_slot(b, ctx_ptr, *step, slot_op);
+                em.pending_cycles += 2;
+                em.pending_steps += 1;
+                em.meta = MetaState::Known {
+                    next_pc: PcVal::Const(target_pc),
+                    cur_pc: step.pc.wrapping_add(2),
+                    in_slot: true,
+                    last_pc: step.pc,
+                };
+            } else {
+                em.pending_cycles += 1;
+                em.pending_steps += 1;
+                em.meta = MetaState::Known {
+                    next_pc: PcVal::Const(target_pc),
+                    cur_pc: step.pc,
+                    in_slot: false,
+                    last_pc: step.pc,
+                };
+            }
+            finish_unit_exit(b, ctx_ptr, em, cx, consts, unit_index, loop_head, loop_blk, cur);
+
+            b.switch_to_block(not_taken);
+            (em.pending_cycles, em.pending_steps, em.meta) = (saved.0, saved.1, saved.2);
+            em.regs.set_unflushed_mask(saved.3);
+            em.reset_addr_cache();
+            em.pending_cycles += 1;
+            em.pending_steps += 1;
+            em.meta = MetaState::Known {
+                next_pc: PcVal::Const(step.pc.wrapping_add(2)),
+                cur_pc: step.pc,
+                in_slot: false,
+                last_pc: step.pc,
+            };
+            finish_unit_exit(b, ctx_ptr, em, cx, consts, unit_index, loop_head, loop_blk, cur);
+            return;
         } else {
             em.emit(b, ctx_ptr, &steps[i..], &unit.keys[i..]);
         }
@@ -472,28 +525,68 @@ fn emit_unit(
         b.ins().return_(&[zero]);
         return;
     }
-    if let (Some(j), Some(head_blk)) = (loop_head, loop_blk) {
+    finish_unit_exit(b, ctx_ptr, em, cx, consts, unit_index, loop_head, loop_blk, cur);
+}
+
+/// Emit the loop-back, region edges, and chain/return exit at the end of a unit path.
+#[allow(clippy::too_many_arguments, reason = "unit exit context")]
+fn finish_unit_exit(
+    b: &mut FunctionBuilder,
+    ctx_ptr: Value,
+    em: &mut InlineEmitter,
+    cx: &mut Cx,
+    consts: Consts,
+    unit_index: usize,
+    loop_head: Option<usize>,
+    loop_blk: Option<Block>,
+    cur: Key,
+) {
+    let region = cx.region;
+    let unit = &region.units[unit_index];
+    let steps = &unit.steps;
+    let len = steps.len();
+    let const_pc = match em.meta {
+        MetaState::Known { next_pc: PcVal::Const(pc), .. } => Some(pc),
+        _ => None,
+    };
+
+    if let (Some(j), Some(head_blk)) = (loop_head, loop_blk)
+        && (const_pc.is_none() || const_pc == Some(steps[j].pc))
+    {
         let pass_steps = (len - j) as u64;
         let no_loop = b.create_block();
         emit_loop_back(b, ctx_ptr, em, consts, cx.margin, steps[j].pc, pass_steps, head_blk, no_loop);
         b.switch_to_block(no_loop);
     }
-    // Region edges: each static successor that is a unit of this region.
-    let candidates = region.end_candidates(unit_index);
-    if !candidates.is_empty() {
-        let mut materialized = false;
-        for pc in candidates {
-            let Some(target_unit) = region.target(pc, cur) else {
-                continue;
-            };
-            if !materialized {
-                em.materialize(b, ctx_ptr);
-                materialized = true;
-            }
+    // Region edges: when the target PC is a compile-time constant, check only that single unit
+    // without a runtime PC comparison; otherwise check each static candidate against `vars.pc`.
+    if let Some(target_pc) = const_pc {
+        if let Some(target_unit) = region.target(target_pc, cur) {
+            let saved = (em.pending_cycles, em.pending_steps, em.meta);
+            em.materialize(b, ctx_ptr);
             let site = cx.site(SITE_EDGE);
             let fail = b.create_block();
-            emit_edge(b, consts, em.vars, cx, target_unit, Some(pc), site, fail);
+            emit_edge(b, ctx_ptr, consts, em.vars, cx, target_unit, None, site, fail);
             b.switch_to_block(fail);
+            let _ = saved;
+        }
+    } else {
+        let candidates = region.end_candidates(unit_index);
+        if !candidates.is_empty() {
+            let mut materialized = false;
+            for pc in candidates {
+                let Some(target_unit) = region.target(pc, cur) else {
+                    continue;
+                };
+                if !materialized {
+                    em.materialize(b, ctx_ptr);
+                    materialized = true;
+                }
+                let site = cx.site(SITE_EDGE);
+                let fail = b.create_block();
+                emit_edge(b, ctx_ptr, consts, em.vars, cx, target_unit, Some(pc), site, fail);
+                b.switch_to_block(fail);
+            }
         }
     }
     emit_leave(b, ctx_ptr, consts, em, cx, cur);
@@ -521,10 +614,11 @@ fn emit_cycles_fit(b: &mut FunctionBuilder, cycles: Value, margin: u64, cycle_li
 /// Emit the exact-timing cycle check before a step that may take up to `cycles` cycles: when
 /// `cycles + the run's cycles >= cycle_limit`, take a cold exit that flushes and returns 0;
 /// otherwise continue in a new block, where the builder is left.
-fn emit_step_fits(b: &mut FunctionBuilder, em: &mut InlineEmitter, k: Consts, cycles: u64) {
+fn emit_step_fits(b: &mut FunctionBuilder, ctx_ptr: Value, em: &mut InlineEmitter, k: Consts, cycles: u64) {
     let run = b.use_var(em.vars.cycles);
     let end = b.ins().iadd_imm_u(run, (em.pending_cycles + cycles) as i64);
-    let over = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, end, k.cycle_limit);
+    let cycle_limit = k.cycle_limit(b, ctx_ptr);
+    let over = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, end, cycle_limit);
     em.emit_cap_branch(b, over);
 }
 
@@ -568,7 +662,7 @@ fn side_branch(
         em.materialize(b, ctx_ptr);
         let site = cx.site(SITE_EDGE);
         let fail = b.create_block();
-        emit_edge(b, k, em.vars, cx, t, None, site, fail);
+        emit_edge(b, ctx_ptr, k, em.vars, cx, t, None, site, fail);
         b.switch_to_block(fail);
     }
     emit_leave(b, ctx_ptr, k, em, cx, key);
@@ -592,13 +686,25 @@ fn side_branch(
 /// The run state is read from the variables, which are the authority while the function runs.
 /// The caller switches to `fail` afterwards.
 #[allow(clippy::too_many_arguments, reason = "the edge's target, budget, counter and failure path")]
-fn emit_edge(b: &mut FunctionBuilder, k: Consts, vars: Vars, cx: &mut Cx, t: usize, pc: Option<u32>, site: usize, fail: Block) {
+fn emit_edge(
+    b: &mut FunctionBuilder,
+    ctx_ptr: Value,
+    k: Consts,
+    vars: Vars,
+    cx: &mut Cx,
+    t: usize,
+    pc: Option<u32>,
+    site: usize,
+    fail: Block,
+) {
     let unit = &cx.region.units[t];
     let cycles = b.use_var(vars.cycles);
-    let in_cycles = emit_cycles_fit(b, cycles, cx.margin, k.cycle_limit);
+    let cycle_limit = k.cycle_limit(b, ctx_ptr);
+    let in_cycles = emit_cycles_fit(b, cycles, cx.margin, cycle_limit);
     let steps = b.use_var(vars.steps);
     let end_steps = b.ins().iadd_imm_u(steps, unit.steps.len() as i64);
-    let in_steps = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_steps, k.step_limit);
+    let step_limit = Consts::step_limit(b, ctx_ptr);
+    let in_steps = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_steps, step_limit);
     let mut ok = b.ins().band(in_cycles, in_steps);
     if let Some(pc) = pc {
         let at = b.use_var(vars.pc);
@@ -741,23 +847,41 @@ fn emit_chain(
         b.ins().brif(reached, no_chain, &[], go_on, &[]);
         b.switch_to_block(go_on);
     }
-    let l_pc = b.ins().load(types::I32, trusted, link, std::mem::offset_of!(Link, pc) as i32);
-    let l_ks = b.ins().load(types::I32, trusted, link, std::mem::offset_of!(Link, key_steps) as i32);
     let l_func = b.ins().load(types::I64, trusted, link, std::mem::offset_of!(Link, func) as i32);
-    let l_key = b.ins().band_imm_u(l_ks, 0xFF);
-    let l_steps32 = b.ins().ushr_imm_u(l_ks, 8);
-    let l_steps = b.ins().uextend(types::I64, l_steps32);
+    let (same_id, l_steps) = if cfg!(target_endian = "little") {
+        debug_assert_eq!(std::mem::offset_of!(Link, pc), 0);
+        debug_assert_eq!(std::mem::offset_of!(Link, key_steps), 4);
+        // Load `pc` (bits 0..32), `key` (bits 32..40), and `steps` (bits 40..64) in one I64 load.
+        let word = b.ins().load(types::I64, trusted, link, std::mem::offset_of!(Link, pc) as i32);
+        let l_steps = b.ins().ushr_imm_u(word, 40);
+        let l_pk = b.ins().band_imm_u(word, 0x00FF_FFFF_FFFF);
+        let want_pk = if let Some(c) = const_pc {
+            b.ins().iconst(types::I64, (u64::from(c) | (u64::from(key.bits()) << 32)) as i64)
+        } else {
+            let pc64 = b.ins().uextend(types::I64, pc);
+            b.ins().bor_imm_u(pc64, (u64::from(key.bits()) << 32) as i64)
+        };
+        (b.ins().icmp(IntCC::Equal, l_pk, want_pk), l_steps)
+    } else {
+        let l_pc = b.ins().load(types::I32, trusted, link, std::mem::offset_of!(Link, pc) as i32);
+        let l_ks = b.ins().load(types::I32, trusted, link, std::mem::offset_of!(Link, key_steps) as i32);
+        let l_key = b.ins().band_imm_u(l_ks, 0xFF);
+        let l_steps32 = b.ins().ushr_imm_u(l_ks, 8);
+        let l_steps = b.ins().uextend(types::I64, l_steps32);
+        let same_pc = b.ins().icmp(IntCC::Equal, l_pc, pc);
+        let same_key = b.ins().icmp(IntCC::Equal, l_key, key_v);
+        (b.ins().band(same_pc, same_key), l_steps)
+    };
     // Same block as the CPU asks for, linked, and within both budgets.
-    let same_pc = b.ins().icmp(IntCC::Equal, l_pc, pc);
-    let same_key = b.ins().icmp(IntCC::Equal, l_key, key_v);
     let linked = b.ins().icmp_imm_u(IntCC::NotEqual, l_func, 0);
-    let in_cycles = emit_cycles_fit(b, cycles, margin, k.cycle_limit);
+    let cycle_limit = k.cycle_limit(b, ctx_ptr);
+    let in_cycles = emit_cycles_fit(b, cycles, margin, cycle_limit);
     let end_steps = b.ins().iadd(steps, l_steps);
-    let in_steps = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_steps, k.step_limit);
-    let c1 = b.ins().band(same_pc, same_key);
-    let c2 = b.ins().band(linked, in_cycles);
-    let c3 = b.ins().band(c1, c2);
-    let ok = b.ins().band(c3, in_steps);
+    let step_limit = Consts::step_limit(b, ctx_ptr);
+    let in_steps = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_steps, step_limit);
+    let c1 = b.ins().band(same_id, linked);
+    let c2 = b.ins().band(in_cycles, in_steps);
+    let ok = b.ins().band(c1, c2);
     let take = b.create_block();
     b.ins().brif(ok, take, &[], no_chain, &[]);
     b.switch_to_block(take);
@@ -782,9 +906,11 @@ fn emit_loop_back(
     let (const_pc, pc) = em.current_pc(b);
     let cycles = em.current_cycles(b);
     let steps = em.current_steps(b);
-    let in_cycles = emit_cycles_fit(b, cycles, margin, k.cycle_limit);
+    let cycle_limit = k.cycle_limit(b, ctx_ptr);
+    let in_cycles = emit_cycles_fit(b, cycles, margin, cycle_limit);
     let end_steps = b.ins().iadd_imm_u(steps, pass_steps as i64);
-    let in_steps = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_steps, k.step_limit);
+    let step_limit = Consts::step_limit(b, ctx_ptr);
+    let in_steps = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_steps, step_limit);
     let mut ok = b.ins().band(in_cycles, in_steps);
     if const_pc != Some(target_pc) {
         let at_target = b.ins().icmp_imm_u(IntCC::Equal, pc, i64::from(target_pc));

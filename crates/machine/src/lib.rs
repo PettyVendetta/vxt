@@ -50,6 +50,17 @@ pub enum Model {
     VSynthXt,
 }
 
+/// Outcome of [`Machine::try_cached`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheTry {
+    /// No cached proof for this head applied to the current CPU and RAM state.
+    Miss,
+    /// A cached proof applied, but no whole iteration fit before the next event (or an IRQ was pending).
+    MatchedNoSkip,
+    /// A cached proof applied and skipped at least one whole iteration.
+    Skipped,
+}
+
 /// A complete machine.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Machine {
@@ -654,7 +665,7 @@ impl Machine {
         if self.steps >= self.step_limit {
             return;
         }
-        if self.try_cached(head) {
+        if self.try_cached(head) != CacheTry::Miss {
             return;
         }
         let start = self.cpu.clone();
@@ -718,7 +729,7 @@ impl Machine {
                 match idle::CachedProof::build(start, pcs.clone(), ends.clone(), counts, fp.clone(), &self.board, internal) {
                     Some(proof) => {
                         self.skip_proven(&proof.pcs, &proof.ends, &proof.fp, (n, len, instructions));
-                        self.idle.keep(proof);
+                        self.idle.keep(Box::new(proof));
                     }
                     None => self.skip_proven(&pcs, &ends, &fp, (n, len, instructions)),
                 }
@@ -726,12 +737,11 @@ impl Machine {
         }
     }
 
-    /// Skip a proven loop again from its head without executing it, when the cached proof of
-    /// `head` applies (see [`idle`]). False when there is none, it does not apply, or no whole
-    /// iteration fits before the next event; the caller then observes the iteration.
-    fn try_cached(&mut self, head: u32) -> bool {
+    /// Skip a proven loop again from its head without executing it, when a cached proof of
+    /// `head` applies (see [`idle`]).
+    fn try_cached(&mut self, head: u32) -> CacheTry {
         let Some(proof) = self.idle.take_matching_cached(&self.cpu, &self.board) else {
-            return false;
+            return CacheTry::Miss;
         };
         let skipped = !self.interrupt_would_be_taken() && {
             let before = self.steps;
@@ -745,7 +755,7 @@ impl Machine {
             self.idle.stats.cached += 1;
         }
         self.idle.keep(proof);
-        skipped
+        if skipped { CacheTry::Skipped } else { CacheTry::MatchedNoSkip }
     }
 
     /// Whether the CPU would accept an interrupt before its next instruction: unmasked by BL and
@@ -888,6 +898,55 @@ impl Machine {
         steps
     }
 
+    /// Run the idle-loop cache / candidate check at the start of a JIT unit. Returns `Some(steps)`
+    /// when a skip or recorded observation consumed the unit.
+    fn try_idle_unit(&mut self) -> Option<u64> {
+        let pc = self.cpu.pc;
+        let cache_try = if self.idle.has_cached(pc) && self.steps < self.step_limit {
+            let before = self.steps;
+            let res = self.try_cached(pc);
+            if res == CacheTry::Skipped && self.steps > before {
+                #[cfg(feature = "profiling")]
+                {
+                    self.dispatch.observe_calls += 1;
+                    self.dispatch.observe_steps += self.steps - before;
+                    self.dispatch.units += 1;
+                }
+                return Some(self.steps - before);
+            }
+            res
+        } else {
+            CacheTry::Miss
+        };
+        if cache_try == CacheTry::Miss {
+            match self.idle.candidate_or_suppress(&self.cpu) {
+                idle::Candidate::Yes => {
+                    let before = self.steps;
+                    self.observe_and_skip();
+                    #[cfg(feature = "profiling")]
+                    {
+                        self.dispatch.observe_calls += 1;
+                        self.dispatch.observe_steps += self.steps - before;
+                    }
+                    if self.steps > before {
+                        #[cfg(feature = "profiling")]
+                        {
+                            self.dispatch.units += 1;
+                        }
+                        return Some(self.steps - before);
+                    }
+                }
+                idle::Candidate::Suppress => {
+                    if let Some(jit) = self.jit.as_deref_mut() {
+                        jit.suppress_loop_stop(pc);
+                    }
+                }
+                idle::Candidate::No => {}
+            }
+        }
+        None
+    }
+
     /// [`Machine::run_unit`] inside a run call.
     fn unit(&mut self, max_steps: u64) -> u64 {
         let max_steps = max_steps.min(self.step_limit.saturating_sub(self.steps));
@@ -912,42 +971,8 @@ impl Machine {
         }
         if self.idle_skip {
             max_steps = max_steps.min(IDLE_UNIT);
-            let pc = self.cpu.pc;
-            if self.idle.has_cached(pc) && self.steps < self.step_limit {
-                let before = self.steps;
-                if self.try_cached(pc) && self.steps > before {
-                    #[cfg(feature = "profiling")]
-                    {
-                        self.dispatch.observe_calls += 1;
-                        self.dispatch.observe_steps += self.steps - before;
-                        self.dispatch.units += 1;
-                    }
-                    return self.steps - before;
-                }
-            }
-            match self.idle.candidate_or_suppress(&self.cpu) {
-                idle::Candidate::Yes => {
-                    let before = self.steps;
-                    self.observe_and_skip();
-                    #[cfg(feature = "profiling")]
-                    {
-                        self.dispatch.observe_calls += 1;
-                        self.dispatch.observe_steps += self.steps - before;
-                    }
-                    if self.steps > before {
-                        #[cfg(feature = "profiling")]
-                        {
-                            self.dispatch.units += 1;
-                        }
-                        return self.steps - before;
-                    }
-                }
-                idle::Candidate::Suppress => {
-                    if let Some(jit) = self.jit.as_deref_mut() {
-                        jit.suppress_loop_stop(pc);
-                    }
-                }
-                idle::Candidate::No => {}
+            if let Some(steps) = self.try_idle_unit() {
+                return steps;
             }
         }
         let next = {

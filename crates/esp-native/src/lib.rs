@@ -227,6 +227,38 @@ impl NativeEsp {
         unsafe { ffi::esp_native_read_iram(self.raw.as_ptr(), core, offset) }
     }
 
+    /// Runs one complete board audio frame in a single FFI call: `run_program(clocks)`, read the
+    /// 8 DAC taps (`0xa0..0xae`) and 8 DMA return taps (`0x90..0x9e`) left-justified, write the 8
+    /// input words (`0x20..0x2e`, zeros when `in_words` is `None`) and optional external stereo
+    /// inputs (`0x10..0x12`), `sync()`, and drain/count DINT `(edges, falls)`.
+    pub fn run_audio_frame(
+        &mut self,
+        clocks: u32,
+        in_words: Option<&[i32; 8]>,
+        ext_in: Option<&[i32; 2]>,
+    ) -> ([i32; 8], [i32; 8], u64, u64) {
+        let mut dac_outs = [0i32; 8];
+        let mut dma_outs = [0i32; 8];
+        let mut edges = 0u64;
+        let mut falls = 0u64;
+        let in_ptr = in_words.map_or(std::ptr::null(), |a| a.as_ptr());
+        let ext_ptr = ext_in.map_or(std::ptr::null(), |a| a.as_ptr());
+        // SAFETY: raw is valid until Drop; output arrays and counters are stack-allocated with exact sizes.
+        unsafe {
+            ffi::esp_native_run_audio_frame(
+                self.raw.as_ptr(),
+                clocks,
+                in_ptr,
+                ext_ptr,
+                dac_outs.as_mut_ptr(),
+                dma_outs.as_mut_ptr(),
+                &raw mut edges,
+                &raw mut falls,
+            );
+        }
+        (dac_outs, dma_outs, edges, falls)
+    }
+
     /// Runs `clocks` DSP clocks. Follow with [`sync`](Self::sync) before reading outputs.
     pub fn run_program(&mut self, clocks: u32) {
         // SAFETY: raw is valid until Drop. The receive trampoline may run inside this call;
@@ -390,6 +422,16 @@ mod ffi {
         pub fn esp_native_read_iram(chip: *const EspNativeChip, core: u32, offset: u8) -> i32;
         pub fn esp_native_run_program(chip: *mut EspNativeChip, clocks: u32);
         pub fn esp_native_sync(chip: *mut EspNativeChip);
+        pub fn esp_native_run_audio_frame(
+            chip: *mut EspNativeChip,
+            clocks: u32,
+            in_words: *const i32,
+            ext_in: *const i32,
+            dac_outs: *mut i32,
+            dma_outs: *mut i32,
+            out_edges: *mut u64,
+            out_falls: *mut u64,
+        );
         pub fn esp_native_read_dint(chip: *const EspNativeChip) -> u8;
         pub fn esp_native_dint_edge_count(chip: *const EspNativeChip) -> u32;
         pub fn esp_native_dint_edge(chip: *const EspNativeChip, i: u32, out: *mut u32);
