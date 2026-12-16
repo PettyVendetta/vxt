@@ -40,13 +40,13 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, Block, Function, InstBuilder, MemFlagsData, Signature, Value, types};
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, ModuleReloc};
 use sh4::decode::{Op, decode};
 
 use crate::discover::StepInfo;
-use crate::inline::{InlineEmitter, MetaState, PcVal, Plan, Vars, branch_target, plan};
+use crate::inline::{InlineEmitter, MetaState, Mode, PcVal, Plan, Vars, branch_target, plan};
 use crate::region::{Region, Unit};
 use crate::regcache::{Consts, NREG, Reg, RegCache, Touch, select_held};
 use crate::runtime::{BlockCtx, Link, STOP_BITS, jit_step};
@@ -71,6 +71,8 @@ pub const SITE_EXIT: u8 = 2;
 pub fn new_module() -> Result<(JITModule, FuncId), String> {
     let mut flags = settings::builder();
     flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+    flags.set("preserve_frame_pointers", "false").map_err(|e| e.to_string())?;
+    flags.set("unwind_info", "false").map_err(|e| e.to_string())?;
     // The IR verifier checks every generated function. It is on in tests and debug builds, and off
     // in release builds, where it only costs compile time.
     let verifier = if cfg!(any(test, debug_assertions)) { "true" } else { "false" };
@@ -118,12 +120,15 @@ pub(crate) fn block_signature(module: &JITModule) -> Signature {
 /// changes the key is a helper step, so the key the block ends with is the key of its successor
 /// only when the step itself is not such a slot.
 pub(crate) fn may_chain_after(step: StepInfo) -> bool {
-    let blocks = |op: Op| {
+    let blocks_slot = |op: Op| {
         matches!(op, Op::LdcSr | Op::LdcLSr | Op::LdsFpscr | Op::LdsLFpscr | Op::Sleep | Op::Illegal | Op::Rte | Op::Trapa)
+    };
+    let blocks_op = |op: Op| {
+        matches!(op, Op::LdcLSr | Op::LdsFpscr | Op::LdsLFpscr | Op::Sleep | Op::Illegal | Op::Rte | Op::Trapa)
     };
     let op = decode(step.raw);
     let slot = if step.delayed { decode(step.slot) } else { Op::Nop };
-    !(blocks(op) || blocks(slot) || matches!(slot, Op::Frchg | Op::Fschg))
+    !(blocks_op(op) || blocks_slot(slot) || matches!(slot, Op::Frchg | Op::Fschg))
 }
 
 /// The branch target of a step whose taken successor is a fixed PC: BT/BF/BT/S/BF/S (the taken
@@ -364,19 +369,41 @@ fn emit_region(
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     let ctx_ptr = b.block_params(entry)[0];
+    let entry_units = region.entry_units();
+    let multi_entry = entry_units.len() > 1;
     let needs_entry_meta = head0_has_backedge(region);
     // The invariants of the function, loaded once here. Everything below uses these values.
     let consts = Consts::load(&mut b, ctx_ptr, margin > 0);
     let vars = Vars::declare(&mut b);
     vars.load_counts(&mut b, ctx_ptr);
-    if needs_entry_meta {
-        vars.load_meta(&mut b, ctx_ptr, consts.cpu, Some(region.units[0].pc));
-    }
+    let entry_pc = if needs_entry_meta {
+        if multi_entry {
+            Some(vars.load_meta(&mut b, ctx_ptr, consts.cpu, None))
+        } else {
+            let _ = vars.load_meta(&mut b, ctx_ptr, consts.cpu, Some(region.units[0].pc));
+            None
+        }
+    } else {
+        None
+    };
     let regs = RegCache::new(&mut b, consts, held, dirty);
     regs.load_held(&mut b);
 
     let heads: Vec<Block> = (0..region.units.len()).map(|_| b.create_block()).collect();
-    b.ins().jump(heads[0], &[]);
+    if let Some(epc) = entry_pc {
+        let dispatch = b.create_block();
+        let is0 = b.ins().icmp_imm_u(IntCC::Equal, epc, i64::from(region.units[0].pc));
+        b.ins().brif(is0, heads[0], &[], dispatch, &[]);
+        b.switch_to_block(dispatch);
+        b.set_cold_block(dispatch);
+        let mut sw = Switch::new();
+        for &u in &entry_units[1..] {
+            sw.set_entry(u128::from(region.units[u].pc), heads[u]);
+        }
+        sw.emit(&mut b, epc, heads[0]);
+    } else {
+        b.ins().jump(heads[0], &[]);
+    }
     let mut cx = Cx {
         region,
         heads,
@@ -405,11 +432,11 @@ fn emit_region(
 }
 
 /// Emit unit `u`: its steps, then its end (a native loop, region edges, or a chain or exit).
-fn emit_unit(
+fn emit_unit<'a>(
     b: &mut FunctionBuilder,
     ctx_ptr: Value,
-    em: &mut InlineEmitter,
-    cx: &mut Cx,
+    em: &mut InlineEmitter<'a>,
+    cx: &mut Cx<'a>,
     consts: Consts,
     unit_index: usize,
 ) {
@@ -432,6 +459,7 @@ fn emit_unit(
     // not carry into a unit, which region edges enter, nor into a native loop's first step.
     em.regs.forget_all();
     em.reset_addr_cache();
+    em.set_pool(&unit.pool);
     let mut loop_blk: Option<Block> = None;
     for (i, step) in steps.iter().enumerate() {
         if loop_head == Some(i) {
@@ -513,12 +541,14 @@ fn emit_unit(
             };
             finish_unit_exit(b, ctx_ptr, em, cx, consts, unit_index, loop_head, loop_blk, cur);
             return;
+        } else if i + 1 == len && !step.delayed && op == Op::LdcSr && Mode::of(key).md {
+            em.emit_ldc_sr_fast(b, ctx_ptr, *step);
         } else {
             em.emit(b, ctx_ptr, &steps[i..], &unit.keys[i..]);
         }
     }
 
-    if !may_chain_after(last) {
+    if !may_chain_after(last) || (decode(last.raw) == Op::LdcSr && !Mode::of(cur).md) {
         em.regs.flush(b);
         let _ = em.store_state(b, ctx_ptr, true);
         let zero = b.ins().iconst(types::I64, 0);

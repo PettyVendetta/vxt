@@ -226,8 +226,10 @@ struct Entry {
     region: bool,
     /// Region formation was tried from this block and failed, so it is not tried again.
     no_region: bool,
-    /// Non-entry `(pc, key)` units covered by this region (empty for single blocks).
-    covered_units: Vec<(u32, Key)>,
+    /// Alias entry IDs registered for non-primary entry units of this multi-entry region.
+    aliases: Vec<u32>,
+    /// When `Some(primary)`, this entry is an alias pointing into primary region `primary`.
+    alias_of: Option<u32>,
     /// Profile counters of a region (see `codegen::SITE_*`); empty unless profiling.
     #[cfg_attr(
         not(any(debug_assertions, feature = "profiling")),
@@ -266,9 +268,6 @@ pub struct Jit {
     index: HashMap<(u32, Key), u32>,
     /// Compiled regions, by entry.
     regions: HashMap<(u32, Key), u32>,
-    /// Internal non-entry `(pc, key)` units covered by live regions, ref-counted so overlapping
-    /// duplicate regions are not compiled for every entry point inside the same hot loop.
-    region_covered: HashMap<(u32, Key), u32>,
     direct: Vec<Direct>,
     /// Direct-linked successors, read by compiled code (same slots as `direct`, 16 bytes each).
     links: Vec<Link>,
@@ -353,6 +352,7 @@ struct Pending {
 struct RamMap {
     regions: [RamRegion; 2],
     map: Box<[u64; runtime::RAM_MAP_LEN]>,
+    write_map: Box<[u64; runtime::WRITE_MAP_LEN]>,
 }
 
 impl Jit {
@@ -373,7 +373,6 @@ impl Jit {
             free: Vec::new(),
             index: HashMap::new(),
             regions: HashMap::new(),
-            region_covered: HashMap::new(),
             direct: vec![Direct { pc: 0, key: Key(0), id: EMPTY }; DIRECT_SLOTS],
             links: vec![Link::default(); DIRECT_SLOTS],
             link_hits: vec![0; DIRECT_SLOTS],
@@ -703,6 +702,12 @@ impl Jit {
         }
         let slot = direct_slot(pc, key);
         let d = self.direct[slot];
+        if d.id != EMPTY && d.pc == pc && d.key == key {
+            let entry = self.entries[d.id as usize].as_ref().expect("live entry");
+            if self.region_hot == 0 || self.worker.is_some() || entry.region || entry.no_region {
+                return Some(BlockId(d.id));
+            }
+        }
         let mut id = if d.id != EMPTY && d.pc == pc && d.key == key {
             d.id
         } else if let Some(id) = self.regions.get(&(pc, key)).or_else(|| self.index.get(&(pc, key))).copied() {
@@ -724,7 +729,6 @@ impl Jit {
             && hits >= self.region_hot
             && !entry.region
             && !entry.no_region
-            && !self.region_covered.contains_key(&(pc, key))
         {
             match self.form_region(bus, pc, key) {
                 Some(region) => id = region,
@@ -753,6 +757,19 @@ impl Jit {
     /// it should be compiled now; false while the host should interpret it.
     fn tier_up(&mut self, pc: u32, key: Key, from_run: bool) -> bool {
         if self.hot_after <= 1 {
+            // In exact timing, an event-cap stop or interrupt return (`RTE`) often lands at a
+            // random interior PC of an already-compiled block; interpret the short tail until the
+            // next block head unless that exact interior PC runs hot. In block timing, blocks run
+            // to completion so interior PCs are real branch targets and compile immediately.
+            if self.block_timing || self.stats.runs == 0 || !self.interior.contains_key(&pc) {
+                return true;
+            }
+            let seen = self.cold.entry((pc, key)).or_insert(0);
+            *seen = seen.saturating_add(1);
+            if *seen < 64 {
+                return false;
+            }
+            self.cold.remove(&(pc, key));
             return true;
         }
         let weight = self.entry_weight(pc, from_run);
@@ -792,6 +809,9 @@ impl Jit {
         let pages = region_pages(&region);
         for &page in &pages {
             bus.mark_code_page(page << 12);
+            if let Some(ram) = self.ram.as_mut() {
+                runtime::mark_write_map_code_page(&mut ram.write_map, page);
+            }
         }
         let id = self.next_req;
         self.next_req += 1;
@@ -952,9 +972,16 @@ impl Jit {
         // banks keep their size and host memory for the life of the bus, so this is a compare).
         let regions = host.bus().ram_regions();
         if self.ram.as_ref().is_none_or(|r| r.regions != regions) {
-            self.ram = Some(RamMap { regions, map: Box::new(runtime::ram_map(&regions)) });
+            let code_bits = host.bus().code_page_bits();
+            self.ram = Some(RamMap {
+                regions,
+                map: Box::new(runtime::ram_map(&regions)),
+                write_map: runtime::write_map(&regions, code_bits),
+            });
         }
-        let map: *const [u64; runtime::RAM_MAP_LEN] = &raw const *self.ram.as_ref().expect("built above").map;
+        let ram = self.ram.as_ref().expect("built above");
+        let map: *const [u64; runtime::RAM_MAP_LEN] = &raw const *ram.map;
+        let write_map: *const [u64; runtime::WRITE_MAP_LEN] = &raw const *ram.write_map;
         let stops = self.stops.as_ptr();
         let outcome = runtime::execute(
             func,
@@ -965,6 +992,7 @@ impl Jit {
             &mut self.links,
             &mut self.link_hits,
             map,
+            write_map,
             stops,
             self.hw_dn_scoped,
         );
@@ -1058,6 +1086,9 @@ impl Jit {
         let pages = region_pages(region);
         for &page in &pages {
             bus.mark_code_page(page << 12);
+            if let Some(ram) = self.ram.as_mut() {
+                runtime::mark_write_map_code_page(&mut ram.write_map, page);
+            }
         }
         let info = BlockInfo { steps: head.steps.len() as u32 };
         let steps: Vec<StepInfo> = region.units.iter().flat_map(|u| u.steps.iter().copied()).collect();
@@ -1072,14 +1103,6 @@ impl Jit {
                 }
             }
         }
-        let covered_units: Vec<(u32, Key)> = if is_region {
-            region.units.iter().skip(1).map(|u| (u.pc, u.key)).collect()
-        } else {
-            Vec::new()
-        };
-        for &u_key in &covered_units {
-            *self.region_covered.entry(u_key).or_default() += 1;
-        }
         let entry = Entry {
             pc,
             key,
@@ -1089,23 +1112,19 @@ impl Jit {
             steps,
             region: is_region,
             no_region: false,
-            covered_units,
+            aliases: Vec::new(),
+            alias_of: None,
             counters: built.counters,
             kinds: built.kinds,
             runs: 0,
             early: 0,
         };
-        let id = if let Some(id) = self.free.pop() {
-            self.entries[id as usize] = Some(entry);
-            id
-        } else {
-            self.entries.push(Some(entry));
-            (self.entries.len() - 1) as u32
-        };
+        let id = self.alloc_entry(entry);
         if is_region {
             self.regions.insert((pc, key), id);
             self.stats.regions_formed += 1;
             self.stats.region_units += region.units.len() as u64;
+            self.install_region_aliases(id, region, func);
         } else {
             self.index.insert((pc, key), id);
             self.stats.compiled += 1;
@@ -1117,7 +1136,65 @@ impl Jit {
         id
     }
 
+    fn alloc_entry(&mut self, entry: Entry) -> u32 {
+        if let Some(id) = self.free.pop() {
+            self.entries[id as usize] = Some(entry);
+            id
+        } else {
+            self.entries.push(Some(entry));
+            (self.entries.len() - 1) as u32
+        }
+    }
+
+    fn install_region_aliases(&mut self, primary_id: u32, region: &Region, func: BlockFn) {
+        let entry_units = region.entry_units();
+        let mut aliases = Vec::with_capacity(entry_units.len().saturating_sub(1));
+        for &u_idx in entry_units.iter().skip(1) {
+            let u = &region.units[u_idx];
+            if self.regions.contains_key(&(u.pc, u.key)) {
+                continue;
+            }
+            let alias_info = BlockInfo { steps: u.steps.len() as u32 };
+            let alias_id = self.alloc_entry(Entry {
+                pc: u.pc,
+                key: u.key,
+                info: alias_info,
+                pages: Vec::new(),
+                func,
+                steps: Vec::new(),
+                region: true,
+                no_region: true,
+                aliases: Vec::new(),
+                alias_of: Some(primary_id),
+                counters: Box::new([]),
+                kinds: Vec::new(),
+                runs: 0,
+                early: 0,
+            });
+            self.regions.insert((u.pc, u.key), alias_id);
+            let slot = direct_slot(u.pc, u.key);
+            if self.direct[slot].pc == u.pc && self.direct[slot].key == u.key && self.direct[slot].id != EMPTY {
+                self.direct[slot].id = alias_id;
+                self.links[slot] = Link {
+                    pc: u.pc,
+                    key_steps: Link::pack(u.key.0, alias_info.steps),
+                    func: func as usize,
+                };
+            }
+            aliases.push(alias_id);
+        }
+        if !aliases.is_empty()
+            && let Some(primary) = self.entries[primary_id as usize].as_mut()
+        {
+            primary.aliases = aliases;
+        }
+    }
+
     fn remove(&mut self, id: u32) {
+        if let Some(primary) = self.entries.get(id as usize).and_then(|e| e.as_ref()).and_then(|e| e.alias_of) {
+            self.remove(primary);
+            return;
+        }
         let Some(entry) = self.entries[id as usize].take() else {
             return;
         };
@@ -1130,12 +1207,20 @@ impl Jit {
                 }
             }
         }
-        for u_key in &entry.covered_units {
-            if let Some(n) = self.region_covered.get_mut(u_key) {
-                *n -= 1;
-                if *n == 0 {
-                    self.region_covered.remove(u_key);
+        for alias_id in entry.aliases {
+            if let Some(alias) = self.entries[alias_id as usize].take() {
+                let akey = (alias.pc, alias.key);
+                if self.regions.get(&akey) == Some(&alias_id) {
+                    self.regions.remove(&akey);
                 }
+                let aslot = direct_slot(alias.pc, alias.key);
+                if self.direct[aslot].id == alias_id {
+                    self.direct[aslot].id = EMPTY;
+                }
+                if self.links[aslot].func == alias.func as usize {
+                    self.links[aslot] = Link::default();
+                }
+                self.free.push(alias_id);
             }
         }
         let map = if entry.region { &mut self.regions } else { &mut self.index };
@@ -1179,7 +1264,6 @@ impl Jit {
         self.free.clear();
         self.index.clear();
         self.regions.clear();
-        self.region_covered.clear();
         self.by_page.clear();
         self.pending.clear();
         self.covered.clear();
@@ -1188,6 +1272,7 @@ impl Jit {
         self.direct.fill(Direct { pc: 0, key: Key(0), id: EMPTY });
         self.links.fill(Link::default());
         self.link_hits.fill(0);
+        self.ram = None;
         self.live = 0;
     }
 

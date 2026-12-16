@@ -21,15 +21,16 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee32;
 use cranelift_codegen::ir::{Block, BlockArg, FuncRef, InstBuilder, MemFlagsData, Type, Value, types};
 use cranelift_frontend::{FunctionBuilder, Variable};
-use sh4::cpu::jit_layout as cpu_off;
+use sh4::cpu::{jit_layout as cpu_off, sr};
 use sh4::decode::{Op, d4, decode, m, n, s8imm, s12, u8imm};
+use std::collections::HashMap;
 use std::mem::offset_of;
 
 use crate::Key;
 use crate::discover::StepInfo;
 use crate::footprint::Footprint;
 use crate::regcache::{Consts, Reg, RegCache};
-use crate::runtime::{BlockCtx, RAM_MAP_INVALID};
+use crate::runtime::{BlockCtx, RAM_MAP_CODE, RAM_MAP_INVALID};
 
 /// What the block key lets the inline code assume about the CPU.
 #[derive(Clone, Copy, Debug)]
@@ -287,6 +288,7 @@ mod off {
     pub const CTX_CYCLES: i32 = offset_of!(BlockCtx, cycles) as i32;
     pub const CTX_STEPS: i32 = offset_of!(BlockCtx, steps) as i32;
     pub const CTX_LAST_PC: i32 = offset_of!(BlockCtx, last_pc) as i32;
+    pub const CTX_CODE_BITS: i32 = offset_of!(BlockCtx, code_bits) as i32;
     pub const FPSCR: i32 = offset_of!(sh4::Cpu, fpscr) as i32;
 }
 
@@ -354,19 +356,20 @@ impl Vars {
     }
 
     /// Load the metadata fields (`last_pc`, `cur_pc`, `in_slot`, and optionally `pc`) from memory.
-    pub fn load_meta(self, b: &mut FunctionBuilder, ctx: Value, cpu: Value, const_pc: Option<u32>) {
+    pub fn load_meta(self, b: &mut FunctionBuilder, ctx: Value, cpu: Value, const_pc: Option<u32>) -> Value {
         let trusted = MemFlagsData::trusted();
         let v = b.ins().load(types::I32, trusted, ctx, off::CTX_LAST_PC);
         b.def_var(self.last_pc, v);
-        let v = match const_pc {
+        let pc = match const_pc {
             Some(pc) => b.ins().iconst(types::I32, i64::from(pc)),
             None => b.ins().load(types::I32, trusted, cpu, cpu_off::PC as i32),
         };
-        b.def_var(self.pc, v);
+        b.def_var(self.pc, pc);
         let v = b.ins().load(types::I32, trusted, cpu, cpu_off::CUR_PC as i32);
         b.def_var(self.cur_pc, v);
         let v = b.ins().load(types::I8, trusted, cpu, cpu_off::IN_SLOT as i32);
         b.def_var(self.in_slot, v);
+        pc
     }
 }
 
@@ -421,7 +424,7 @@ struct BaseScan {
 }
 
 /// Emits the inline code for the steps of one block; the helper handles the rest.
-pub struct InlineEmitter {
+pub struct InlineEmitter<'a> {
     /// The block's run state variables.
     pub vars: Vars,
     /// The step helper, called for steps the inline code does not handle.
@@ -430,6 +433,8 @@ pub struct InlineEmitter {
     pub key: Key,
     /// The cached guest registers (see [`RegCache`]).
     pub regs: RegCache,
+    /// Optional same-page literal-pool map for the current unit (multi-unit regions only).
+    pool: Option<&'a HashMap<(u32, u8), u32>>,
     /// Shared cold exit block `(cycles, steps, pc, last_pc, cur_pc, in_slot)` for exact-timing
     /// cycle-limit exits. Flushes dirty registers and stores run state once per function.
     cap_exit: Option<Block>,
@@ -460,7 +465,7 @@ pub struct InlineEmitter {
     valid_const_chunks: Vec<(u8, Value)>,
 }
 
-impl InlineEmitter {
+impl<'a> InlineEmitter<'a> {
     /// Construct a new emitter for one compiled function.
     pub fn new(vars: Vars, helper: FuncRef, key: Key, regs: RegCache, meta: MetaState) -> Self {
         Self {
@@ -468,6 +473,7 @@ impl InlineEmitter {
             helper,
             key,
             regs,
+            pool: None,
             cap_exit: None,
             cap_exit_unchanged: None,
             slow_exit: None,
@@ -479,6 +485,27 @@ impl InlineEmitter {
             valid_base: [None; 16],
             base_delta: [0; 16],
             valid_const_chunks: Vec::new(),
+        }
+    }
+
+    /// Set the current unit's same-page literal-pool constants (empty/None for single blocks).
+    pub fn set_pool(&mut self, pool: &'a HashMap<(u32, u8), u32>) {
+        self.pool = (!pool.is_empty()).then_some(pool);
+    }
+
+    /// Look up a compile-time constant literal-pool value for `MovLPc` / `MovWPc`.
+    fn pool_const(&self, op: Op, pc: u32, raw: u16) -> Option<u32> {
+        let pool = self.pool?;
+        match op {
+            Op::MovLPc => {
+                let a = (pc & !3).wrapping_add(4).wrapping_add(u8imm(raw) * 4);
+                pool.get(&(a, 4)).copied()
+            }
+            Op::MovWPc => {
+                let a = pc.wrapping_add(4).wrapping_add(u8imm(raw) * 2);
+                pool.get(&(a, 2)).copied()
+            }
+            _ => None,
         }
     }
 
@@ -989,7 +1016,7 @@ impl InlineEmitter {
                 if access.write {
                     let slow = b.create_block();
                     b.set_cold_block(slow);
-                    check_code_page_const(b, self.regs.k, addr, slow);
+                    check_code_page_const(b, ctx, addr, slow);
                     self.emit_slow_tail(b, ctx, slow, step_pc);
                 }
                 b.ins().iadd_imm_u(delta, i64::from(addr))
@@ -1018,7 +1045,7 @@ impl InlineEmitter {
                     let origin = reg(b, &mut self.regs, base_r);
                     let slow = b.create_block();
                     b.set_cold_block(slow);
-                    let (host_origin, vb) = check_ram_range(b, self.regs.k, origin, scan, slow);
+                    let (host_origin, vb) = check_ram_range(b, ctx, self.regs.k, origin, scan, slow);
                     self.emit_slow_tail(b, ctx, slow, step_pc);
                     self.valid_base[base_r] = Some(vb);
                     self.base_delta[base_r] = 0;
@@ -1033,18 +1060,75 @@ impl InlineEmitter {
                 let addr = if disp == 0 { base_val } else { b.ins().iadd_imm_u(base_val, i64::from(disp)) };
                 let slow = b.create_block();
                 b.set_cold_block(slow);
-                let ptr = check_ram_fast(b, self.regs.k, addr, access.width, access.write, slow);
+                let ptr = check_ram_fast(b, ctx, self.regs.k, addr, access.width, access.write, slow);
                 self.emit_slow_tail(b, ctx, slow, step_pc);
                 ptr
             }
             AddrKind::Dynamic(addr) => {
                 let slow = b.create_block();
                 b.set_cold_block(slow);
-                let ptr = check_ram_fast(b, self.regs.k, addr, access.width, access.write, slow);
+                let ptr = check_ram_fast(b, ctx, self.regs.k, addr, access.width, access.write, slow);
                 self.emit_slow_tail(b, ctx, slow, step_pc);
                 ptr
             }
         }
+    }
+
+    /// Inline fast path for `LDC Rm, SR` in privileged mode (`MD = 1`, non-delayed, last step of
+    /// its unit). When `(new_sr ^ old_sr) & (MD | RB | BL | FD) == 0`, updates `cpu.sr` and `Reg::T`
+    /// inline without calling `jit_step`:
+    /// - if `new_imask < old_imask` (interrupts may have become unmasked), flushes and returns 0
+    ///   so the host checks `pending_interrupt`;
+    /// - if `new_imask >= old_imask` (raising or keeping IMASK, e.g. `disable_irq`), continues into
+    ///   the unit's normal exit / region edge / chain!
+    ///
+    /// Any bank/mode/BL/FD change takes the cold `jit_step` slow tail from the pre-step state.
+    pub fn emit_ldc_sr_fast(&mut self, b: &mut FunctionBuilder, ctx: Value, step: StepInfo) {
+        let trusted = MemFlagsData::trusted();
+        let cpu = self.regs.k.cpu;
+        let rn = n(step.raw);
+        let val = reg(b, &mut self.regs, rn);
+        let new_sr = b.ins().band_imm_u(val, i64::from(sr::VALID));
+        let old_sr = b.ins().load(types::I32, trusted, cpu, cpu_off::SR as i32);
+        let xor = b.ins().bxor(old_sr, new_sr);
+        let mode_mask = sr::MD | sr::RB | sr::BL | sr::FD;
+        let mode_changed = b.ins().band_imm_u(xor, i64::from(mode_mask));
+        let slow = b.create_block();
+        b.set_cold_block(slow);
+        let fast = b.create_block();
+        b.ins().brif(mode_changed, slow, &[], fast, &[]);
+        self.emit_slow_tail(b, ctx, slow, step.pc);
+
+        b.switch_to_block(fast);
+        b.ins().store(trusted, new_sr, cpu, cpu_off::SR as i32);
+        let t_bit = b.ins().band_imm_u(new_sr, 1);
+        self.regs.set(b, Reg::T, t_bit);
+        self.pending_cycles += 1;
+        self.pending_steps += 1;
+        self.meta = MetaState::Known {
+            next_pc: PcVal::Const(step.pc.wrapping_add(2)),
+            cur_pc: step.pc,
+            in_slot: false,
+            last_pc: step.pc,
+        };
+
+        let old_imask = b.ins().band_imm_u(old_sr, i64::from(sr::IMASK));
+        let new_imask = b.ins().band_imm_u(new_sr, i64::from(sr::IMASK));
+        let unmasked = b.ins().icmp(IntCC::UnsignedLessThan, new_imask, old_imask);
+        let exit_blk = b.create_block();
+        b.set_cold_block(exit_blk);
+        let cont_blk = b.create_block();
+        b.ins().brif(unmasked, exit_blk, &[], cont_blk, &[]);
+
+        let saved_mask = self.regs.unflushed_mask();
+        b.switch_to_block(exit_blk);
+        self.regs.flush(b);
+        let _ = self.store_state(b, ctx, true);
+        let zero = b.ins().iconst(types::I64, 0);
+        b.ins().return_(&[zero]);
+
+        b.switch_to_block(cont_blk);
+        self.regs.set_unflushed_mask(saved_mask);
     }
 
     /// Emit one step (the first step of `tail_steps`, with corresponding keys `tail_keys`). Inline
@@ -1062,10 +1146,19 @@ impl InlineEmitter {
         let next_pc = step.pc.wrapping_add(2);
         match plan {
             Plan::Simple(op) => {
-                let access = mem_access(b, &mut self.regs, &self.const_r, op, step.pc, step.raw, mode);
-                let ptr = access.map(|acc| self.resolve_access(b, ctx, acc, step.pc, tail_steps, tail_keys));
-                effect(b, &mut self.regs, op, step.raw, step.pc, ptr, mode);
-                self.update_tracking(op, step.raw, step.pc, mode);
+                if let Some(val) = self.pool_const(op, step.pc, step.raw) {
+                    let v = b.ins().iconst(types::I32, i64::from(val));
+                    let ni = n(step.raw);
+                    set_reg(b, &mut self.regs, ni, v);
+                    self.const_r[ni] = Some(val);
+                    self.valid_base[ni] = None;
+                    self.base_delta[ni] = 0;
+                } else {
+                    let access = mem_access(b, &mut self.regs, &self.const_r, op, step.pc, step.raw, mode);
+                    let ptr = access.map(|acc| self.resolve_access(b, ctx, acc, step.pc, tail_steps, tail_keys));
+                    effect(b, &mut self.regs, op, step.raw, step.pc, ptr, mode);
+                    self.update_tracking(op, step.raw, step.pc, mode);
+                }
                 self.pending_cycles += 1;
                 self.pending_steps += 1;
                 self.meta = MetaState::Known {
@@ -1102,6 +1195,8 @@ impl InlineEmitter {
                 let ptr = slot_access.map(|acc| self.resolve_access(b, ctx, acc, step.pc, &tail_steps[..1], &tail_keys[..1]));
                 let const_target = match op {
                     Op::Bra | Op::Bsr => Some(branch_target(step.pc, step.raw, true)),
+                    Op::Jmp | Op::Jsr => self.const_r[n(step.raw)],
+                    Op::Braf | Op::Bsrf => self.const_r[n(step.raw)].map(|v| step.pc.wrapping_add(4).wrapping_add(v)),
                     _ => None,
                 };
                 let target = if const_target.is_none() {
@@ -1822,14 +1917,14 @@ fn mem_access(
 
 /// Emit the single-bit code-page test for a guest address `addr`: returns 1-bit-in-low-bit value
 /// (non-zero if the page holds compiled code).
-fn load_code_page_bit(b: &mut FunctionBuilder, k: Consts, addr: Value) -> Value {
+fn load_code_page_bit(b: &mut FunctionBuilder, code_bits: Value, addr: Value) -> Value {
     let trusted = MemFlagsData::trusted();
     // Physical page index is `(addr & 0x1FFF_FFFF) >> 12`: 17 bits, word = bits 16..6 (11 bits).
     let word = b.ins().ushr_imm_u(addr, 18);
     let word = b.ins().band_imm_u(word, 0x7FF);
     let word64 = b.ins().uextend(types::I64, word);
     let byte = b.ins().ishl_imm_u(word64, 3);
-    let slot_addr = b.ins().iadd(k.code_bits, byte);
+    let slot_addr = b.ins().iadd(code_bits, byte);
     let word_val = b.ins().load(types::I64, trusted, slot_addr, 0);
     let shift = b.ins().ushr_imm_u(addr, 12);
     let shift64 = b.ins().uextend(types::I64, shift);
@@ -1838,51 +1933,86 @@ fn load_code_page_bit(b: &mut FunctionBuilder, k: Consts, addr: Value) -> Value 
 }
 
 /// Check that the code-page bit of compile-time constant address `addr` is clear.
-fn check_code_page_const(b: &mut FunctionBuilder, k: Consts, addr: u32, slow: Block) {
+fn check_code_page_const(b: &mut FunctionBuilder, ctx: Value, addr: u32, slow: Block) {
     let trusted = MemFlagsData::trusted();
+    let code_bits = b.ins().load(types::I64, trusted, ctx, off::CTX_CODE_BITS);
     let phys = addr & 0x1FFF_FFFF;
     let word_off = ((phys >> 18) * 8) as i32;
     let bit_mask = 1i64 << ((phys >> 12) & 63);
-    let word_val = b.ins().load(types::I64, trusted, k.code_bits, word_off);
+    let word_val = b.ins().load(types::I64, trusted, code_bits, word_off);
     let hit = b.ins().band_imm_u(word_val, bit_mask);
     let clean = b.create_block();
     b.ins().brif(hit, slow, &[], clean, &[]);
     b.switch_to_block(clean);
 }
 
-/// Fast single-access RAM + alignment (+ optional code-page) check using the delta `ram_map`:
-/// `ptr = ram_map[addr >> 24] + zext(addr)`, and `(ptr & (RAM_MAP_INVALID | (width - 1))) != 0`
-/// tests both valid RAM and alignment in a single instruction and branch.
-fn check_ram_fast(b: &mut FunctionBuilder, k: Consts, addr: Value, width: u8, write: bool, slow: Block) -> Value {
+/// Fast single-access RAM + alignment (+ clean-chunk write) check:
+/// - Loads use the 16 MiB `ram_map`: `ptr = ram_map[addr >> 24] + zext(addr)`, testing
+///   `RAM_MAP_INVALID | (width - 1)` in one instruction.
+/// - Stores use the 1 MiB `write_map`: `ptr = write_map[addr >> 20] + zext(addr)`, testing
+///   `RAM_MAP_INVALID | RAM_MAP_CODE | (width - 1)` in one instruction. Clean data chunks skip
+///   `code_bits` completely; code-bearing chunks verify `code_bits` in a cold out-of-line block.
+fn check_ram_fast(b: &mut FunctionBuilder, ctx: Value, k: Consts, addr: Value, width: u8, write: bool, slow: Block) -> Value {
     let trusted = MemFlagsData::trusted();
-    let chunk = b.ins().ushr_imm_u(addr, 24);
+    if !write {
+        let chunk = b.ins().ushr_imm_u(addr, 24);
+        let chunk = b.ins().uextend(types::I64, chunk);
+        let entry = b.ins().ishl_imm_u(chunk, 3);
+        let entry = b.ins().iadd(k.ram_map, entry);
+        let delta = b.ins().load(types::I64, trusted, entry, 0);
+        let addr64 = b.ins().uextend(types::I64, addr);
+        let ptr = b.ins().iadd(delta, addr64);
+        let mask = (RAM_MAP_INVALID | u64::from(width - 1)) as i64;
+        let bad = b.ins().band_imm_u(ptr, mask);
+        let proceed = b.create_block();
+        b.ins().brif(bad, slow, &[], proceed, &[]);
+        b.switch_to_block(proceed);
+        return ptr;
+    }
+
+    let chunk = b.ins().ushr_imm_u(addr, 20);
     let chunk = b.ins().uextend(types::I64, chunk);
     let entry = b.ins().ishl_imm_u(chunk, 3);
-    let entry = b.ins().iadd(k.ram_map, entry);
+    let entry = b.ins().iadd(k.write_map, entry);
     let delta = b.ins().load(types::I64, trusted, entry, 0);
     let addr64 = b.ins().uextend(types::I64, addr);
     let ptr = b.ins().iadd(delta, addr64);
 
-    let mask = (RAM_MAP_INVALID | u64::from(width - 1)) as i64;
+    let mask = (RAM_MAP_INVALID | RAM_MAP_CODE | u64::from(width - 1)) as i64;
     let bad = b.ins().band_imm_u(ptr, mask);
-    let proceed = b.create_block();
-    b.ins().brif(bad, slow, &[], proceed, &[]);
-    b.switch_to_block(proceed);
+    let cold = b.create_block();
+    b.set_cold_block(cold);
+    let ok = b.create_block();
+    b.append_block_param(ok, types::I64);
+    b.ins().brif(bad, cold, &[], ok, &[BlockArg::Value(ptr)]);
 
-    if write {
-        let code = load_code_page_bit(b, k, addr);
-        let clean = b.create_block();
-        b.ins().brif(code, slow, &[], clean, &[]);
-        b.switch_to_block(clean);
-    }
-    ptr
+    b.switch_to_block(cold);
+    let hard_mask = (RAM_MAP_INVALID | u64::from(width - 1)) as i64;
+    let hard_bad = b.ins().band_imm_u(ptr, hard_mask);
+    let check_code = b.create_block();
+    b.set_cold_block(check_code);
+    b.ins().brif(hard_bad, slow, &[], check_code, &[]);
+    b.switch_to_block(check_code);
+    let code_bits = b.ins().load(types::I64, trusted, ctx, off::CTX_CODE_BITS);
+    let code = load_code_page_bit(b, code_bits, addr);
+    let clean_code = b.create_block();
+    b.set_cold_block(clean_code);
+    b.ins().brif(code, slow, &[], clean_code, &[]);
+    b.switch_to_block(clean_code);
+    let clean_ptr = b.ins().band_imm_u(ptr, !(RAM_MAP_CODE as i64));
+    b.ins().jump(ok, &[BlockArg::Value(clean_ptr)]);
+
+    b.switch_to_block(ok);
+    b.block_params(ok)[0]
 }
 
 /// Validate a whole contiguous offset range `[scan.min_off ..= scan.max_end]` around `origin`
-/// once: RAM chunk + alignment + same-chunk span (+ code-page bits for at most two 4 KiB pages if
-/// the range contains writes). Returns `(host_origin, ValidatedBase)`.
+/// once: RAM chunk + alignment + same-chunk span (and clean-chunk write check via `write_map` when
+/// `scan.has_write`, falling back to a cold 4 KiB `code_bits` check only on code-bearing 1 MiB
+/// chunks). Returns `(host_origin, ValidatedBase)`.
 fn check_ram_range(
     b: &mut FunctionBuilder,
+    ctx: Value,
     k: Consts,
     origin: Value,
     scan: BaseScan,
@@ -1890,42 +2020,80 @@ fn check_ram_range(
 ) -> (Value, ValidatedBase) {
     let trusted = MemFlagsData::trusted();
     let addr_min = if scan.min_off == 0 { origin } else { b.ins().iadd_imm_u(origin, i64::from(scan.min_off)) };
-    let chunk = b.ins().ushr_imm_u(addr_min, 24);
-    let chunk = b.ins().uextend(types::I64, chunk);
-    let entry = b.ins().ishl_imm_u(chunk, 3);
-    let entry = b.ins().iadd(k.ram_map, entry);
-    let delta = b.ins().load(types::I64, trusted, entry, 0);
-    let addr_min64 = b.ins().uextend(types::I64, addr_min);
-    let ptr_min = b.ins().iadd(delta, addr_min64);
-
-    let mask = (RAM_MAP_INVALID | u64::from(scan.max_align - 1)) as i64;
-    let bad = b.ins().band_imm_u(ptr_min, mask);
     let range_span = (scan.max_end - scan.min_off) as u32;
-    let ok_ram = b.create_block();
-    b.ins().brif(bad, slow, &[], ok_ram, &[]);
-    b.switch_to_block(ok_ram);
 
-    if range_span > 0 {
-        let within = b.ins().band_imm_u(addr_min, 0x00FF_FFFF);
-        let over = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, within, i64::from(0x00FF_FFFFu32 - range_span));
-        let in_chunk = b.create_block();
-        b.ins().brif(over, slow, &[], in_chunk, &[]);
-        b.switch_to_block(in_chunk);
-    }
+    let ptr_min = if scan.has_write {
+        let chunk = b.ins().ushr_imm_u(addr_min, 20);
+        let chunk = b.ins().uextend(types::I64, chunk);
+        let entry = b.ins().ishl_imm_u(chunk, 3);
+        let entry = b.ins().iadd(k.write_map, entry);
+        let delta = b.ins().load(types::I64, trusted, entry, 0);
+        let addr_min64 = b.ins().uextend(types::I64, addr_min);
+        let ptr_min = b.ins().iadd(delta, addr_min64);
 
-    if scan.has_write {
+        let mask = (RAM_MAP_INVALID | RAM_MAP_CODE | u64::from(scan.max_align - 1)) as i64;
+        let bad = b.ins().band_imm_u(ptr_min, mask);
+        let cold = b.create_block();
+        b.set_cold_block(cold);
+        let ok_ram = b.create_block();
+        b.append_block_param(ok_ram, types::I64);
+        b.ins().brif(bad, cold, &[], ok_ram, &[BlockArg::Value(ptr_min)]);
+
+        // Cold path: invalid/unaligned -> slow; code-bearing 1 MiB chunk -> check 4 KiB code_bits.
+        b.switch_to_block(cold);
+        let hard_mask = (RAM_MAP_INVALID | u64::from(scan.max_align - 1)) as i64;
+        let hard_bad = b.ins().band_imm_u(ptr_min, hard_mask);
+        let check_code = b.create_block();
+        b.set_cold_block(check_code);
+        b.ins().brif(hard_bad, slow, &[], check_code, &[]);
+        b.switch_to_block(check_code);
+        let code_bits = b.ins().load(types::I64, trusted, ctx, off::CTX_CODE_BITS);
         let w_lo = if scan.min_w_off == 0 { origin } else { b.ins().iadd_imm_u(origin, i64::from(scan.min_w_off)) };
-        let mut code = load_code_page_bit(b, k, w_lo);
-        // Since max_w_end - min_w_off <= 2048 < 4096, at most two 4 KiB pages can be touched.
+        let mut code = load_code_page_bit(b, code_bits, w_lo);
         if scan.max_w_end - scan.min_w_off >= 4 {
             let w_hi = if scan.max_w_end == 0 { origin } else { b.ins().iadd_imm_u(origin, i64::from(scan.max_w_end)) };
-            let code_hi = load_code_page_bit(b, k, w_hi);
+            let code_hi = load_code_page_bit(b, code_bits, w_hi);
             code = b.ins().bor(code, code_hi);
         }
-        let clean = b.create_block();
-        b.ins().brif(code, slow, &[], clean, &[]);
-        b.switch_to_block(clean);
-    }
+        let clean_code = b.create_block();
+        b.set_cold_block(clean_code);
+        b.ins().brif(code, slow, &[], clean_code, &[]);
+        b.switch_to_block(clean_code);
+        let clean_ptr = b.ins().band_imm_u(ptr_min, !(RAM_MAP_CODE as i64));
+        b.ins().jump(ok_ram, &[BlockArg::Value(clean_ptr)]);
+
+        b.switch_to_block(ok_ram);
+        let ptr_min = b.block_params(ok_ram)[0];
+        if range_span > 0 {
+            let within = b.ins().band_imm_u(addr_min, 0x000F_FFFF);
+            let over = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, within, i64::from(0x000F_FFFFu32 - range_span));
+            let in_chunk = b.create_block();
+            b.ins().brif(over, slow, &[], in_chunk, &[]);
+            b.switch_to_block(in_chunk);
+        }
+        ptr_min
+    } else {
+        let chunk = b.ins().ushr_imm_u(addr_min, 24);
+        let chunk = b.ins().uextend(types::I64, chunk);
+        let entry = b.ins().ishl_imm_u(chunk, 3);
+        let entry = b.ins().iadd(k.ram_map, entry);
+        let delta = b.ins().load(types::I64, trusted, entry, 0);
+        let addr_min64 = b.ins().uextend(types::I64, addr_min);
+        let ptr_min = b.ins().iadd(delta, addr_min64);
+        let mask = (RAM_MAP_INVALID | u64::from(scan.max_align - 1)) as i64;
+        let bad = b.ins().band_imm_u(ptr_min, mask);
+        let ok_ram = b.create_block();
+        b.ins().brif(bad, slow, &[], ok_ram, &[]);
+        b.switch_to_block(ok_ram);
+        if range_span > 0 {
+            let within = b.ins().band_imm_u(addr_min, 0x00FF_FFFF);
+            let over = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, within, i64::from(0x00FF_FFFFu32 - range_span));
+            let in_chunk = b.create_block();
+            b.ins().brif(over, slow, &[], in_chunk, &[]);
+            b.switch_to_block(in_chunk);
+        }
+        ptr_min
+    };
 
     let host_origin = if scan.min_off == 0 {
         ptr_min

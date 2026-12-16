@@ -110,10 +110,10 @@ pub struct Touch {
 pub struct Consts {
     /// The CPU the steps run on (I64 pointer).
     pub cpu: Value,
-    /// The RAM map of the run (I64 pointer to its entries). Inline memory accesses read it.
+    /// The RAM map of the run (I64 pointer to its 16 MiB entries). Inline loads read it.
     pub ram_map: Value,
-    /// The code-page bitmap, for inline stores (I64 pointer).
-    pub code_bits: Value,
+    /// The 1 MiB write map of the run (I64 pointer). Inline stores read it; clean chunks skip `code_bits`.
+    pub write_map: Value,
     /// The run's cycle limit (I64) when held in a register (exact timing checks it on every step);
     /// in block timing it is loaded lazily from `ctx` at edges/loops/chains to free a register.
     pub cycle_limit: Option<Value>,
@@ -126,10 +126,10 @@ impl Consts {
         let ctx_off = |field: usize| field as i32;
         let cpu = b.ins().load(types::I64, t, ctx, ctx_off(offset_of!(BlockCtx, cpu)));
         let ram_map = b.ins().load(types::I64, t, ctx, ctx_off(offset_of!(BlockCtx, ram_map)));
-        let code_bits = b.ins().load(types::I64, t, ctx, ctx_off(offset_of!(BlockCtx, code_bits)));
+        let write_map = b.ins().load(types::I64, t, ctx, ctx_off(offset_of!(BlockCtx, write_map)));
         let cycle_limit =
             hold_cycle_limit.then(|| b.ins().load(types::I64, t, ctx, ctx_off(offset_of!(BlockCtx, cycle_limit))));
-        Self { cpu, ram_map, code_bits, cycle_limit }
+        Self { cpu, ram_map, write_map, cycle_limit }
     }
 
     /// Return the cycle limit, using the cached register in exact timing or loading from `ctx`.

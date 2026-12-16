@@ -287,7 +287,11 @@ pub struct BlockCtx {
     /// 63 clear, 8-byte aligned), or [`RAM_MAP_INVALID`] (bit 63 set) elsewhere. Adding
     /// `u64::from(guest_addr)` directly yields the host pointer with bit 63 set iff non-RAM.
     pub ram_map: *const [u64; RAM_MAP_LEN],
-    /// The code-page bitmap (see `Bus::code_page_bits`), for inline stores.
+    /// 1 MiB delta write map (see [`write_map`]): like `ram_map` at 1 MiB granularity, with
+    /// [`RAM_MAP_CODE`] (bit 62) set on chunks that contain at least one compiled code page.
+    /// Stores to clean data chunks skip the 4 KiB `code_bits` bitmap check completely.
+    pub write_map: *const [u64; WRITE_MAP_LEN],
+    /// The code-page bitmap (see `Bus::code_page_bits`), for inline stores into code-bearing chunks.
     pub code_bits: *const u64,
     /// The loop-stop bitmap (`STOP_BYTES` bytes): bit `(pc >> 1) & (STOP_BITS - 1)` set means the
     /// PC is a loop head the dispatcher must see, so chains and native loops into it leave the run.
@@ -298,8 +302,16 @@ pub struct BlockCtx {
 /// Entries of [`BlockCtx::ram_map`]: one per 16 MiB of the 32-bit address space (`addr >> 24`).
 pub const RAM_MAP_LEN: usize = 256;
 
-/// Sentinel entry in [`BlockCtx::ram_map`] for chunks that are not whole RAM (bit 63 set).
+/// Entries of [`BlockCtx::write_map`]: one per 1 MiB of the 32-bit address space (`addr >> 20`).
+pub const WRITE_MAP_LEN: usize = 4096;
+
+/// Sentinel entry in [`BlockCtx::ram_map`] / [`BlockCtx::write_map`] for chunks that are not whole
+/// RAM (bit 63 set).
 pub const RAM_MAP_INVALID: u64 = 1u64 << 63;
+
+/// Flag bit in [`BlockCtx::write_map`] (bit 62) marking a 1 MiB RAM chunk that holds at least one
+/// compiled code page; stores into such chunks run the cold 4 KiB `code_bits` check.
+pub const RAM_MAP_CODE: u64 = 1u64 << 62;
 
 /// Bits of the loop-stop bitmap (see [`BlockCtx::stops`]); a power of two.
 pub const STOP_BITS: usize = 1 << 16;
@@ -342,6 +354,57 @@ pub fn ram_map(ram: &[RamRegion; 2]) -> [u64; RAM_MAP_LEN] {
         }
     }
     map
+}
+
+/// The 1 MiB delta write map: like [`ram_map`] at 1 MiB granularity (`addr >> 20`), with
+/// [`RAM_MAP_CODE`] (bit 62) set on every 1 MiB chunk whose 4 KiB `code_bits` slice is non-zero.
+#[must_use]
+pub fn write_map(ram: &[RamRegion; 2], code_bits: &[u64]) -> Box<[u64; WRITE_MAP_LEN]> {
+    const CHUNK: u64 = 1 << 20;
+    const P4: usize = 0xE00;
+    let mut map: Box<[u64; WRITE_MAP_LEN]> = vec![RAM_MAP_INVALID; WRITE_MAP_LEN]
+        .into_boxed_slice()
+        .try_into()
+        .expect("WRITE_MAP_LEN matches");
+    for region in ram.iter().filter(|r| r.len != 0) {
+        let base = u64::from(region.phys_base);
+        let end = base + u64::from(region.len);
+        // The physical space of P0–P3 is 29 bits: 512 chunks of 1 MiB.
+        for chunk in 0..512u64 {
+            let start = chunk * CHUNK;
+            if start < base || start + CHUNK > end {
+                continue;
+            }
+            let host = region.ptr.wrapping_add((start - base) as usize) as usize as u64;
+            if host & 7 != 0 {
+                continue;
+            }
+            let w0 = (chunk as usize) * 4;
+            let has_code = (0..4).any(|i| code_bits.get(w0 + i).copied().unwrap_or(0) != 0);
+            let flag = if has_code { RAM_MAP_CODE } else { 0 };
+            for t in (chunk as usize..P4).step_by(512) {
+                let vbase = (t as u64) << 20;
+                if let Some(delta) = host.checked_sub(vbase)
+                    && delta < (1u64 << 62)
+                {
+                    map[t] = delta | flag;
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Mark the 1 MiB chunk containing 4 KiB physical page `phys_page` (`phys >> 12`) as code-bearing
+/// across all P0–P3 virtual aliases in `map`.
+pub fn mark_write_map_code_page(map: &mut [u64; WRITE_MAP_LEN], phys_page: u32) {
+    const P4: usize = 0xE00;
+    let chunk = ((phys_page >> 8) & 0x1FF) as usize;
+    for t in (chunk..P4).step_by(512) {
+        if map[t] != RAM_MAP_INVALID {
+            map[t] |= RAM_MAP_CODE;
+        }
+    }
 }
 
 /// Signature of a compiled block: one pointer to its [`BlockCtx`]. Returns the entry of the next
@@ -573,6 +636,7 @@ pub fn execute<H: JitHost>(
     links: &mut [Link],
     link_hits: &mut [u64],
     ram_map: *const [u64; RAM_MAP_LEN],
+    write_map: *const [u64; WRITE_MAP_LEN],
     stops: *const u8,
     hw_dn_scoped: bool,
 ) -> RunOutcome {
@@ -590,6 +654,7 @@ pub fn execute<H: JitHost>(
         step_limit: chain.step_limit,
         last_pc: 0,
         ram_map,
+        write_map,
         code_bits,
         stops,
     };

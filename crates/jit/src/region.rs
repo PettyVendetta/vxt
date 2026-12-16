@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 
 use sh4::Bus;
-use sh4::decode::{Op, decode};
+use sh4::decode::{Op, decode, m, n, s8imm, u8imm};
 
 use crate::Key;
 use crate::codegen::{key_after, may_chain_after};
@@ -46,6 +46,12 @@ pub struct Unit {
     pub keys: Vec<Key>,
     /// The key after the last step: the key of every successor the unit's end can reach.
     pub end: Key,
+    /// Same-page literal-pool constants `((addr, width) -> value)` for `MovLPc`/`MovWPc` in this
+    /// unit (empty for single-unit blocks so code-cache keys stay pure). Safe because the code
+    /// page is marked in `code_bits` and any write to it invalidates the region.
+    pub pool: HashMap<(u32, u8), u32>,
+    /// Statically resolved target of a trailing `JSR @Rn` or `JMP @Rn` loaded from `pool`, if any.
+    pub static_call_target: Option<u32>,
 }
 
 impl Unit {
@@ -56,7 +62,84 @@ impl Unit {
             keys.push(cur);
             cur = key_after(*step, cur);
         }
-        Self { pc, key, steps, keys, end: cur }
+        Self { pc, key, steps, keys, end: cur, pool: HashMap::new(), static_call_target: None }
+    }
+
+    fn with_pool<B: Bus>(pc: u32, key: Key, steps: Vec<StepInfo>, bus: &mut B) -> Self {
+        let mut unit = Self::new(pc, key, steps);
+        for step in &unit.steps {
+            let page = step.pc & !0xFFF;
+            match decode(step.raw) {
+                Op::MovLPc => {
+                    let a = (step.pc & !3).wrapping_add(4).wrapping_add(u8imm(step.raw) * 4);
+                    let phys = a & 0x1FFF_FFFF;
+                    if (a & !0xFFF) == page && bus.is_plain_memory(phys, false) {
+                        unit.pool.insert((a, 4), bus.read32(phys));
+                    }
+                }
+                Op::MovWPc => {
+                    let a = step.pc.wrapping_add(4).wrapping_add(u8imm(step.raw) * 2);
+                    let phys = a & 0x1FFF_FFFF;
+                    if (a & !0xFFF) == page && bus.is_plain_memory(phys, false) {
+                        let raw16 = bus.read16(phys);
+                        unit.pool.insert((a, 2), i32::from(raw16.cast_signed()).cast_unsigned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Track constant registers through the unit to statically resolve `mov.l @(disp,pc),rN; jsr/jmp @rN`.
+        let mut const_r: [Option<u32>; 16] = [None; 16];
+        let last_idx = unit.steps.len().saturating_sub(1);
+        for (i, step) in unit.steps.iter().enumerate() {
+            let op = decode(step.raw);
+            if i == last_idx && matches!(op, Op::Jsr | Op::Jmp) && may_chain_after(*step) {
+                unit.static_call_target = const_r[n(step.raw)].filter(|&t| t & 1 == 0);
+            }
+            match op {
+                Op::MovLPc => {
+                    let a = (step.pc & !3).wrapping_add(4).wrapping_add(u8imm(step.raw) * 4);
+                    const_r[n(step.raw)] = unit.pool.get(&(a, 4)).copied();
+                }
+                Op::MovWPc => {
+                    let a = step.pc.wrapping_add(4).wrapping_add(u8imm(step.raw) * 2);
+                    const_r[n(step.raw)] = unit.pool.get(&(a, 2)).copied();
+                }
+                Op::MovI => const_r[n(step.raw)] = Some(s8imm(step.raw)),
+                Op::MovRR => const_r[n(step.raw)] = const_r[m(step.raw)],
+                Op::AddI => const_r[n(step.raw)] = const_r[n(step.raw)].map(|v| v.wrapping_add(s8imm(step.raw))),
+                Op::Mova => {
+                    let a = (step.pc & !3).wrapping_add(4).wrapping_add(u8imm(step.raw) * 4);
+                    const_r[0] = Some(a);
+                }
+                _ => {
+                    let eff = sh4::effects(op, step.raw);
+                    if eff.strict {
+                        const_r = [None; 16];
+                    } else {
+                        for (r, slot) in const_r.iter_mut().enumerate() {
+                            if eff.writes & (1 << r) != 0 {
+                                *slot = None;
+                            }
+                        }
+                    }
+                }
+            }
+            if step.delayed {
+                let sop = decode(step.slot);
+                let eff = sh4::effects(sop, step.slot);
+                if eff.strict {
+                    const_r = [None; 16];
+                } else {
+                    for (r, slot) in const_r.iter_mut().enumerate() {
+                        if eff.writes & (1 << r) != 0 {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
+        }
+        unit
     }
 }
 
@@ -92,7 +175,8 @@ fn end_successors(unit: &Unit) -> Vec<u32> {
             vec![branch_target(last.pc, last.raw, false), last.pc.wrapping_add(2)]
         }
         Op::Bra | Op::Bsr => vec![branch_target(last.pc, last.raw, true)],
-        Op::Rts | Op::Jmp | Op::Jsr | Op::Braf | Op::Bsrf | Op::Rte => Vec::new(),
+        Op::Jmp => unit.static_call_target.into_iter().collect(),
+        Op::Rts | Op::Jsr | Op::Braf | Op::Bsrf | Op::Rte | Op::LdcSr => Vec::new(),
         _ if last.delayed => Vec::new(),
         _ => vec![last.pc.wrapping_add(2)],
     }
@@ -140,6 +224,20 @@ impl Region {
     #[must_use]
     pub fn target(&self, pc: u32, key: Key) -> Option<usize> {
         self.index.get(&(pc, key)).copied()
+    }
+
+    /// Unit indices that can serve as direct entry points into this region: always unit 0, plus
+    /// each later unit whose `pc` is distinct from all earlier entry units (so `cpu.pc` uniquely
+    /// selects the unit's `(pc, key)` at entry).
+    #[must_use]
+    pub fn entry_units(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.units.len());
+        for (u, unit) in self.units.iter().enumerate() {
+            if !out.iter().any(|&prev: &usize| self.units[prev].pc == unit.pc) {
+                out.push(u);
+            }
+        }
+        out
     }
 
     /// The PCs a unit's end may continue at, for the code generator: [`end_successors`], and for
@@ -192,7 +290,7 @@ impl Region {
         }
         *total += steps.len();
         let u = self.units.len();
-        self.units.push(Unit::new(pc, key, steps));
+        self.units.push(Unit::with_pool(pc, key, steps, bus));
         self.index.insert((pc, key), u);
         Some(u)
     }

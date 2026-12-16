@@ -193,7 +193,7 @@ pub struct Cpu {
     /// True while the current instruction executes in a delay slot.
     pub(crate) in_slot: bool,
     sleeping: bool,
-    sq: [[u32; 8]; 2],
+    pub(crate) sq: [[u32; 8]; 2],
     mmu_warned: bool,
     /// Instructions retired since reset (a delay slot counts separately).
     pub retired: u64,
@@ -225,6 +225,7 @@ impl std::fmt::Debug for Transient {
 /// Parts of the CPU state that [`Cpu::same_state_except`] lets differ. Every other field of
 /// [`Cpu::same_architectural_state`] is compared.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "independent state groups that may differ")]
 pub struct MayDiffer {
     /// General registers of the visible bank, bit `i` for `Ri`.
     pub r: u16,
@@ -234,11 +235,18 @@ pub struct MayDiffer {
     pub exc: bool,
     /// The CCN event registers: `intevt`, `expevt`, `tra` and `tea`.
     pub events: bool,
+    /// The other general-register bank (`r_bank`).
+    pub bank: bool,
+    /// `mach` and `macl`.
+    pub mac: bool,
+    /// The 64-byte store queues (`sq`).
+    pub sq: bool,
 }
 
 impl MayDiffer {
     /// Nothing may differ: the comparison is [`Cpu::same_architectural_state`].
-    pub const NOTHING: Self = Self { r: 0, fpu: false, exc: false, events: false };
+    pub const NOTHING: Self =
+        Self { r: 0, fpu: false, exc: false, events: false, bank: false, mac: false, sq: false };
 }
 
 /// Outcome of [`Cpu::step_at`].
@@ -327,13 +335,13 @@ impl Cpu {
         let (a, b) = (&self.ccn, &other.ccn);
         let events =
             may.events || (a.tra == b.tra && a.expevt == b.expevt && a.intevt == b.intevt && a.tea == b.tea);
-        gprs && fpu && exc && events
-            && self.r_bank == other.r_bank
+        let bank = may.bank || self.r_bank == other.r_bank;
+        let mac = may.mac || (self.mach == other.mach && self.macl == other.macl);
+        let sq = may.sq || self.sq == other.sq;
+        gprs && fpu && exc && events && bank && mac && sq
             && self.sr == other.sr
             && self.gbr == other.gbr
             && self.vbr == other.vbr
-            && self.mach == other.mach
-            && self.macl == other.macl
             && self.pr == other.pr
             && self.pc == other.pc
             && a.pteh == b.pteh
@@ -348,7 +356,6 @@ impl Cpu {
             && a.qacr1 == b.qacr1
             && self.in_slot == other.in_slot
             && self.sleeping == other.sleeping
-            && self.sq == other.sq
             && self.mmu_warned == other.mmu_warned
     }
 

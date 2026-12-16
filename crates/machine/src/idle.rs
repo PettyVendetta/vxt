@@ -231,6 +231,12 @@ pub struct Detector {
     cached: Vec<Vec<Box<CachedProof>>>,
     /// Per-head profile, filled only while profiling.
     pub profile: BTreeMap<u32, LoopStat>,
+    /// Scratch buffers reused across `observe_and_skip` calls to avoid per-observation allocations.
+    pub obs_scratch: Observation,
+    /// Scratch PC trace reused across `observe_and_skip` calls.
+    pub pcs_scratch: Vec<u32>,
+    /// Scratch step-end cycle trace reused across `observe_and_skip` calls.
+    pub ends_scratch: Vec<u64>,
     /// Skipper counts.
     pub stats: Stats,
 }
@@ -242,6 +248,9 @@ impl Default for Detector {
             epoch: 1,
             cached: vec![Vec::new(); SLOTS],
             profile: BTreeMap::new(),
+            obs_scratch: Observation::default(),
+            pcs_scratch: Vec::new(),
+            ends_scratch: Vec::new(),
             stats: Stats::default(),
         }
     }
@@ -285,6 +294,55 @@ impl Detector {
         let i = (cpu.pc as usize >> 1) & (SLOTS - 1);
         let pos = self.cached[i].iter().position(|c| c.applies(cpu, board))?;
         Some(self.cached[i].remove(pos))
+    }
+
+    /// If a cached proof for `head` already matches the exact execution shape (`pcs`, `ends`,
+    /// `counts`, `code_gen`, no CCN reads/exceptions, and every bus access in `obs` is covered by
+    /// the proof's footprint), update its `start` CPU state and `data_bytes` in place and move it
+    /// to the front of the slot, returning a reference to its footprint (index 0 in the slot).
+    /// Avoids `Footprint::of`, `coalesce`, `Uses::of`, and all allocations when only a volatile
+    /// RAM counter changed.
+    #[allow(clippy::too_many_arguments, reason = "matches CachedProof::build signature")]
+    pub fn refresh_matching_cached(
+        &mut self,
+        head: u32,
+        start: &Cpu,
+        pcs: &[u32],
+        ends: &[u64],
+        (n, len, instructions): (u64, u64, u64),
+        obs: &Observation,
+        board: &Board,
+        (ccn_reads, exceptions): (u64, u64),
+    ) -> Option<Box<CachedProof>> {
+        if ccn_reads != 0 || exceptions != 0 || start.is_sleeping() {
+            return None;
+        }
+        let i = (head as usize >> 1) & (SLOTS - 1);
+        let code_gen = board.code_gen();
+        let slot = &mut self.cached[i];
+        let pos = slot.iter().position(|c| {
+            c.head == head
+                && c.code_gen == code_gen
+                && c.n == n
+                && c.len == len
+                && c.instructions == instructions
+                && c.pcs.as_slice() == pcs
+                && c.ends.as_slice() == ends
+                && obs.log.iter().all(|a| {
+                    let lo = crate::board::phys(a.addr);
+                    c.fp.contains(lo, lo.wrapping_add(u32::from(a.size)), a.write)
+                })
+        })?;
+        let mut proof = slot.remove(pos);
+        for (lo, copy) in &mut proof.data_bytes {
+            let Some(slice) = board.ram_slice(*lo, copy.len()) else {
+                slot.insert(pos, proof);
+                return None;
+            };
+            copy.copy_from_slice(slice);
+        }
+        proof.start.clone_from(start);
+        Some(proof)
     }
 
     /// Store `proof` at the front of its head slot, keeping up to `MAX_PROOFS_PER_SLOT` proofs.
@@ -574,6 +632,15 @@ impl Footprint {
         overlaps(&self.writes, lo, hi)
     }
 
+    /// Whether `[lo, hi)` is entirely contained inside one coalesced range of `writes` (when
+    /// `write` is true) or `reads` (when false).
+    #[must_use]
+    pub fn contains(&self, lo: u32, hi: u32, write: bool) -> bool {
+        let ranges = if write { &self.writes } else { &self.reads };
+        let i = ranges.partition_point(|&(_, end)| end <= lo);
+        ranges.get(i).is_some_and(|&(a, b)| lo >= a && hi <= b)
+    }
+
     /// Smallest address in `[lo, hi)` that overlaps a footprint range (reads or writes when
     /// `include_reads` is true, else writes only), or `None` if `[lo, hi)` is disjoint.
     #[must_use]
@@ -655,7 +722,7 @@ impl CachedProof {
             if total > MAX_CACHED_BYTES {
                 return None;
             }
-            let copy = (lo..hi).map(|a| board.ram_value(a, 1).map(|v| v as u8)).collect::<Option<Vec<u8>>>()?;
+            let copy = board.ram_slice(lo, (hi - lo) as usize)?.to_vec();
             bytes.push((lo, copy));
         }
         let uses = Uses::of(&pcs, &fp, &bytes);
@@ -689,7 +756,15 @@ impl CachedProof {
         let may = if strict {
             MayDiffer::NOTHING
         } else {
-            MayDiffer { r: !uses.live_in, fpu: !uses.fpu, exc: !uses.exc, events: !uses.exc && ccn_reads == 0 }
+            MayDiffer {
+                r: !uses.live_in,
+                fpu: !uses.fpu,
+                exc: !uses.exc,
+                events: !uses.exc && ccn_reads == 0,
+                bank: true,
+                mac: !uses.mac,
+                sq: !uses.pref,
+            }
         };
         Some(Self {
             head: start.pc,
@@ -736,11 +811,14 @@ impl CachedProof {
 
 /// What the instructions of one iteration use, from their opcodes (see [`sh4::Effects`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "independent state groups read or written by the loop")]
 struct Uses {
     live_in: u16,
     written: u16,
     fpu: bool,
     exc: bool,
+    mac: bool,
+    pref: bool,
     strict: bool,
 }
 
@@ -776,12 +854,16 @@ impl Uses {
                 e.writes |= slot.writes;
                 e.fpu |= slot.fpu;
                 e.exc |= slot.exc;
+                e.mac |= slot.mac;
+                e.pref |= slot.pref;
                 e.strict |= slot.strict;
             }
             u.live_in |= e.reads & !u.written;
             u.written |= e.writes;
             u.fpu |= e.fpu;
             u.exc |= e.exc;
+            u.mac |= e.mac;
+            u.pref |= e.pref;
             u.strict |= e.strict;
         }
         u
@@ -1048,7 +1130,11 @@ mod tests {
         assert!(proof.applies(&other, &board), "no FPU, SPC, SSR, SGR or CCN access in the loop");
         let mut banked = cpu.clone();
         banked.r_bank[0] = 1;
-        assert!(!proof.applies(&banked, &board), "the other bank is always compared");
+        banked.macl = 1;
+        assert!(proof.applies(&banked, &board), "non-strict loop without MAC never reads r_bank or MAC");
+        let mut pr = cpu.clone();
+        pr.pr ^= 4;
+        assert!(!proof.applies(&pr, &board), "PR is always compared");
         let mut sr = cpu.clone();
         sr.sr ^= sh4::cpu::sr::S;
         assert!(!proof.applies(&sr, &board), "SR is always compared");

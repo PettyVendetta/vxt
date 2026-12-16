@@ -672,9 +672,15 @@ impl Machine {
         let (c0, s0, r0) = (self.cycles, self.steps, self.cpu.retired);
         let store0 = self.cpu.store_ops();
         let (ccn0, exc0) = (self.cpu.ccn_reads(), self.cpu.exceptions());
-        let mut obs = idle::Observation::default();
-        let mut pcs = Vec::new();
-        let mut ends = Vec::new();
+        let mut obs = std::mem::take(&mut self.idle.obs_scratch);
+        obs.log.clear();
+        obs.undo.clear();
+        obs.acks = 0;
+        obs.failed = None;
+        let mut pcs = std::mem::take(&mut self.idle.pcs_scratch);
+        pcs.clear();
+        let mut ends = std::mem::take(&mut self.idle.ends_scratch);
+        ends.clear();
         // `None`: the caller's step limit or stop point ran out before the iteration ended.
         let verdict: Option<Result<(), idle::Reject>> = loop {
             if self.steps >= self.step_limit || self.cycles >= self.stop_at {
@@ -693,10 +699,10 @@ impl Machine {
                 break Some(Err(idle::Reject::Store));
             }
             if self.cpu.pc == head {
-                break Some(if !self.cpu.same_architectural_state(&start) {
-                    Err(idle::Reject::State)
-                } else {
+                break Some(if self.cpu.same_architectural_state(&start) {
                     idle::check(&obs, &self.board)
+                } else {
+                    Err(idle::Reject::State)
                 });
             }
         };
@@ -719,22 +725,32 @@ impl Machine {
                 if let Some(jit) = self.jit.as_deref_mut() {
                     jit.add_idle_stop(head);
                 }
-                let fp = idle::Footprint::of(&obs, &pcs, &self.board);
                 let internal = (self.cpu.ccn_reads() - ccn0, self.cpu.exceptions() - exc0);
-                let (n, len, instructions) = (self.steps - s0, self.cycles - c0, self.cpu.retired - r0);
+                let counts = (self.steps - s0, self.cycles - c0, self.cpu.retired - r0);
                 self.idle.stats.observed += 1;
                 self.idle.stats.accepted += 1;
-                // The proof is built before the skip, from the bytes the iteration left as it found them.
-                let counts = (n, len, instructions);
-                match idle::CachedProof::build(start, pcs.clone(), ends.clone(), counts, fp.clone(), &self.board, internal) {
-                    Some(proof) => {
-                        self.skip_proven(&proof.pcs, &proof.ends, &proof.fp, (n, len, instructions));
-                        self.idle.keep(Box::new(proof));
+                // Fast path: if an existing cached proof matches the exact shape, refresh its
+                // `start` and `data_bytes` in place without rebuilding Footprint / Uses.
+                if let Some(proof) =
+                    self.idle.refresh_matching_cached(head, &start, &pcs, &ends, counts, &obs, &self.board, internal)
+                {
+                    self.skip_proven(&proof.pcs, &proof.ends, &proof.fp, counts);
+                    self.idle.keep(proof);
+                } else {
+                    let fp = idle::Footprint::of(&obs, &pcs, &self.board);
+                    match idle::CachedProof::build(start, pcs.clone(), ends.clone(), counts, fp.clone(), &self.board, internal) {
+                        Some(proof) => {
+                            self.skip_proven(&proof.pcs, &proof.ends, &proof.fp, counts);
+                            self.idle.keep(Box::new(proof));
+                        }
+                        None => self.skip_proven(&pcs, &ends, &fp, counts),
                     }
-                    None => self.skip_proven(&pcs, &ends, &fp, (n, len, instructions)),
                 }
             }
         }
+        self.idle.obs_scratch = obs;
+        self.idle.pcs_scratch = pcs;
+        self.idle.ends_scratch = ends;
     }
 
     /// Skip a proven loop again from its head without executing it, when a cached proof of
