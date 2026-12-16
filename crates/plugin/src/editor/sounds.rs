@@ -1096,7 +1096,6 @@ pub(super) fn rows(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     want_info(state, snap, busy);
     let vsynth = state.card == CardMode::VSynth;
 
-    rule(ui);
     samples_row(ui, state, busy, vsynth, &card_status);
     ui.add_space(10.0);
     preset_row(ui, state, busy, vsynth);

@@ -488,7 +488,7 @@ pub fn draw(
             Page::Matrix => page_matrix::draw(&mut child, content, state, catalog, &mut actions),
         }
 
-        // Inline overlay picker (PCM waveform or MFX list), if open. None shows while SETUP is open.
+        // Inline overlay picker (PCM waveform or MFX list), if open.
         if state.overlays_locked {
             state.close_overlays();
         }
@@ -849,7 +849,7 @@ pub(crate) mod tests {
     use std::collections::HashMap;
     use vxt_engine::synth_state::{MATRIX_SLOTS, MatrixSlot, PatchEntry, WaveEntry};
 
-    fn sample_state() -> (NativeUiState, SynthCatalog) {
+    pub(crate) fn sample_state() -> (NativeUiState, SynthCatalog) {
         let mut st = NativeUiState { has_state: true, ..NativeUiState::default() };
         st.local.patch_num = 0;
         st.local.patch_name = "Test Patch".into();

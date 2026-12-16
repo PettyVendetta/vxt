@@ -524,6 +524,9 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
     if !use_native_hd && loading.is_none() && !setup_page_on_hd {
         let lcd = ui.interact(rect, ui.id().with("lcd"), Sense::click_and_drag());
         update_pen(ui, state, &lcd, rect);
+    } else if state.pen_active {
+        // The LCD is covered (SETUP, an editor or the loading view): lift a pen still held on it.
+        release_pen(state);
     }
 
     if use_native_hd {
@@ -824,9 +827,7 @@ pub(crate) fn update_pen(ui: &egui::Ui, state: &mut State, response: &egui::Resp
     let (held, pointer) = ui.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
     if !held {
         if state.pen_active {
-            state.pen_active = false;
-            state.pen = None;
-            state.hub.panel_input(PanelInput::Touch { x: 0, y: 0, down: false });
+            release_pen(state);
         }
         return;
     }
@@ -1198,7 +1199,7 @@ fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
 }
 
 /// The SETUP settings as one list: the status line, then GENERAL, SOUNDS, DISPLAY and ENGINE, each
-/// under its heading and a rule, with a rule between sections.
+/// under its heading, with a rule between sections.
 pub(crate) fn setup_sections(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     let (text, dot) = status_pill(snap);
     status_line(ui, &text, dot);
@@ -1209,22 +1210,18 @@ pub(crate) fn setup_sections(ui: &mut egui::Ui, state: &mut State, snap: &Snapsh
     rule(ui);
 
     section_heading(ui, "GENERAL");
-    rule(ui);
     general_tab(ui, state, snap);
     rule(ui);
 
     section_heading(ui, "SOUNDS");
-    rule(ui);
     sounds_tab(ui, state, snap);
     rule(ui);
 
     section_heading(ui, "DISPLAY");
-    rule(ui);
     display_tab(ui, state);
     rule(ui);
 
     section_heading(ui, "ENGINE");
-    rule(ui);
     engine_tab(ui, state, snap);
 }
 
@@ -1675,6 +1672,13 @@ impl Drop for OpenWindow {
         // Closing the panel is a natural point to save: take the state now, off this thread.
         self.hub.save_soon();
     }
+}
+
+/// Lift the pen from the firmware's LCD.
+fn release_pen(state: &mut State) {
+    state.pen_active = false;
+    state.pen = None;
+    state.hub.panel_input(PanelInput::Touch { x: 0, y: 0, down: false });
 }
 
 #[cfg(test)]
@@ -2346,5 +2350,56 @@ mod tests {
             });
             crate::native_ui::tests::write_png(&out_dir.join(name), w as u32, h as u32, &rgba);
         }
+    }
+
+    /// Render the SETUP page at 2x to `$NATIVE_UI_OUT`: over the V-Synth editor, over the VC-2
+    /// editor and over the loading view (no package), each without the 3D background.
+    #[test]
+    #[ignore = "writes PNG previews to $NATIVE_UI_OUT for visual inspection"]
+    fn render_setup_page_previews() {
+        use crate::native_ui::tests::{Atlas, render_screen, write_png};
+        let Some(out) = std::env::var_os("NATIVE_UI_OUT") else {
+            eprintln!("NATIVE_UI_OUT is not set: no preview written");
+            return;
+        };
+        let dir = std::path::PathBuf::from(out);
+        std::fs::create_dir_all(&dir).expect("create preview directory");
+        let snap = Snapshot { package: None, status: None, error: None, stats: None };
+        let render = |name: &str, paint: &mut dyn FnMut(&mut egui::Ui, Rect)| {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::skin::fonts());
+            let rgba = render_screen(&ctx, &mut Atlas::default(), paint);
+            write_png(&dir.join(name), 1280, 960, &rgba);
+        };
+
+        let mut s = state();
+        let (synth, catalog) = crate::native_ui::tests::sample_state();
+        s.native_ui = synth;
+        s.setup_open = true;
+        render("setup_vsynth.png", &mut |ui, screen| {
+            let (_, body) = crate::native_ui::draw(ui, screen, &mut s.native_ui, Some(&catalog), true, true);
+            setup_page(ui, &mut s, &snap, body);
+        });
+
+        let mut s = state();
+        s.card_ui = crate::native_ui::card::sample_state(vxt_engine::card_sysex::Model::Vc2, |i| (i % 100) as u8);
+        s.setup_open = true;
+        render("setup_vc2.png", &mut |ui, screen| {
+            let (_, body) = crate::native_ui::card::draw(ui, screen, &mut s.card_ui, true, true);
+            setup_page(ui, &mut s, &snap, body);
+        });
+
+        let mut s = state();
+        s.setup_open = true;
+        render("setup_loading.png", &mut |ui, _| crate::panels::hd::panel(ui, &mut s, &snap));
+
+        // The whole list at once, in a screen tall enough not to scroll.
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::skin::fonts());
+        let (rgba, w, h) = crate::native_ui::tests::render_view(&ctx, &mut Atlas::default(), Vec2::new(640.0, 1200.0), 2.0, &mut |ui, screen| {
+            ui.painter().rect_filled(screen, 0.0, theme::VOID);
+            setup_page(ui, &mut s, &snap, screen.shrink(24.0));
+        });
+        write_png(&dir.join("setup_full.png"), w as u32, h as u32, &rgba);
     }
 }
