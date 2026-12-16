@@ -18,7 +18,7 @@ pub mod card;
 pub mod kit;
 mod matrix_labels;
 mod page_amp;
-mod page_filter;
+pub(crate) mod page_filter;
 mod page_fx;
 mod page_home;
 mod page_matrix;
@@ -395,12 +395,14 @@ pub(crate) const LEVEL_RINGS_SPAN: f32 = LEVEL_CELL_W[0] + LEVEL_CELL_W[1] + LEV
 
 /// Draw the complete native `640×480` HD synth editor inside `screen_rect`: the 24 px status line,
 /// the current page in the 640 × 416 body (24 px side margins, 16 px above the first row) and the 40 px
-/// navigation line.
+/// navigation line. The opaque backdrop is painted only when `backdrop` is set: a 3D background
+/// behind the editor is drawn in its place.
 pub fn draw(
     ui: &mut egui::Ui,
     screen_rect: Rect,
     state: &mut NativeUiState,
     catalog: Option<&SynthCatalog>,
+    backdrop: bool,
 ) -> Vec<NativeAction> {
     let mut actions = Vec::new();
     state.tick(&mut actions, Instant::now());
@@ -408,7 +410,9 @@ pub fn draw(
     child.set_clip_rect(screen_rect);
 
     // Canvas backdrop
-    child.painter().rect_filled(screen_rect, CornerRadius::ZERO, theme::VOID);
+    if backdrop {
+        child.painter().rect_filled(screen_rect, CornerRadius::ZERO, theme::VOID);
+    }
 
     let status_r = Rect::from_min_size(screen_rect.min, Vec2::new(screen_rect.width(), STATUS_H));
     let nav_r = Rect::from_min_max(Pos2::new(screen_rect.left(), screen_rect.bottom() - NAV_H), screen_rect.max);
@@ -938,7 +942,7 @@ pub(crate) mod tests {
             let raw = egui::RawInput { screen_rect: Some(screen), events, predicted_dt: 1.0 / 60.0, ..Default::default() };
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    let _ = draw(ui, screen, st, Some(&catalog));
+                    let _ = draw(ui, screen, st, Some(&catalog), true);
                 });
             });
         };
@@ -968,7 +972,7 @@ pub(crate) mod tests {
             let raw = egui::RawInput { screen_rect: Some(screen), events, predicted_dt: 1.0 / 60.0, ..Default::default() };
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    let _ = draw(ui, screen, st, Some(catalog));
+                    let _ = draw(ui, screen, st, Some(catalog), true);
                 });
             });
         };
@@ -1040,7 +1044,7 @@ pub(crate) mod tests {
             };
             let out = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    let _ = draw(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0)), &mut ui_state, Some(&catalog));
+                    let _ = draw(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0)), &mut ui_state, Some(&catalog), true);
                 });
             });
             assert!(!out.shapes.is_empty(), "page {name} produced no shapes");
@@ -1102,7 +1106,7 @@ pub(crate) mod tests {
     /// Render one frame at 2× Retina and return it as RGBA.
     fn render_rgba(ctx: &egui::Context, ui_state: &mut NativeUiState, catalog: &SynthCatalog, atlas: &mut Atlas) -> Vec<u8> {
         render_screen(ctx, atlas, &mut |ui, screen| {
-            let _ = draw(ui, screen, ui_state, Some(catalog));
+            let _ = draw(ui, screen, ui_state, Some(catalog), true);
         })
     }
 
@@ -1253,6 +1257,7 @@ pub(crate) mod tests {
             setup_tab: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(std::sync::Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
+            bg3d: std::sync::atomic::AtomicBool::new(true),
             card: crate::state::CardField::new(std::sync::Arc::clone(&hub)),
             pc_card: crate::state::PcCardField::new(std::sync::Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::panels::xt::XT_SIZE.0, crate::panels::xt::XT_SIZE.1),

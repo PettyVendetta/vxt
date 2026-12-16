@@ -1,5 +1,5 @@
-//! The settings a new instance starts from: the skin, the backlight, the buffer, DAW sync and the
-//! window's scale for each skin.
+//! The settings a new instance starts from: the skin, the backlight, the buffer, DAW sync, the 3D
+//! background and the window's scale for each skin.
 //!
 //! They are kept in `settings.txt` in the application support folder, as `key = value` lines like
 //! `config.txt`:
@@ -9,6 +9,7 @@
 //! backlight = amber
 //! buffer = low
 //! daw-sync = off
+//! 3d-background = on
 //! scale-hd = 1.5
 //! scale-lcd = 0.6666667
 //! ```
@@ -36,6 +37,8 @@ pub struct Settings {
     pub backlight: Backlight,
     pub buffer: Buffer,
     pub daw_sync: bool,
+    /// The HD skin's 3D background behind the native editors.
+    pub bg3d: bool,
     /// The window's scale over each skin's design size (see `window_scale`).
     pub scale_hd: f32,
     pub scale_lcd: f32,
@@ -48,6 +51,7 @@ impl Default for Settings {
             backlight: Backlight::default(),
             buffer: Buffer::DEFAULT,
             daw_sync: true,
+            bg3d: true,
             scale_hd: window_scale::default_scale(SkinMode::Hd),
             scale_lcd: window_scale::default_scale(SkinMode::Lcd),
         }
@@ -73,6 +77,9 @@ impl Settings {
             daw_sync: value("daw-sync")
                 .and_then(parse_on_off)
                 .unwrap_or(defaults.daw_sync),
+            bg3d: value("3d-background")
+                .and_then(parse_on_off)
+                .unwrap_or(defaults.bg3d),
             scale_hd: value("scale-hd")
                 .and_then(parse_scale)
                 .unwrap_or(defaults.scale_hd),
@@ -121,6 +128,7 @@ pub enum Change {
     Backlight(Backlight),
     Buffer(Buffer),
     DawSync(bool),
+    Bg3d(bool),
     /// The window scale the grip left `SkinMode`'s window at.
     Scale(SkinMode, f32),
 }
@@ -133,6 +141,7 @@ impl Change {
             Self::Backlight(backlight) => ("backlight", backlight.name().to_owned()),
             Self::Buffer(buffer) => ("buffer", buffer.name().to_owned()),
             Self::DawSync(on) => ("daw-sync", (if on { "on" } else { "off" }).to_owned()),
+            Self::Bg3d(on) => ("3d-background", (if on { "on" } else { "off" }).to_owned()),
             // The shortest text that reads back as the same `f32`, so the window opens at the
             // very size it had.
             Self::Scale(SkinMode::Hd, scale) => ("scale-hd", format!("{scale}")),
@@ -229,6 +238,7 @@ pub(crate) mod tests {
             Change::Backlight(Backlight::Amber),
             Change::Buffer(Buffer::Lowest),
             Change::DawSync(false),
+            Change::Bg3d(false),
             Change::Scale(SkinMode::Hd, 1.5),
             Change::Scale(SkinMode::Lcd, 0.8),
         ];
@@ -240,12 +250,13 @@ pub(crate) mod tests {
         assert_eq!(loaded.backlight, Backlight::Amber);
         assert_eq!(loaded.buffer, Buffer::Lowest);
         assert!(!loaded.daw_sync);
+        assert!(!loaded.bg3d);
         assert!((loaded.scale_hd - 1.5).abs() < 1e-3 && (loaded.scale_lcd - 0.8).abs() < 1e-3);
         // Saving a key again replaces its line.
         save(&dir.0, Change::DawSync(true)).expect("written");
         assert!(Settings::load(Some(&dir.0)).daw_sync);
         let text = fs::read_to_string(dir.file()).expect("file");
-        assert_eq!(text.lines().count(), 6, "{text}");
+        assert_eq!(text.lines().count(), 7, "{text}");
         assert_eq!(
             fs::read_dir(&dir.0).expect("folder").count(),
             1,
@@ -275,6 +286,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_3d_background_is_on_by_default_and_reads_on_or_off() {
+        let dir = TempDir::new("bg3d");
+        assert!(Settings::default().bg3d, "default");
+        assert!(Settings::parse("").bg3d, "no key");
+        assert!(Settings::parse("3d-background = ON\n").bg3d);
+        assert!(!Settings::parse("3d-background = off\n").bg3d);
+        save(&dir.0, Change::Bg3d(false)).expect("written");
+        let text = fs::read_to_string(dir.file()).expect("file");
+        assert_eq!(text, "3d-background = off\n");
+        assert!(!Settings::load(Some(&dir.0)).bg3d);
+        save(&dir.0, Change::Bg3d(true)).expect("written");
+        assert!(Settings::load(Some(&dir.0)).bg3d);
+    }
+
+    #[test]
     fn a_missing_or_garbage_file_gives_the_defaults() {
         let dir = TempDir::new("garbage");
         assert_eq!(Settings::load(Some(&dir.0)), Settings::default(), "no file");
@@ -285,7 +311,7 @@ pub(crate) mod tests {
             Settings::default(),
             "not text"
         );
-        let garbage = "skin = purple\nbacklight\nbuffer = 12\ndaw-sync = maybe\nscale-hd = 9\nscale-lcd = NaN\n= lcd\n";
+        let garbage = "skin = purple\nbacklight\nbuffer = 12\ndaw-sync = maybe\n3d-background = yes\nscale-hd = 9\nscale-lcd = NaN\n= lcd\n";
         assert_eq!(Settings::parse(garbage), Settings::default());
         // A bad value only costs its own key.
         let mixed = Settings::parse("skin = LCD # mine\nbacklight = blue\nscale-hd = 2\n");

@@ -38,7 +38,7 @@ mod work_copy;
 pub mod window_scale;
 
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nih_plug::prelude::*;
@@ -193,6 +193,8 @@ pub struct VxtParams {
     /// Follow the host's tempo and transport with MIDI clock: `on` (default, also when empty) or `off`.
     #[persist = "daw-sync"]
     pub daw_sync: Mutex<String>,
+    /// The instance's 3D background switch, from the global settings at start, not saved in projects.
+    pub bg3d: AtomicBool,
     /// Active V-Card OS: `vsynth` (default, V-Synth 2.0), `vc1` (D-50), or `vc2` (Vocal Designer).
     #[persist = "card"]
     pub card: state::CardField,
@@ -269,6 +271,7 @@ impl VxtEmulator {
                     field
                 },
                 daw_sync: Mutex::new((if start.daw_sync { "on" } else { "off" }).to_owned()),
+                bg3d: AtomicBool::new(start.bg3d),
                 card: state::CardField::new(Arc::clone(&hub)),
                 pc_card: state::PcCardField::new(Arc::clone(&hub)),
                 editor_state: {
@@ -863,7 +866,7 @@ mod tests {
     }
 
     const GLOBALS: &str =
-        "skin = lcd\nbacklight = amber\nbuffer = low\ndaw-sync = off\nscale-hd = 1.5\nscale-lcd = 1.0\n";
+        "skin = lcd\nbacklight = amber\nbuffer = low\ndaw-sync = off\n3d-background = off\nscale-hd = 1.5\nscale-lcd = 1.0\n";
 
     /// A plugin made as a host makes one, with the global settings in `dir`.
     fn plugin_with_globals(dir: &settings::tests::TempDir) -> VxtEmulator {
@@ -883,6 +886,7 @@ mod tests {
         assert_eq!(params.buffer.get(), buffer::Buffer::Low);
         assert_eq!(params.daw_sync.lock().expect("not poisoned").as_str(), "off");
         assert!(!plugin.daw_sync);
+        assert!(!params.bg3d.load(Ordering::Relaxed), "the 3D background from the globals");
         let at_global = window_scale::scaled_size(editor_size(SkinMode::Lcd), 1.0);
         assert_eq!(params.editor_state.size(), at_global);
         pin_persisted_editor_size(params);
@@ -907,6 +911,7 @@ mod tests {
         assert_eq!(plugin.params.buffer.get(), buffer::Buffer::DEFAULT);
         assert_eq!(plugin.params.editor_state.size(), default_editor_size(SkinMode::Hd));
         assert!(plugin.daw_sync);
+        assert!(plugin.params.bg3d.load(Ordering::Relaxed));
         assert!(!dir.file().exists(), "making an instance writes nothing");
     }
 

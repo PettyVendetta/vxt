@@ -270,7 +270,7 @@ mod tests {
             let raw = egui::RawInput { screen_rect: Some(screen()), ..Default::default() };
             let out = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    let _ = draw(ui, screen(), &mut st);
+                    let _ = draw(ui, screen(), &mut st, true);
                 });
             });
             assert!(!out.shapes.is_empty(), "page {page} carrier {carrier} produced no shapes");
@@ -307,7 +307,7 @@ mod tests {
             st.vc2.page = page;
             st.vc2.carrier = carrier;
             let rgba = render_screen(&ctx, &mut atlas, &mut |ui, s| {
-                let _ = draw(ui, s, &mut st);
+                let _ = draw(ui, s, &mut st, true);
             });
             write_png(&dir.join(format!("vc2_{name}.png")), 1280, 960, &rgba);
         }
@@ -320,7 +320,7 @@ mod tests {
             st.vc2.page = 0;
             st.preview_run(kind, share, std::time::Instant::now());
             let rgba = render_screen(&ctx, &mut atlas, &mut |ui, s| {
-                let _ = draw(ui, s, &mut st);
+                let _ = draw(ui, s, &mut st, true);
             });
             write_png(&dir.join(file), 1280, 960, &rgba);
         }

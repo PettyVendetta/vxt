@@ -144,7 +144,7 @@ mod tests {
                     };
                     let out = ctx.run(raw, |ctx| {
                         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                            let _ = super::super::draw(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0)), &mut st);
+                            let _ = super::super::draw(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0)), &mut st, true);
                         });
                     });
                     assert!(!out.shapes.is_empty(), "page {name} tone {tone} partial {partial} produced no shapes");
@@ -220,7 +220,7 @@ mod tests {
                 st.local[128 + 0x0A] = s;
             }
             let rgba = crate::native_ui::tests::render_screen(&ctx, &mut atlas, &mut |ui, screen| {
-                let _ = super::super::draw(ui, screen, &mut st);
+                let _ = super::super::draw(ui, screen, &mut st, true);
             });
             crate::native_ui::tests::write_png(&dir.join(file), 1280, 960, &rgba);
             if structure.is_some() {
@@ -236,7 +236,7 @@ mod tests {
             st.vc1.page = 0;
             st.preview_run(kind, share, std::time::Instant::now());
             let rgba = crate::native_ui::tests::render_screen(&ctx, &mut atlas, &mut |ui, screen| {
-                let _ = super::super::draw(ui, screen, &mut st);
+                let _ = super::super::draw(ui, screen, &mut st, true);
             });
             crate::native_ui::tests::write_png(&dir.join(file), 1280, 960, &rgba);
         }

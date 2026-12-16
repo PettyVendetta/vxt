@@ -20,13 +20,14 @@ use std::any::Any;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use nih_plug::prelude::{Editor, GuiContext, ParamSetter, ParentWindowHandle};
 use nih_plug_egui::egui::{
-    self, Align2, Color32, ColorImage, Pos2, Rect, RichText, Sense, TextureHandle, TextureOptions, Vec2,
+    self, Align2, Color32, ColorImage, Pos2, Rect, RichText, Sense, Shape, TextureHandle, TextureOptions, Vec2,
 };
 use crate::buffer::Buffer;
 use vxt_engine::controllers::Controller;
@@ -37,6 +38,7 @@ use crate::config;
 use crate::controller::{self, ControllerEdit};
 use crate::gain::{self, Gain, GainEdit};
 use crate::hub::{Hub, Snapshot};
+use crate::native_ui::bg3d::{Bg3d, BgParams, BgView};
 use crate::native_ui::card::CardUiState;
 use crate::native_ui::{self, kit, theme, NativeAction, NativeUiState};
 use crate::settings::Change;
@@ -120,6 +122,8 @@ pub struct State {
     pub(crate) native_ui: NativeUiState,
     /// The VC-1 / VC-2 native editors' state (the card image and their pages).
     pub(crate) card_ui: CardUiState,
+    /// The 3D background behind the native editors (see [`bg3d_frame`]).
+    pub(crate) bg3d: Bg3d,
     /// Static 512-patch + PCM waveform catalog from the running engine.
     pub(crate) catalog: Option<Arc<SynthCatalog>>,
     /// Analog channel values the sliders show.
@@ -164,9 +168,11 @@ impl State {
         let Saved { backlight, skin, card } = Saved::read(&params, &hub);
         hub.set_hd_wanted(skin == SkinMode::Hd);
         hub.forget_analog_sent();
+        let bg3d = Bg3d::new(params.bg3d.load(Ordering::Relaxed));
         Self {
             hub,
             params,
+            bg3d,
             backlight,
             skin,
             card,
@@ -513,15 +519,79 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
     state.native_ui.overlays_locked = state.setup_open;
     let mut native_actions = Vec::new();
     match &loading {
-        Some(view) => skin::draw_loading(ui.painter(), rect, view, state.backlight),
-        None if use_native_hd && state.card == CardMode::VSynth => {
-            native_actions = native_ui::draw(ui, rect, &mut state.native_ui, state.catalog.as_deref());
+        Some(view) => {
+            free_bg3d(ui, state, rect);
+            skin::draw_loading(ui.painter(), rect, view, state.backlight);
         }
-        None if use_native_hd => native_actions = native_ui::card::draw(ui, rect, &mut state.card_ui),
-        None => draw_lcd(ui.painter(), state, rect),
+        None if use_native_hd && state.card == CardMode::VSynth => {
+            let painted_3d = bg3d_frame(ui, state, rect);
+            native_actions = native_ui::draw(ui, rect, &mut state.native_ui, state.catalog.as_deref(), !painted_3d);
+        }
+        None if use_native_hd => {
+            let painted_3d = bg3d_frame(ui, state, rect);
+            native_actions = native_ui::card::draw(ui, rect, &mut state.card_ui, !painted_3d);
+        }
+        None => {
+            free_bg3d(ui, state, rect);
+            draw_lcd(ui.painter(), state, rect);
+        }
     }
 
     dispatch(state, native_actions);
+}
+
+/// Draws the 3D background over `rect` behind a native HD editor, when it is on, and returns
+/// whether it painted (the editor then skips its opaque backdrop). Off, it frees the GL resources
+/// it still holds. The switch is read from the parameters each frame, since another window may
+/// have changed it.
+fn bg3d_frame(ui: &egui::Ui, state: &mut State, rect: Rect) -> bool {
+    state.bg3d.set_enabled(state.params.bg3d.load(Ordering::Relaxed));
+    if !state.bg3d.is_visible() {
+        free_bg3d(ui, state, rect);
+        return false;
+    }
+    state.bg3d.set_view(bg_view(state));
+    state.bg3d.set_params(BgParams {
+        cutoff: native_ui::page_filter::bg_cutoff(&state.native_ui),
+        ..BgParams::default()
+    });
+    let width = rect.width().max(1.0);
+    let height = rect.height().max(1.0);
+    match ui.ctx().input(|input| input.pointer.hover_pos()) {
+        Some(p) => state.bg3d.set_pointer((p.x - rect.left()) / width * 2.0 - 1.0, (p.y - rect.top()) / height * 2.0 - 1.0),
+        None => state.bg3d.set_pointer(0.0, 0.0),
+    }
+    state.bg3d.step_realtime();
+    ui.painter().add(Shape::Callback(state.bg3d.paint_callback(rect)));
+    ui.ctx().request_repaint_after(Duration::from_millis(33));
+    true
+}
+
+/// Frees the 3D background's GL resources over `rect`, if it still holds any: a screen that does
+/// not show it, or the background being switched off.
+fn free_bg3d(ui: &egui::Ui, state: &State, rect: Rect) {
+    if state.bg3d.has_gl_resources() {
+        ui.painter().add(Shape::Callback(state.bg3d.release_callback(rect)));
+    }
+}
+
+/// The page the 3D background frames: SETUP, the card editor's page, or the V-Synth editor's page.
+fn bg_view(state: &State) -> BgView {
+    if state.setup_open {
+        return BgView::Setup;
+    }
+    if state.card != CardMode::VSynth {
+        return BgView::Card;
+    }
+    match state.native_ui.page {
+        native_ui::Page::Home => BgView::Home,
+        native_ui::Page::Patches => BgView::Patches,
+        native_ui::Page::Osc => BgView::Osc,
+        native_ui::Page::Filter => BgView::Filter,
+        native_ui::Page::Amp => BgView::Amp,
+        native_ui::Page::Fx => BgView::Fx,
+        native_ui::Page::Matrix => BgView::Matrix,
+    }
 }
 
 /// Carry out the native editors' actions: MIDI to the engine, the LCD skin, the setup window and
@@ -1213,6 +1283,17 @@ fn display_tab(ui: &mut egui::Ui, state: &mut State) {
         }
     });
     ui.add_space(10.0);
+
+    if state.skin == SkinMode::Hd {
+        row(ui, "3D BACKGROUND", |ui| {
+            let labels = ["OFF".to_owned(), "ON".to_owned()];
+            let on = state.params.bg3d.load(Ordering::Relaxed);
+            if let Some(i) = segment_row(ui, "bg3d", &labels, usize::from(on)) {
+                choose_bg3d(state, i == 1);
+            }
+        });
+        ui.add_space(10.0);
+    }
 }
 
 /// ENGINE: the buffer, the engine's numbers and the analog channels.
@@ -1241,6 +1322,14 @@ fn choose_backlight(state: &mut State, backlight: Backlight) {
         backlight.name().clone_into(&mut saved);
     }
     state.params.settings.remember(Change::Backlight(backlight));
+}
+
+/// The user's 3D BACKGROUND: shown at once, kept for the instance and for new instances. Not saved
+/// with the project.
+fn choose_bg3d(state: &mut State, on: bool) {
+    state.params.bg3d.store(on, Ordering::Relaxed);
+    state.bg3d.set_enabled(on);
+    state.params.settings.remember(Change::Bg3d(on));
 }
 
 /// The user's BUFFER: saved with the project, applied by the next block and kept for new instances.
@@ -1609,6 +1698,7 @@ mod tests {
             setup_tab: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
+            bg3d: std::sync::atomic::AtomicBool::new(true),
             card: crate::state::CardField::new(Arc::clone(&hub)),
             pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
@@ -1743,6 +1833,7 @@ mod tests {
             setup_tab: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
+            bg3d: std::sync::atomic::AtomicBool::new(true),
             card: crate::state::CardField::new(Arc::clone(&hub)),
             pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(size.0, size.1),
@@ -1849,6 +1940,64 @@ mod tests {
         assert_eq!(SetupTab::read(&params), SetupTab::Engine);
     }
 
+    /// The text the DISPLAY tab paints, in order, from a headless frame.
+    fn display_text(s: &mut State) -> String {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::skin::fonts());
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| display_tab(ui, s));
+        });
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The 3D BACKGROUND row is offered on the HD skin only.
+    #[test]
+    fn the_display_tab_offers_the_3d_background_on_the_hd_skin_only() {
+        let mut s = state();
+        assert_eq!(s.skin, SkinMode::Hd);
+        assert!(display_text(&mut s).contains("3D BACKGROUND"), "HD skin");
+        s.skin = SkinMode::Lcd;
+        assert!(!display_text(&mut s).contains("3D BACKGROUND"), "LCD skin");
+    }
+
+    /// Choosing OFF or ON in DISPLAY switches the 3D background live, and the parameter the
+    /// windows read follows it.
+    #[test]
+    fn choosing_the_3d_background_switches_it_live() {
+        let mut s = state();
+        assert!(s.params.bg3d.load(Ordering::Relaxed), "on by default");
+        assert!(s.bg3d.is_visible() && s.bg3d.needs_repaint());
+
+        choose_bg3d(&mut s, false);
+        assert!(!s.params.bg3d.load(Ordering::Relaxed));
+        assert!(!s.bg3d.is_visible() && !s.bg3d.needs_repaint());
+
+        choose_bg3d(&mut s, true);
+        assert!(s.params.bg3d.load(Ordering::Relaxed));
+        assert!(s.bg3d.is_visible() && s.bg3d.needs_repaint());
+    }
+
+    /// The background frames the SETUP window, the card editor's page or the V-Synth editor's page.
+    #[test]
+    fn the_3d_background_follows_the_page_on_screen() {
+        let mut s = state();
+        assert_eq!(bg_view(&s), BgView::Home);
+        s.native_ui.page = native_ui::Page::Filter;
+        assert_eq!(bg_view(&s), BgView::Filter);
+        s.setup_open = true;
+        assert_eq!(bg_view(&s), BgView::Setup);
+        s.setup_open = false;
+        s.card = CardMode::Vc1;
+        assert_eq!(bg_view(&s), BgView::Card);
+    }
+
     #[test]
     fn backlight_is_restored_from_the_saved_setting() {
         let hub = Arc::new(Hub::new());
@@ -1868,6 +2017,7 @@ mod tests {
             setup_tab: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
+            bg3d: std::sync::atomic::AtomicBool::new(true),
             card,
             pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),

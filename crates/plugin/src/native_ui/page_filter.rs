@@ -132,6 +132,16 @@ fn cosm_mut(state: &mut NativeUiState, cosm2: bool) -> &mut CosmState {
     if cosm2 { &mut zs.cosm2 } else { &mut zs.cosm1 }
 }
 
+/// Filter cutoff of the selected COSM, 0..1, for the 3D background's cutoff slice: the cutoff
+/// parameter over 127. A COSM whose type has no cutoff gives 0.64, the background's default.
+pub(crate) fn bg_cutoff(state: &NativeUiState) -> f32 {
+    const NO_CUTOFF: f32 = 0.64;
+    let cosm = cosm_of(state, state.cosm_sel == CosmSel::Two);
+    filter_map(cosm.cosm_type).map_or(NO_CUTOFF, |map| {
+        f32::from(cosm.params[map.cutoff].clamp(0, 127)) / 127.0
+    })
+}
+
 /// Write one COSM parameter (`0x02 + 4 × index`) and return its `SysEx` bytes.
 pub(super) fn write_cosm_param(state: &mut NativeUiState, cosm2: bool, pidx: usize, v: i32) -> Vec<u8> {
     let z = state.active_zone;
@@ -435,6 +445,21 @@ mod tests {
         let tb = filter_map(16).expect("TB filter is a filter");
         assert_eq!((tb.cutoff, tb.reso), (0, 1));
         assert!(filter_map(1).is_none(), "overdrive is not a filter");
+    }
+
+    /// The background's cutoff is the selected COSM's cutoff over 127, and 0.64 for a COSM without one.
+    #[test]
+    fn bg_cutoff_follows_the_selected_cosm() {
+        let mut st = NativeUiState::default();
+        st.local.zones[0].cosm1.cosm_type = 10;
+        st.local.zones[0].cosm1.params[4] = 127;
+        st.local.zones[0].cosm2.cosm_type = 1;
+        assert!((bg_cutoff(&st) - 1.0).abs() < 1e-6, "cosm 1 cutoff");
+        st.cosm_sel = CosmSel::Two;
+        assert!((bg_cutoff(&st) - 0.64).abs() < 1e-6, "no cutoff");
+        st.cosm_sel = CosmSel::One;
+        st.local.zones[0].cosm1.params[4] = 0;
+        assert!(bg_cutoff(&st).abs() < 1e-6, "cutoff 0");
     }
 
     /// Resonance raises the low-pass peak: quality 8 at the cutoff is much larger than quality 0.6.

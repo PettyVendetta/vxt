@@ -373,8 +373,9 @@ pub fn frame(screen: Rect) -> (Rect, Rect, Rect) {
     (status, content, nav)
 }
 
-/// Draw the editor of the card the image is of inside `screen` (640 × 480).
-pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState) -> Vec<NativeAction> {
+/// Draw the editor of the card the image is of inside `screen` (640 × 480). The opaque backdrop is
+/// painted only when `backdrop` is set (see `native_ui::draw`).
+pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, backdrop: bool) -> Vec<NativeAction> {
     let mut actions = Vec::new();
     st.tick(&mut actions, Instant::now());
     if st.is_random_running() {
@@ -382,7 +383,9 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState) -> Vec<Native
     }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(screen));
     child.set_clip_rect(screen);
-    child.painter().rect_filled(screen, CornerRadius::ZERO, theme::VOID);
+    if backdrop {
+        child.painter().rect_filled(screen, CornerRadius::ZERO, theme::VOID);
+    }
     match st.model {
         Some(Model::Vc1) => vc1::draw(&mut child, screen, st, &mut actions),
         Some(Model::Vc2) => vc2::draw(&mut child, screen, st, &mut actions),

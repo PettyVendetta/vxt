@@ -293,6 +293,7 @@ mod tests {
             setup_tab: Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(std::sync::Arc::clone(&hub)),
             daw_sync: Mutex::new(String::new()),
+            bg3d: std::sync::atomic::AtomicBool::new(true),
             card: crate::state::CardField::new(std::sync::Arc::clone(&hub)),
             pc_card: crate::state::PcCardField::new(std::sync::Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(XT_SIZE.0, XT_SIZE.1),
