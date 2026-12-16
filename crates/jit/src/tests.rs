@@ -1985,26 +1985,26 @@ fn memory_bank_edges_match_interpreter() {
 
 #[test]
 fn ram_map_covers_whole_chunks_only() {
-    use crate::runtime::{RAM_MAP_LEN, ram_map};
+    use crate::runtime::{RAM_MAP_INVALID, RAM_MAP_LEN, ram_map};
     use sh4::RamRegion;
     // A 64 MiB bank at 0x0C000000 covers four whole chunks: the P0–P3 mirrors of chunks 12..=15.
     let mut block = vec![0u8; 1 << 20];
     let big = RamRegion { phys_base: 0x0C00_0000, len: 64 << 20, ptr: block.as_mut_ptr() };
     let map = ram_map(&[big, RamRegion::EMPTY]);
     assert_eq!(map.len(), RAM_MAP_LEN);
-    for (t, entry) in map.iter().enumerate().take(0xE0) {
+    for (t, &entry) in map.iter().enumerate().take(0xE0) {
         let chunk = t & 0x1F;
         let mapped = (12..16).contains(&chunk);
-        assert_eq!(!entry.is_null(), mapped, "entry {t:#x}");
+        assert_eq!(entry != RAM_MAP_INVALID, mapped, "entry {t:#x}");
     }
-    assert!(map[0xE0..].iter().all(|p| p.is_null()), "P4 is never RAM here");
-    // An 8 MiB bank at 0x08000000 covers no whole chunk: every entry is null.
+    assert!(map[0xE0..].iter().all(|&p| p == RAM_MAP_INVALID), "P4 is never RAM here");
+    // An 8 MiB bank at 0x08000000 covers no whole chunk: every entry is invalid.
     let small = RamRegion { phys_base: 0x0800_0000, len: 8 << 20, ptr: block.as_mut_ptr() };
-    assert!(ram_map(&[small, RamRegion::EMPTY]).iter().all(|p| p.is_null()));
-    // The host pointer of a chunk is the bank's pointer at that chunk's offset.
+    assert!(ram_map(&[small, RamRegion::EMPTY]).iter().all(|&p| p == RAM_MAP_INVALID));
+    // Adding `at` to the delta yields the bank's pointer at that chunk's offset.
     let at = 0x0E00_0000u32;
-    let host = ram_map(&[big, RamRegion::EMPTY])[(at >> 24) as usize];
-    assert_eq!(host, block.as_mut_ptr().wrapping_add(2 << 24));
+    let delta = ram_map(&[big, RamRegion::EMPTY])[(at >> 24) as usize];
+    assert_eq!(delta.wrapping_add(u64::from(at)) as *mut u8, block.as_mut_ptr().wrapping_add(2 << 24));
 }
 
 /// Run `program` for `steps` steps from its start, once on the interpreter and once through the

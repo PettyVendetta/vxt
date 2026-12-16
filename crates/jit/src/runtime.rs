@@ -19,7 +19,7 @@ use sh4::{Bus, Cpu, RamRegion};
 use crate::inline::HW_DN_FLUSH;
 use crate::{JitHost, RunOutcome, Start};
 
-/// Enable hardware flush-to-zero for subnormals (`FPCR.FZ` on aarch64, `MXCSR.FTZ|DAZ` on x86_64)
+/// Enable hardware flush-to-zero for subnormals (`FPCR.FZ` on aarch64, `MXCSR.FTZ|DAZ` on `x86_64`)
 /// while running `FPSCR.DN = 1` blocks. Returns the previous control register value to restore.
 #[cfg(target_arch = "aarch64")]
 #[inline]
@@ -94,7 +94,7 @@ pub struct HwDnGuard {
 }
 
 impl HwDnGuard {
-    /// Enable hardware subnormal flushing (`FPCR.FZ` on aarch64, `MXCSR.FTZ|DAZ` on x86_64) when
+    /// Enable hardware subnormal flushing (`FPCR.FZ` on aarch64, `MXCSR.FTZ|DAZ` on `x86_64`) when
     /// `dn` is true, restoring the previous control register on drop.
     #[must_use]
     #[inline]
@@ -225,20 +225,32 @@ pub const EXIT_CODE: u8 = 2;
 /// Exit reason bit: the step raised an exception.
 pub const EXIT_EXC: u8 = 4;
 
-/// A direct-linked successor: the compiled block at `pc` under `key`.
+/// A direct-linked successor: the compiled block at `pc` under `key`. Packed into 16 bytes
+/// (power-of-two stride `<< 4`, four entries per 64-byte cache line): `key_steps` holds `key` in
+/// bits 0..8 and `steps` in bits 8..32.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Link {
     /// Start PC of the block.
     pub pc: u32,
-    /// Key bits of the block (see [`crate::Key`]).
-    pub key: u32,
+    /// Low 8 bits: [`crate::Key`] bits; upper 24 bits: step count of the block.
+    pub key_steps: u32,
     /// Entry of the block, or zero for an empty slot.
     pub func: usize,
-    /// Steps of the block.
-    pub steps: u64,
-    /// Chain attempts that named this slot's PC (counted by compiled code and by the dispatcher).
-    pub hits: u64,
+}
+
+impl Link {
+    /// Pack `(key, steps)` into [`Link::key_steps`].
+    #[must_use]
+    pub const fn pack(key: u8, steps: u32) -> u32 {
+        (key as u32) | (steps << 8)
+    }
+
+    /// Unpack the key bits from [`Link::key_steps`].
+    #[must_use]
+    pub const fn key_bits(self) -> u8 {
+        self.key_steps as u8
+    }
 }
 
 /// The state shared between a run's compiled blocks and the host. Field offsets are used by the
@@ -251,9 +263,11 @@ pub struct BlockCtx {
     pub thunk: StepFn,
     /// The CPU the steps run on.
     pub cpu: *mut Cpu,
-    /// The direct-mapped link table (`crate::DIRECT_SLOTS` entries). Compiled code counts chain
-    /// attempts in it, so it is written through this pointer.
+    /// The direct-mapped link table (`crate::DIRECT_SLOTS` entries, 16 bytes each).
     pub links: *mut Link,
+    /// Parallel chain-attempt counters (`crate::DIRECT_SLOTS` entries), touched only when hot
+    /// region promotion is enabled.
+    pub link_hits: *mut u64,
     /// Cycles of the completed steps of this run.
     pub cycles: u64,
     /// Completed steps of this run.
@@ -268,10 +282,11 @@ pub struct BlockCtx {
     pub step_limit: u64,
     /// PC of the last completed step.
     pub last_pc: u32,
-    /// The RAM map of the run (see [`ram_map`]), owned by the cache and valid for the whole run:
-    /// host pointer of each 16 MiB chunk of the address space that is all RAM, indexed by
-    /// `addr >> 24`; null elsewhere. Inline loads and stores read it.
-    pub ram_map: *const [*mut u8; RAM_MAP_LEN],
+    /// The delta RAM map of the run (see [`ram_map`]), owned by the cache and valid for the whole
+    /// run: for each 16 MiB chunk covered by a RAM bank, `host_chunk_addr - (chunk << 24)` (bit
+    /// 63 clear, 8-byte aligned), or [`RAM_MAP_INVALID`] (bit 63 set) elsewhere. Adding
+    /// `u64::from(guest_addr)` directly yields the host pointer with bit 63 set iff non-RAM.
+    pub ram_map: *const [u64; RAM_MAP_LEN],
     /// The code-page bitmap (see `Bus::code_page_bits`), for inline stores.
     pub code_bits: *const u64,
     /// The loop-stop bitmap (`STOP_BYTES` bytes): bit `(pc >> 1) & (STOP_BITS - 1)` set means the
@@ -283,22 +298,26 @@ pub struct BlockCtx {
 /// Entries of [`BlockCtx::ram_map`]: one per 16 MiB of the 32-bit address space (`addr >> 24`).
 pub const RAM_MAP_LEN: usize = 256;
 
+/// Sentinel entry in [`BlockCtx::ram_map`] for chunks that are not whole RAM (bit 63 set).
+pub const RAM_MAP_INVALID: u64 = 1u64 << 63;
+
 /// Bits of the loop-stop bitmap (see [`BlockCtx::stops`]); a power of two.
 pub const STOP_BITS: usize = 1 << 16;
 
 /// Bytes of the loop-stop bitmap.
 pub const STOP_BYTES: usize = STOP_BITS / 8;
 
-/// The RAM map of the RAM banks: for every 16 MiB chunk of the physical space that a bank covers
-/// entirely, the host pointer of that chunk, at each address `addr >> 24` whose P0–P3 physical
-/// address (`addr & 0x1FFF_FFFF`) lies in it. The mirrors of a chunk (P0, P1, P2, P3) share its
-/// entry. P4 (0xE0000000 and up) and every chunk that no bank covers entirely are null, so a
-/// null entry sends the access to the helper, which is exact for every address.
+/// The delta RAM map of the RAM banks: for every 16 MiB chunk `t` of the 32-bit space (`t < 0xE0`)
+/// whose P0–P3 physical address (`(t & 0x1F) << 24`) is covered entirely by a RAM bank, stores
+/// `host_chunk_addr - (t << 24)` so that `map[addr >> 24] + u64::from(addr)` is the exact host
+/// pointer with bit 63 clear and low 3 bits equal to `addr & 7`. P4 (`0xE0..0xFF`), non-RAM
+/// chunks, or any chunk whose host address would underflow or is unaligned get [`RAM_MAP_INVALID`]
+/// (bit 63 set), sending accesses safely to the helper.
 #[must_use]
-pub fn ram_map(ram: &[RamRegion; 2]) -> [*mut u8; RAM_MAP_LEN] {
+pub fn ram_map(ram: &[RamRegion; 2]) -> [u64; RAM_MAP_LEN] {
     const CHUNK: u64 = 1 << 24;
     const P4: usize = 0xE0;
-    let mut map = [std::ptr::null_mut(); RAM_MAP_LEN];
+    let mut map = [RAM_MAP_INVALID; RAM_MAP_LEN];
     for region in ram.iter().filter(|r| r.len != 0) {
         let base = u64::from(region.phys_base);
         let end = base + u64::from(region.len);
@@ -308,9 +327,17 @@ pub fn ram_map(ram: &[RamRegion; 2]) -> [*mut u8; RAM_MAP_LEN] {
             if start < base || start + CHUNK > end {
                 continue;
             }
-            let host = region.ptr.wrapping_add((start - base) as usize);
+            let host = region.ptr.wrapping_add((start - base) as usize) as usize as u64;
+            if host & 7 != 0 {
+                continue;
+            }
             for t in (chunk as usize..P4).step_by(32) {
-                map[t] = host;
+                let vbase = (t as u64) << 24;
+                if let Some(delta) = host.checked_sub(vbase)
+                    && delta < (1u64 << 62)
+                {
+                    map[t] = delta;
+                }
             }
         }
     }
@@ -498,7 +525,7 @@ unsafe extern "C" fn step_thunk<H: JitHost>(env: *mut c_void, pc: u32) -> u32 {
 /// # Safety
 /// `ctx` must point at the [`BlockCtx`] that [`execute`] passed to a running block, and the
 /// block must be running inside that `execute` call.
-#[inline(always)]
+#[inline]
 unsafe fn step_from(ctx: *mut BlockCtx, pc: u32) -> u32 {
     // SAFETY: per the contract above, `ctx` is valid and not otherwise borrowed during the call.
     let (thunk, env) = unsafe { ((*ctx).thunk, (*ctx).env) };
@@ -544,7 +571,8 @@ pub fn execute<H: JitHost>(
     start: Start,
     chain: Chain,
     links: &mut [Link],
-    ram_map: *const [*mut u8; RAM_MAP_LEN],
+    link_hits: &mut [u64],
+    ram_map: *const [u64; RAM_MAP_LEN],
     stops: *const u8,
     hw_dn_scoped: bool,
 ) -> RunOutcome {
@@ -555,6 +583,7 @@ pub fn execute<H: JitHost>(
         thunk: step_thunk::<H>,
         cpu: cpu_ptr,
         links: links.as_mut_ptr(),
+        link_hits: link_hits.as_mut_ptr(),
         cycles: 0,
         steps: 0,
         cycle_limit: chain.cycle_limit,
@@ -565,7 +594,7 @@ pub fn execute<H: JitHost>(
         stops,
     };
     let dn = cpu.fpscr & sh4::cpu::fpscr::DN != 0;
-    let _dn_guard = if !hw_dn_scoped { Some(HwDnGuard::enter(dn)) } else { None };
+    let _dn_guard = if hw_dn_scoped { None } else { Some(HwDnGuard::enter(dn)) };
     let _dn_pause = HwDnPause::pause(hw_dn_scoped, dn);
     let mut env = Env {
         cpu: cpu_ptr,

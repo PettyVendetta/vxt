@@ -317,10 +317,12 @@ fn head0_has_backedge(region: &Region) -> bool {
     }
     let len = u0.steps.len();
     for (i, step) in u0.steps.iter().enumerate() {
-        if i + 1 < len && matches!(decode(step.raw), Op::Bt | Op::Bf) {
-            if branch_target(step.pc, step.raw, false) == u0.pc && u0.keys[i] == u0.key {
-                return true;
-            }
+        if i + 1 < len
+            && matches!(decode(step.raw), Op::Bt | Op::Bf)
+            && branch_target(step.pc, step.raw, false) == u0.pc
+            && u0.keys[i] == u0.key
+        {
+            return true;
         }
     }
     region.end_candidates(0).into_iter().any(|pc| region.target(pc, u0.end) == Some(0))
@@ -384,27 +386,18 @@ fn emit_region(
         counters,
         kinds: vec![SITE_UNIT; region.units.len()],
     };
-    let mut emitter = InlineEmitter {
+    let mut emitter = InlineEmitter::new(
         vars,
-        helper: helper_ref,
-        key: region.units[0].key,
+        helper_ref,
+        region.units[0].key,
         regs,
-        slow_call: None,
-        pending_cycles: 0,
-        pending_steps: 0,
-        meta: if needs_entry_meta { MetaState::InVars } else { MetaState::Unchanged },
-    };
+        if needs_entry_meta { MetaState::InVars } else { MetaState::Unchanged },
+    );
     for u in 0..region.units.len() {
         emit_unit(&mut b, ctx_ptr, &mut emitter, &mut cx, consts, u);
     }
 
-    if let Some(slow_call) = emitter.slow_call {
-        b.switch_to_block(slow_call);
-        let slow_pc = b.block_params(slow_call)[0];
-        b.ins().call(helper_ref, &[ctx_ptr, slow_pc]);
-        let zero = b.ins().iconst(types::I64, 0);
-        b.ins().return_(&[zero]);
-    }
+    emitter.finish_cold_exits(&mut b, ctx_ptr);
 
     b.seal_all_blocks();
     b.finalize(module.target_config());
@@ -435,9 +428,10 @@ fn emit_unit(
     let last = steps[len - 1];
     let loop_head = unit_loop_head(unit);
 
-    // Register facts (see `RegCache::is_unflushed`) do not carry into a unit, which region edges
-    // enter, nor into a native loop's first step, which the loop enters from its end as well.
+    // Register facts (see `RegCache::is_unflushed`) and intra-block address validation caches do
+    // not carry into a unit, which region edges enter, nor into a native loop's first step.
     em.regs.forget_all();
+    em.reset_addr_cache();
     let mut loop_blk: Option<Block> = None;
     for (i, step) in steps.iter().enumerate() {
         if loop_head == Some(i) {
@@ -451,12 +445,13 @@ fn emit_unit(
                 loop_blk = Some(blk);
             }
             em.regs.forget_all();
+            em.reset_addr_cache();
         }
         if i > 0 && cx.margin > 0 {
             // Exact timing: the step runs only when it ends strictly before the cycle limit;
             // otherwise the run leaves here, exactly as after step `i - 1`. Block timing has no
             // such check: the unit runs to its end.
-            emit_step_fits(b, ctx_ptr, em, consts, step_cycles(*step));
+            emit_step_fits(b, em, consts, step_cycles(*step));
         }
         let key = unit.keys[i];
         em.key = key;
@@ -466,7 +461,7 @@ fn emit_unit(
             // taken falls through.
             side_branch(b, ctx_ptr, em, cx, consts, *step, op, key);
         } else {
-            em.emit(b, ctx_ptr, *step, i + 1 == len);
+            em.emit(b, ctx_ptr, &steps[i..], &unit.keys[i..]);
         }
     }
 
@@ -526,22 +521,11 @@ fn emit_cycles_fit(b: &mut FunctionBuilder, cycles: Value, margin: u64, cycle_li
 /// Emit the exact-timing cycle check before a step that may take up to `cycles` cycles: when
 /// `cycles + the run's cycles >= cycle_limit`, take a cold exit that flushes and returns 0;
 /// otherwise continue in a new block, where the builder is left.
-fn emit_step_fits(b: &mut FunctionBuilder, ctx_ptr: Value, em: &InlineEmitter, k: Consts, cycles: u64) {
+fn emit_step_fits(b: &mut FunctionBuilder, em: &mut InlineEmitter, k: Consts, cycles: u64) {
     let run = b.use_var(em.vars.cycles);
     let end = b.ins().iadd_imm_u(run, (em.pending_cycles + cycles) as i64);
     let over = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, end, k.cycle_limit);
-    let exit_blk = b.create_block();
-    b.set_cold_block(exit_blk);
-    let go = b.create_block();
-    b.ins().brif(over, exit_blk, &[], go, &[]);
-
-    b.switch_to_block(exit_blk);
-    em.regs.flush(b);
-    let _ = em.store_state(b, ctx_ptr, true);
-    let zero = b.ins().iconst(types::I64, 0);
-    b.ins().return_(&[zero]);
-
-    b.switch_to_block(go);
+    em.emit_cap_branch(b, over);
 }
 
 /// A conditional branch (BT or BF) in the middle of a unit. Taken, the step's PC and run state are
@@ -720,10 +704,10 @@ fn emit_chain(
     b.switch_to_block(go);
     let key_v = b.ins().iconst(types::I32, i64::from(key.bits()));
     let links = b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, links)));
-    let link = if let Some(c) = const_pc {
+    let (slot_idx, link) = if let Some(c) = const_pc {
         let slot = (((c >> 1) ^ (c >> 13) ^ u32::from(key.bits())) as usize) & (DIRECT_SLOTS - 1);
         let offset = (slot * std::mem::size_of::<Link>()) as i64;
-        b.ins().iadd_imm_u(links, offset)
+        (None, b.ins().iadd_imm_u(links, offset))
     } else {
         // slot = ((pc >> 1) ^ (pc >> 13) ^ key) & (DIRECT_SLOTS - 1), the same slot as `direct_slot`
         let p1 = b.ins().ushr_imm_u(pc, 1);
@@ -731,25 +715,38 @@ fn emit_chain(
         let mix = b.ins().bxor(p1, p13);
         let mix = b.ins().bxor(mix, key_v);
         let slot = b.ins().band_imm_u(mix, (DIRECT_SLOTS - 1) as i64);
-        let slot = b.ins().uextend(types::I64, slot);
-        let stride = b.ins().iconst(types::I64, std::mem::size_of::<Link>() as i64);
-        let offset = b.ins().imul(slot, stride);
-        b.ins().iadd(links, offset)
+        let slot64 = b.ins().uextend(types::I64, slot);
+        debug_assert_eq!(std::mem::size_of::<Link>(), 16);
+        let offset = b.ins().ishl_imm_u(slot64, 4);
+        (Some(slot64), b.ins().iadd(links, offset))
     };
     if let Some(hot) = hot {
-        let hits_at = std::mem::offset_of!(Link, hits) as i32;
-        let hits = b.ins().load(types::I64, trusted, link, hits_at);
+        let hits_base = b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, link_hits)));
+        let hit_ptr = match (const_pc, slot_idx) {
+            (Some(c), _) => {
+                let slot = (((c >> 1) ^ (c >> 13) ^ u32::from(key.bits())) as usize) & (DIRECT_SLOTS - 1);
+                b.ins().iadd_imm_u(hits_base, (slot * 8) as i64)
+            }
+            (None, Some(slot64)) => {
+                let off = b.ins().ishl_imm_u(slot64, 3);
+                b.ins().iadd(hits_base, off)
+            }
+            _ => unreachable!(),
+        };
+        let hits = b.ins().load(types::I64, trusted, hit_ptr, 0);
         let hits = b.ins().iadd_imm_u(hits, 1);
-        b.ins().store(trusted, hits, link, hits_at);
+        b.ins().store(trusted, hits, hit_ptr, 0);
         let reached = b.ins().icmp_imm_u(IntCC::Equal, hits, hot as i64);
         let go_on = b.create_block();
         b.ins().brif(reached, no_chain, &[], go_on, &[]);
         b.switch_to_block(go_on);
     }
     let l_pc = b.ins().load(types::I32, trusted, link, std::mem::offset_of!(Link, pc) as i32);
-    let l_key = b.ins().load(types::I32, trusted, link, std::mem::offset_of!(Link, key) as i32);
+    let l_ks = b.ins().load(types::I32, trusted, link, std::mem::offset_of!(Link, key_steps) as i32);
     let l_func = b.ins().load(types::I64, trusted, link, std::mem::offset_of!(Link, func) as i32);
-    let l_steps = b.ins().load(types::I64, trusted, link, std::mem::offset_of!(Link, steps) as i32);
+    let l_key = b.ins().band_imm_u(l_ks, 0xFF);
+    let l_steps32 = b.ins().ushr_imm_u(l_ks, 8);
+    let l_steps = b.ins().uextend(types::I64, l_steps32);
     // Same block as the CPU asks for, linked, and within both budgets.
     let same_pc = b.ins().icmp(IntCC::Equal, l_pc, pc);
     let same_key = b.ins().icmp(IntCC::Equal, l_key, key_v);

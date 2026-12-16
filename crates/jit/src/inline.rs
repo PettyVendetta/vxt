@@ -19,7 +19,7 @@
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee32;
-use cranelift_codegen::ir::{Block, FuncRef, InstBuilder, MemFlagsData, Type, Value, types};
+use cranelift_codegen::ir::{Block, BlockArg, FuncRef, InstBuilder, MemFlagsData, Type, Value, types};
 use cranelift_frontend::{FunctionBuilder, Variable};
 use sh4::cpu::jit_layout as cpu_off;
 use sh4::decode::{Op, d4, decode, m, n, s8imm, s12, u8imm};
@@ -29,7 +29,7 @@ use crate::Key;
 use crate::discover::StepInfo;
 use crate::footprint::Footprint;
 use crate::regcache::{Consts, Reg, RegCache};
-use crate::runtime::BlockCtx;
+use crate::runtime::{BlockCtx, RAM_MAP_INVALID};
 
 /// What the block key lets the inline code assume about the CPU.
 #[derive(Clone, Copy, Debug)]
@@ -348,13 +348,54 @@ impl Vars {
     }
 }
 
-/// A memory access of an inline step: the guest address and whether it is a store.
+/// A memory access of an inline step: how its guest address is formed and whether it is a store.
 #[derive(Clone, Copy)]
 struct Access {
-    addr: Value,
+    /// Guest address representation.
+    kind: AddrKind,
     write: bool,
     /// Bytes accessed: 1, 2 or 4, or 8 for the FMOV family with FPSCR.SZ = 1 (two longwords).
     width: u8,
+}
+
+#[derive(Clone, Copy)]
+enum AddrKind {
+    /// Compile-time constant guest address (e.g. `MovLPc`, `MovWPc`, `Mova` + `@r0`).
+    Const(u32),
+    /// Base register `r[reg]` plus signed constant byte offset `disp` (from `r[reg]`'s current
+    /// value, before `base_delta`).
+    Affine { reg: usize, disp: i32 },
+    /// Arbitrary runtime address (e.g. `@(r0, rm)` with non-constant `r0`, or GBR-relative).
+    Dynamic(Value),
+}
+
+/// Intra-block validated host base pointer for one guest general register `r[i]`, relative to the
+/// value `origin` that `r[i]` held when validated (`r[i]_now == origin + base_delta[i]`).
+#[derive(Clone, Copy)]
+struct ValidatedBase {
+    /// Host address corresponding to `origin` (`base_delta == 0`).
+    host_origin: Value,
+    /// Alignment (1, 2, 4, or 8) verified for `origin + min_off`.
+    align: u8,
+    /// Verified same-chunk byte range `[min_off ..= max_end]` relative to `origin`.
+    min_off: i32,
+    max_end: i32,
+    /// Whether `code_bits` has been verified clean over `[min_w_off ..= max_w_end]`.
+    code_checked: bool,
+    min_w_off: i32,
+    max_w_end: i32,
+}
+
+/// Forward pre-scan summary for a base register over upcoming straight-line steps.
+#[derive(Clone, Copy)]
+struct BaseScan {
+    count: u32,
+    min_off: i32,
+    max_end: i32,
+    max_align: u8,
+    has_write: bool,
+    min_w_off: i32,
+    max_w_end: i32,
 }
 
 /// Emits the inline code for the steps of one block; the helper handles the rest.
@@ -367,18 +408,230 @@ pub struct InlineEmitter {
     pub key: Key,
     /// The cached guest registers (see [`RegCache`]).
     pub regs: RegCache,
-    /// Shared cold tail block `(pc: I32)` that invokes `helper(ctx, pc)` and returns 0. Created
-    /// lazily on the first inline memory slow path so pure-ALU blocks stay leaf functions.
-    pub slow_call: Option<Block>,
+    /// Shared cold exit block `(cycles, steps, pc, last_pc, cur_pc, in_slot)` for exact-timing
+    /// cycle-limit exits. Flushes dirty registers and stores run state once per function.
+    cap_exit: Option<Block>,
+    /// Shared cold exit block for exact-timing cycle-limit exits when memory already holds the
+    /// current run state (`MetaState::Unchanged`).
+    cap_exit_unchanged: Option<Block>,
+    /// Shared cold tail block `(cycles, steps, pc, last_pc, cur_pc, in_slot, step_pc)` for memory
+    /// slow paths. Flushes dirty registers, stores state, invokes `helper(ctx, step_pc)` and
+    /// returns 0. Created lazily so pure-ALU blocks stay leaf functions.
+    slow_exit: Option<Block>,
+    /// Shared cold tail block `(step_pc)` for memory slow paths when memory already holds the
+    /// current run state (`MetaState::Unchanged`).
+    slow_exit_unchanged: Option<Block>,
     /// Deferred cycle delta since `vars.cycles`.
     pub pending_cycles: u64,
     /// Deferred step delta since `vars.steps`.
     pub pending_steps: u64,
     /// Where `pc`, `last_pc`, `cur_pc` and `in_slot` currently live.
     pub meta: MetaState,
+    /// Known compile-time constant values of `r0..r15` within the current straight-line segment.
+    const_r: [Option<u32>; 16],
+    /// Validated host base pointers for `r0..r15` within the current straight-line segment.
+    valid_base: [Option<ValidatedBase>; 16],
+    /// Current affine offset `r[i] - origin` for each register with `valid_base[i].is_some()`.
+    base_delta: [i32; 16],
+    /// Validated constant RAM chunk deltas `(chunk_idx, delta_val)` in the current straight-line
+    /// segment (eliminates repeated `ram_map` loads on PC-relative constant pool sequences).
+    valid_const_chunks: Vec<(u8, Value)>,
 }
 
 impl InlineEmitter {
+    /// Construct a new emitter for one compiled function.
+    pub fn new(vars: Vars, helper: FuncRef, key: Key, regs: RegCache, meta: MetaState) -> Self {
+        Self {
+            vars,
+            helper,
+            key,
+            regs,
+            cap_exit: None,
+            cap_exit_unchanged: None,
+            slow_exit: None,
+            slow_exit_unchanged: None,
+            pending_cycles: 0,
+            pending_steps: 0,
+            meta,
+            const_r: [None; 16],
+            valid_base: [None; 16],
+            base_delta: [0; 16],
+            valid_const_chunks: Vec::new(),
+        }
+    }
+
+    /// Clear all intra-block constant-register and validated-base caches (at unit/loop heads and
+    /// after helper calls).
+    pub fn reset_addr_cache(&mut self) {
+        self.const_r = [None; 16];
+        self.valid_base = [None; 16];
+        self.base_delta = [0; 16];
+        self.valid_const_chunks.clear();
+    }
+
+    fn invalidate_reg(&mut self, i: usize) {
+        self.const_r[i] = None;
+        self.valid_base[i] = None;
+        self.base_delta[i] = 0;
+    }
+
+    fn advance_reg(&mut self, i: usize, delta: i32) {
+        self.const_r[i] = self.const_r[i].map(|v| v.wrapping_add(delta as u32));
+        if self.valid_base[i].is_some() {
+            if let Some(next) = self.base_delta[i].checked_add(delta) {
+                self.base_delta[i] = next;
+            } else {
+                self.valid_base[i] = None;
+                self.base_delta[i] = 0;
+            }
+        }
+    }
+
+    /// Update `const_r`, `valid_base`, and `base_delta` after emitting `effect(op, raw, pc)`.
+    #[allow(clippy::too_many_lines, reason = "one arm per SH-4 opcode family")]
+    fn update_tracking(&mut self, op: Op, raw: u16, pc: u32, mode: Mode) {
+        let (ni, mi) = (n(raw), m(raw));
+        match op {
+            Op::Nop
+            | Op::Tst
+            | Op::CmpEq
+            | Op::CmpEqI
+            | Op::CmpHi
+            | Op::CmpGe
+            | Op::CmpGt
+            | Op::CmpPz
+            | Op::CmpPl
+            | Op::Fadd
+            | Op::Fsub
+            | Op::Fmul
+            | Op::Fdiv
+            | Op::Fmac
+            | Op::FcmpEq
+            | Op::FcmpGt
+            | Op::Fabs
+            | Op::Fneg
+            | Op::Fldi0
+            | Op::Fldi1
+            | Op::Flds
+            | Op::Fsts
+            | Op::Float
+            | Op::Ftrc
+            | Op::LdsFpul
+            | Op::LdsFpscr
+            | Op::Frchg
+            | Op::Fschg
+            | Op::Fmov
+            | Op::FmovLoad
+            | Op::FmovLoadR0
+            | Op::FmovStore
+            | Op::FmovStoreR0
+            | Op::MovBStore
+            | Op::MovWStore
+            | Op::MovLStore
+            | Op::MovBStoreDisp
+            | Op::MovWStoreDisp
+            | Op::MovLStoreDisp
+            | Op::MovBStoreR0
+            | Op::MovWStoreR0
+            | Op::MovLStoreR0
+            | Op::MovBStoreGbr
+            | Op::MovWStoreGbr
+            | Op::MovLStoreGbr => {}
+            Op::MovI => {
+                self.const_r[ni] = Some(s8imm(raw));
+                self.valid_base[ni] = None;
+                self.base_delta[ni] = 0;
+            }
+            Op::Mova => {
+                let a = (pc & !3).wrapping_add(4).wrapping_add(u8imm(raw) * 4);
+                self.const_r[0] = Some(a);
+                self.valid_base[0] = None;
+                self.base_delta[0] = 0;
+            }
+            Op::AddI => {
+                self.advance_reg(ni, s8imm(raw) as i32);
+            }
+            Op::MovRR => {
+                self.const_r[ni] = self.const_r[mi];
+                self.valid_base[ni] = self.valid_base[mi];
+                self.base_delta[ni] = self.base_delta[mi];
+            }
+            Op::ExtuB => {
+                self.const_r[ni] = self.const_r[mi].map(|v| v & 0xFF);
+                self.valid_base[ni] = None;
+                self.base_delta[ni] = 0;
+            }
+            Op::ExtuW => {
+                self.const_r[ni] = self.const_r[mi].map(|v| v & 0xFFFF);
+                self.valid_base[ni] = None;
+                self.base_delta[ni] = 0;
+            }
+            Op::ExtsB => {
+                self.const_r[ni] = self.const_r[mi].map(|v| (v as i8) as i32 as u32);
+                self.valid_base[ni] = None;
+                self.base_delta[ni] = 0;
+            }
+            Op::ExtsW => {
+                self.const_r[ni] = self.const_r[mi].map(|v| (v as i16) as i32 as u32);
+                self.valid_base[ni] = None;
+                self.base_delta[ni] = 0;
+            }
+            Op::MovBPop | Op::MovWPop | Op::MovLPop => {
+                let w = i32::from(mem_width(op));
+                if ni == mi {
+                    self.invalidate_reg(ni);
+                } else {
+                    self.invalidate_reg(ni);
+                    self.advance_reg(mi, w);
+                }
+            }
+            Op::FmovPop => {
+                let w = if mode.fmov_pairs { 8 } else { 4 };
+                self.advance_reg(mi, w);
+            }
+            Op::MovBPush | Op::MovWPush | Op::MovLPush | Op::StsLPr | Op::FmovPush => {
+                let w = if mode.fmov_pairs && is_fpu_mem(op) { 8 } else { i32::from(mem_width(op)) };
+                self.advance_reg(ni, -w);
+            }
+            Op::LdsLPr
+            | Op::LdsLMach
+            | Op::LdsLMacl
+            | Op::LdcLGbr
+            | Op::LdsLFpul
+            | Op::LdsLFpscr
+            | Op::LdcLSsr
+            | Op::LdcLSpc
+            | Op::LdcLVbr
+            | Op::LdcLDbr => {
+                self.advance_reg(ni, 4);
+            }
+            Op::StsLMach
+            | Op::StsLMacl
+            | Op::StcLGbr
+            | Op::StcLSsr
+            | Op::StcLSpc
+            | Op::StcLVbr
+            | Op::StcLDbr
+            | Op::StcLSgr
+            | Op::StsLFpul
+            | Op::StsLFpscr => {
+                self.advance_reg(ni, -4);
+            }
+            Op::AndI
+            | Op::OrI
+            | Op::XorI
+            | Op::MovBLoadDisp
+            | Op::MovWLoadDisp
+            | Op::MovBLoadGbr
+            | Op::MovWLoadGbr
+            | Op::MovLLoadGbr => {
+                self.invalidate_reg(0);
+            }
+            _ => {
+                self.invalidate_reg(ni);
+            }
+        }
+    }
     /// Current run cycles (`vars.cycles + pending_cycles`).
     pub fn current_cycles(&self, b: &mut FunctionBuilder) -> Value {
         let c = b.use_var(self.vars.cycles);
@@ -506,36 +759,268 @@ impl InlineEmitter {
         }
     }
 
-    /// Get or create the shared cold tail block `(pc: I32)` for memory slow paths.
-    fn slow_call_block(&mut self, b: &mut FunctionBuilder) -> Block {
-        if let Some(blk) = self.slow_call {
+    /// Collect the six run-state values `(cycles, steps, pc, last_pc, cur_pc, in_slot)` for a
+    /// shared cold exit when `self.meta != MetaState::Unchanged`.
+    fn state_args(&self, b: &mut FunctionBuilder) -> [BlockArg; 6] {
+        let cycles = self.current_cycles(b);
+        let steps = self.current_steps(b);
+        let (_, pc) = self.current_pc(b);
+        let (last_pc, cur_pc, in_slot) = match self.meta {
+            MetaState::Known { cur_pc, in_slot, last_pc, .. } => (
+                b.ins().iconst(types::I32, i64::from(last_pc)),
+                b.ins().iconst(types::I32, i64::from(cur_pc)),
+                b.ins().iconst(types::I8, i64::from(in_slot)),
+            ),
+            MetaState::InVars => (
+                b.use_var(self.vars.last_pc),
+                b.use_var(self.vars.cur_pc),
+                b.use_var(self.vars.in_slot),
+            ),
+            MetaState::Unchanged => unreachable!("state_args called with MetaState::Unchanged"),
+        };
+        [cycles.into(), steps.into(), pc.into(), last_pc.into(), cur_pc.into(), in_slot.into()]
+    }
+
+    /// Get or create the shared cold exit block for exact-timing cycle-limit exits.
+    fn cap_exit_block(&mut self, b: &mut FunctionBuilder) -> Block {
+        if let Some(blk) = self.cap_exit {
+            return blk;
+        }
+        let blk = b.create_block();
+        for ty in [types::I64, types::I64, types::I32, types::I32, types::I32, types::I8] {
+            b.append_block_param(blk, ty);
+        }
+        b.set_cold_block(blk);
+        self.cap_exit = Some(blk);
+        blk
+    }
+
+    /// Get or create the shared cold exit block for exact-timing exits with unchanged state.
+    fn cap_exit_unchanged_block(&mut self, b: &mut FunctionBuilder) -> Block {
+        if let Some(blk) = self.cap_exit_unchanged {
+            return blk;
+        }
+        let blk = b.create_block();
+        b.set_cold_block(blk);
+        self.cap_exit_unchanged = Some(blk);
+        blk
+    }
+
+    /// Get or create the shared cold tail block for memory slow paths with updated run state.
+    fn slow_exit_block(&mut self, b: &mut FunctionBuilder) -> Block {
+        if let Some(blk) = self.slow_exit {
+            return blk;
+        }
+        let blk = b.create_block();
+        for ty in [types::I64, types::I64, types::I32, types::I32, types::I32, types::I8, types::I32] {
+            b.append_block_param(blk, ty);
+        }
+        b.set_cold_block(blk);
+        self.slow_exit = Some(blk);
+        blk
+    }
+
+    /// Get or create the shared cold tail block `(step_pc: I32)` for memory slow paths with
+    /// unchanged run state.
+    fn slow_exit_unchanged_block(&mut self, b: &mut FunctionBuilder) -> Block {
+        if let Some(blk) = self.slow_exit_unchanged {
             return blk;
         }
         let blk = b.create_block();
         b.append_block_param(blk, types::I32);
         b.set_cold_block(blk);
-        self.slow_call = Some(blk);
+        self.slow_exit_unchanged = Some(blk);
         blk
     }
 
-    /// Emit the body of a cold memory slow path: flush all dirty registers, write the pre-step
-    /// run state to memory, and jump to the shared `slow_call(step_pc)` tail (which runs
-    /// `jit_step` and returns 0 without rejoining the hot path).
-    fn emit_slow_tail(&mut self, b: &mut FunctionBuilder, ctx: Value, slow: Block, step_pc: u32) {
-        let slow_call = self.slow_call_block(b);
+    /// Emit a branch to the shared exact-timing cycle-limit exit when `over` is true, leaving the
+    /// builder in the continuation block.
+    pub fn emit_cap_branch(&mut self, b: &mut FunctionBuilder, over: Value) {
+        let go = b.create_block();
+        if self.meta == MetaState::Unchanged && self.pending_cycles == 0 && self.pending_steps == 0 {
+            let bail = self.cap_exit_unchanged_block(b);
+            b.ins().brif(over, bail, &[], go, &[]);
+        } else {
+            let stub = b.create_block();
+            b.set_cold_block(stub);
+            b.ins().brif(over, stub, &[], go, &[]);
+            b.switch_to_block(stub);
+            let bail = self.cap_exit_block(b);
+            let args = self.state_args(b);
+            b.ins().jump(bail, &args);
+        }
+        b.switch_to_block(go);
+    }
+
+    /// Emit the body of a cold memory slow path: jump to the shared cold tail block (which flushes
+    /// dirty registers, writes pre-step run state, runs `jit_step`, and returns 0 without rejoining
+    /// the hot path).
+    fn emit_slow_tail(&mut self, b: &mut FunctionBuilder, _ctx: Value, slow: Block, step_pc: u32) {
         let cur = b.current_block().expect("hot block active");
         b.switch_to_block(slow);
-        self.regs.flush(b);
-        let _ = self.store_state(b, ctx, true);
         let pc_val = b.ins().iconst(types::I32, i64::from(step_pc));
-        b.ins().jump(slow_call, &[pc_val.into()]);
+        if self.meta == MetaState::Unchanged && self.pending_cycles == 0 && self.pending_steps == 0 {
+            let bail = self.slow_exit_unchanged_block(b);
+            b.ins().jump(bail, &[pc_val.into()]);
+        } else {
+            let bail = self.slow_exit_block(b);
+            let s = self.state_args(b);
+            b.ins().jump(bail, &[s[0], s[1], s[2], s[3], s[4], s[5], pc_val.into()]);
+        }
         b.switch_to_block(cur);
     }
 
-    /// Emit one step. Inline steps never exit on their fast path (a failed memory check takes a
-    /// non-rejoining cold tail exit); non-inline helper steps branch to a cold exit block if
-    /// `jit_step` signals exit.
-    pub fn emit(&mut self, b: &mut FunctionBuilder, ctx: Value, step: StepInfo, is_last: bool) {
+    /// Emit all lazily created shared cold exit blocks at the end of the function.
+    pub fn finish_cold_exits(&self, b: &mut FunctionBuilder, ctx: Value) {
+        let trusted = MemFlagsData::trusted();
+        let cpu = self.regs.k.cpu;
+        let store_params = |b: &mut FunctionBuilder, blk: Block| {
+            let p = b.block_params(blk);
+            let (cycles, steps, pc, last_pc, cur_pc, in_slot) = (p[0], p[1], p[2], p[3], p[4], p[5]);
+            b.ins().store(trusted, cycles, ctx, off::CTX_CYCLES);
+            b.ins().store(trusted, steps, ctx, off::CTX_STEPS);
+            b.ins().store(trusted, last_pc, ctx, off::CTX_LAST_PC);
+            b.ins().store(trusted, pc, cpu, cpu_off::PC as i32);
+            b.ins().store(trusted, cur_pc, cpu, cpu_off::CUR_PC as i32);
+            b.ins().store(trusted, in_slot, cpu, cpu_off::IN_SLOT as i32);
+        };
+        if let Some(blk) = self.cap_exit_unchanged {
+            b.switch_to_block(blk);
+            self.regs.flush(b);
+            let zero = b.ins().iconst(types::I64, 0);
+            b.ins().return_(&[zero]);
+        }
+        if let Some(blk) = self.cap_exit {
+            b.switch_to_block(blk);
+            self.regs.flush(b);
+            store_params(b, blk);
+            let zero = b.ins().iconst(types::I64, 0);
+            b.ins().return_(&[zero]);
+        }
+        if let Some(blk) = self.slow_exit_unchanged {
+            b.switch_to_block(blk);
+            self.regs.flush(b);
+            let step_pc = b.block_params(blk)[0];
+            b.ins().call(self.helper, &[ctx, step_pc]);
+            let zero = b.ins().iconst(types::I64, 0);
+            b.ins().return_(&[zero]);
+        }
+        if let Some(blk) = self.slow_exit {
+            b.switch_to_block(blk);
+            self.regs.flush(b);
+            store_params(b, blk);
+            let step_pc = b.block_params(blk)[6];
+            b.ins().call(self.helper, &[ctx, step_pc]);
+            let zero = b.ins().iconst(types::I64, 0);
+            b.ins().return_(&[zero]);
+        }
+    }
+
+    /// Validate `access` and return its host pointer, reusing cached constant chunks or validated
+    /// base registers when possible (and hoisting multi-access base checks using `tail_steps`).
+    fn resolve_access(
+        &mut self,
+        b: &mut FunctionBuilder,
+        ctx: Value,
+        access: Access,
+        step_pc: u32,
+        tail_steps: &[StepInfo],
+        tail_keys: &[Key],
+    ) -> Value {
+        match access.kind {
+            AddrKind::Const(addr) => {
+                // Check alignment at compile time.
+                if addr & (u32::from(access.width) - 1) != 0 {
+                    let slow = b.create_block();
+                    b.set_cold_block(slow);
+                    b.ins().jump(slow, &[]);
+                    let dead = b.create_block();
+                    b.switch_to_block(dead);
+                    self.emit_slow_tail(b, ctx, slow, step_pc);
+                    return b.ins().iconst(types::I64, 0);
+                }
+                let chunk = (addr >> 24) as u8;
+                let delta = if let Some(&(_, d)) = self.valid_const_chunks.iter().find(|&&(c, _)| c == chunk) {
+                    d
+                } else {
+                    let slow = b.create_block();
+                    b.set_cold_block(slow);
+                    let d = b.ins().load(types::I64, MemFlagsData::trusted(), self.regs.k.ram_map, i32::from(chunk) * 8);
+                    let invalid = b.ins().icmp_imm_s(IntCC::SignedLessThan, d, 0);
+                    let ok = b.create_block();
+                    b.ins().brif(invalid, slow, &[], ok, &[]);
+                    b.switch_to_block(ok);
+                    self.emit_slow_tail(b, ctx, slow, step_pc);
+                    self.valid_const_chunks.push((chunk, d));
+                    d
+                };
+                if access.write {
+                    let slow = b.create_block();
+                    b.set_cold_block(slow);
+                    check_code_page_const(b, self.regs.k, addr, slow);
+                    self.emit_slow_tail(b, ctx, slow, step_pc);
+                }
+                b.ins().iadd_imm_u(delta, i64::from(addr))
+            }
+            AddrKind::Affine { reg: base_r, disp } => {
+                // Fast path: reuse an already-validated base pointer for `base_r`.
+                if let Some(vb) = self.valid_base[base_r]
+                    && let Some(off) = self.base_delta[base_r].checked_add(disp)
+                {
+                    let end = off.saturating_add(i32::from(access.width) - 1);
+                    let in_chunk = off >= vb.min_off && end <= vb.max_end;
+                    let aligned = vb.align >= access.width
+                        && ((off - vb.min_off) & (i32::from(access.width) - 1)) == 0;
+                    let code_ok = !access.write || (vb.code_checked && off >= vb.min_w_off && end <= vb.max_w_end);
+                    if in_chunk && aligned && code_ok {
+                        return if off == 0 {
+                            vb.host_origin
+                        } else {
+                            b.ins().iadd_imm_u(vb.host_origin, i64::from(off))
+                        };
+                    }
+                }
+                // Check if upcoming steps reuse `base_r` affinely; if so, validate the whole range once.
+                let scan = scan_base_uses(base_r, disp, access.width, access.write, self.const_r, tail_steps, tail_keys);
+                if scan.count >= 2 {
+                    let origin = reg(b, &mut self.regs, base_r);
+                    let slow = b.create_block();
+                    b.set_cold_block(slow);
+                    let (host_origin, vb) = check_ram_range(b, self.regs.k, origin, scan, slow);
+                    self.emit_slow_tail(b, ctx, slow, step_pc);
+                    self.valid_base[base_r] = Some(vb);
+                    self.base_delta[base_r] = 0;
+                    return if disp == 0 {
+                        host_origin
+                    } else {
+                        b.ins().iadd_imm_u(host_origin, i64::from(disp))
+                    };
+                }
+                // Single access to `base_r`: emit fast combined delta + align (+ code_bits) check.
+                let base_val = reg(b, &mut self.regs, base_r);
+                let addr = if disp == 0 { base_val } else { b.ins().iadd_imm_u(base_val, i64::from(disp)) };
+                let slow = b.create_block();
+                b.set_cold_block(slow);
+                let ptr = check_ram_fast(b, self.regs.k, addr, access.width, access.write, slow);
+                self.emit_slow_tail(b, ctx, slow, step_pc);
+                ptr
+            }
+            AddrKind::Dynamic(addr) => {
+                let slow = b.create_block();
+                b.set_cold_block(slow);
+                let ptr = check_ram_fast(b, self.regs.k, addr, access.width, access.write, slow);
+                self.emit_slow_tail(b, ctx, slow, step_pc);
+                ptr
+            }
+        }
+    }
+
+    /// Emit one step (the first step of `tail_steps`, with corresponding keys `tail_keys`). Inline
+    /// steps never exit on their fast path (a failed memory check takes a non-rejoining cold tail
+    /// exit); non-inline helper steps branch to a cold exit block if `jit_step` signals exit.
+    pub fn emit(&mut self, b: &mut FunctionBuilder, ctx: Value, tail_steps: &[StepInfo], tail_keys: &[Key]) {
+        let step = tail_steps[0];
+        let is_last = tail_steps.len() == 1;
         let mode = Mode::of(self.key);
         let fp = Footprint::of_step(step, self.key);
         let Some(plan) = plan(step, self.key) else {
@@ -545,15 +1030,10 @@ impl InlineEmitter {
         let next_pc = step.pc.wrapping_add(2);
         match plan {
             Plan::Simple(op) => {
-                let access = mem_access(b, &mut self.regs, op, step.pc, step.raw, mode);
-                let ptr = access.map(|acc| {
-                    let slow = b.create_block();
-                    b.set_cold_block(slow);
-                    let ptr = check_ram(b, self.regs.k, acc, slow);
-                    self.emit_slow_tail(b, ctx, slow, step.pc);
-                    ptr
-                });
+                let access = mem_access(b, &mut self.regs, &self.const_r, op, step.pc, step.raw, mode);
+                let ptr = access.map(|acc| self.resolve_access(b, ctx, acc, step.pc, tail_steps, tail_keys));
                 effect(b, &mut self.regs, op, step.raw, step.pc, ptr, mode);
+                self.update_tracking(op, step.raw, step.pc, mode);
                 self.pending_cycles += 1;
                 self.pending_steps += 1;
                 self.meta = MetaState::Known {
@@ -586,14 +1066,8 @@ impl InlineEmitter {
             Plan::Branch { op, slot: Some(slot) } => {
                 // Unconditional delayed branch. Its target is read before the slot runs.
                 let slot_pc = next_pc;
-                let slot_access = mem_access(b, &mut self.regs, slot, slot_pc, step.slot, mode);
-                let ptr = slot_access.map(|acc| {
-                    let slow = b.create_block();
-                    b.set_cold_block(slow);
-                    let ptr = check_ram(b, self.regs.k, acc, slow);
-                    self.emit_slow_tail(b, ctx, slow, step.pc);
-                    ptr
-                });
+                let slot_access = mem_access(b, &mut self.regs, &self.const_r, slot, slot_pc, step.slot, mode);
+                let ptr = slot_access.map(|acc| self.resolve_access(b, ctx, acc, step.pc, &tail_steps[..1], &tail_keys[..1]));
                 let const_target = match op {
                     Op::Bra | Op::Bsr => Some(branch_target(step.pc, step.raw, true)),
                     _ => None,
@@ -608,6 +1082,7 @@ impl InlineEmitter {
                     self.regs.set(b, Reg::PR, link);
                 }
                 effect(b, &mut self.regs, slot, step.slot, slot_pc, ptr, mode);
+                self.update_tracking(slot, step.slot, slot_pc, mode);
                 self.pending_cycles += 2;
                 self.pending_steps += 1;
                 let next_pc = match (const_target, target) {
@@ -661,6 +1136,7 @@ impl InlineEmitter {
         }
         self.regs.reload_regs(b, fp.write);
         self.regs.forget(fp.write);
+        self.reset_addr_cache();
     }
 
     /// BT/S and BF/S: when taken, the branch and its slot run in this step (2 cycles); when not
@@ -678,25 +1154,18 @@ impl InlineEmitter {
         let before_unflushed = self.regs.unflushed_mask();
         let saved_cyc = self.pending_cycles;
         let saved_stp = self.pending_steps;
-        let saved_meta = self.meta;
 
         b.switch_to_block(taken);
         let slot_pc = step.pc.wrapping_add(2);
-        let access = mem_access(b, &mut self.regs, slot, slot_pc, step.slot, mode);
-        let ptr = access.map(|acc| {
-            let slow = b.create_block();
-            b.set_cold_block(slow);
-            let ptr = check_ram(b, self.regs.k, acc, slow);
-            self.emit_slow_tail(b, ctx, slow, step.pc);
-            ptr
-        });
+        let access = mem_access(b, &mut self.regs, &self.const_r, slot, slot_pc, step.slot, mode);
+        let ptr = access.map(|acc| self.resolve_access(b, ctx, acc, step.pc, &[step], &[self.key]));
         effect(b, &mut self.regs, slot, step.slot, slot_pc, ptr, mode);
         let cyc = b.use_var(self.vars.cycles);
         let cyc = b.ins().iadd_imm_u(cyc, (saved_cyc + 2) as i64);
         b.def_var(self.vars.cycles, cyc);
-        let stp = b.use_var(self.vars.steps);
-        let stp = b.ins().iadd_imm_u(stp, (saved_stp + 1) as i64);
-        b.def_var(self.vars.steps, stp);
+        let count = b.use_var(self.vars.steps);
+        let count = b.ins().iadd_imm_u(count, (saved_stp + 1) as i64);
+        b.def_var(self.vars.steps, count);
         let target = b.ins().iconst(types::I32, i64::from(branch_target(step.pc, step.raw, false)));
         b.def_var(self.vars.pc, target);
         let cur = b.ins().iconst(types::I32, i64::from(slot_pc));
@@ -710,13 +1179,12 @@ impl InlineEmitter {
 
         b.switch_to_block(not_taken);
         self.regs.set_unflushed_mask(before_unflushed);
-        let _ = saved_meta;
         let cyc = b.use_var(self.vars.cycles);
         let cyc = b.ins().iadd_imm_u(cyc, (saved_cyc + 1) as i64);
         b.def_var(self.vars.cycles, cyc);
-        let stp = b.use_var(self.vars.steps);
-        let stp = b.ins().iadd_imm_u(stp, (saved_stp + 1) as i64);
-        b.def_var(self.vars.steps, stp);
+        let count = b.use_var(self.vars.steps);
+        let count = b.ins().iadd_imm_u(count, (saved_stp + 1) as i64);
+        b.def_var(self.vars.steps, count);
         let next = b.ins().iconst(types::I32, i64::from(slot_pc));
         b.def_var(self.vars.pc, next);
         let cur = b.ins().iconst(types::I32, i64::from(step.pc));
@@ -732,6 +1200,7 @@ impl InlineEmitter {
         self.pending_cycles = 0;
         self.pending_steps = 0;
         self.meta = MetaState::InVars;
+        self.reset_addr_cache();
     }
 }
 
@@ -833,56 +1302,440 @@ fn sys_field(op: Op) -> i32 {
     }) as i32
 }
 
-/// Memory access of an instruction, if it has one; its address from the registers and the FPU
-/// bank as they are before the instruction. `pc` is the instruction's own PC (PC-relative forms).
+/// Classify a memory instruction statically (without emitting IR) into `(base_reg, disp, width, write)`
+/// when it is affine in a general register, or `None` if not affine (PC-relative, GBR, or dynamic R0).
+fn classify_affine(op: Op, raw: u16, mode: Mode, const_r: &[Option<u32>; 16]) -> Option<(usize, i32, u8, bool)> {
+    let (ni, mi) = (n(raw), m(raw));
+    let width = if mode.fmov_pairs && is_fpu_mem(op) { 8 } else { mem_width(op) };
+    let disp = d4(raw).cast_signed() * i32::from(width);
+    match op {
+        Op::MovLLoad | Op::MovBLoad | Op::MovWLoad | Op::MovLPop | Op::MovBPop | Op::MovWPop | Op::FmovPop | Op::FmovLoad => {
+            Some((mi, 0, width, false))
+        }
+        Op::MovLLoadDisp | Op::MovBLoadDisp | Op::MovWLoadDisp => Some((mi, disp, width, false)),
+        Op::MovLLoadR0 | Op::MovBLoadR0 | Op::MovWLoadR0 | Op::FmovLoadR0 => {
+            if mi != 0 {
+                const_r[0].map(|c| (mi, c.cast_signed(), width, false))
+            } else {
+                None
+            }
+        }
+        Op::MovLStore | Op::MovBStore | Op::MovWStore | Op::FmovStore => Some((ni, 0, width, true)),
+        Op::MovLStoreDisp => Some((ni, disp, width, true)),
+        Op::MovBStoreDisp | Op::MovWStoreDisp => Some((mi, disp, width, true)),
+        Op::MovLStoreR0 | Op::MovBStoreR0 | Op::MovWStoreR0 | Op::FmovStoreR0 => {
+            if ni != 0 {
+                const_r[0].map(|c| (ni, c as i32, width, true))
+            } else {
+                None
+            }
+        }
+        Op::MovLPush | Op::MovBPush | Op::MovWPush | Op::StsLPr | Op::FmovPush => Some((ni, -i32::from(width), width, true)),
+        Op::LdsLPr
+        | Op::LdsLMach
+        | Op::LdsLMacl
+        | Op::LdcLGbr
+        | Op::LdsLFpul
+        | Op::LdsLFpscr
+        | Op::LdcLSsr
+        | Op::LdcLSpc
+        | Op::LdcLVbr
+        | Op::LdcLDbr => Some((ni, 0, 4, false)),
+        Op::StsLMach
+        | Op::StsLMacl
+        | Op::StcLGbr
+        | Op::StcLSsr
+        | Op::StcLSpc
+        | Op::StcLVbr
+        | Op::StcLDbr
+        | Op::StcLSgr
+        | Op::StsLFpul
+        | Op::StsLFpscr => Some((ni, -4, 4, true)),
+        _ => None,
+    }
+}
+
+/// Scan forward through `tail_steps` to find consecutive affine accesses to `base_r` before it is
+/// overwritten non-affinely, keeping the combined range within 2048 bytes (<= 2 4 KiB pages).
+#[allow(clippy::too_many_lines, reason = "forward affine abstract interpreter over SH-4 opcodes")]
+fn scan_base_uses(
+    base_r: usize,
+    first_disp: i32,
+    first_width: u8,
+    first_write: bool,
+    mut const_r: [Option<u32>; 16],
+    tail_steps: &[StepInfo],
+    tail_keys: &[Key],
+) -> BaseScan {
+    const MAX_SPAN: i32 = 2048;
+    let first_end = first_disp + i32::from(first_width) - 1;
+    let mut scan = BaseScan {
+        count: 1,
+        min_off: first_disp,
+        max_end: first_end,
+        max_align: first_width,
+        has_write: first_write,
+        min_w_off: if first_write { first_disp } else { i32::MAX },
+        max_w_end: if first_write { first_end } else { i32::MIN },
+    };
+    let mut delta: i32 = 0;
+
+    // Advance `delta` and `const_r` for step 0's own effect before scanning step 1..
+    let step_op_update = |op: Op, raw: u16, pc: u32, mode: Mode, const_r: &mut [Option<u32>; 16], delta: &mut i32| -> bool {
+        let (ni, mi) = (n(raw), m(raw));
+        match op {
+            Op::Nop
+            | Op::Tst
+            | Op::CmpEq
+            | Op::CmpEqI
+            | Op::CmpHi
+            | Op::CmpGe
+            | Op::CmpGt
+            | Op::CmpPz
+            | Op::CmpPl
+            | Op::Fadd
+            | Op::Fsub
+            | Op::Fmul
+            | Op::Fdiv
+            | Op::Fmac
+            | Op::FcmpEq
+            | Op::FcmpGt
+            | Op::Fabs
+            | Op::Fneg
+            | Op::Fldi0
+            | Op::Fldi1
+            | Op::Flds
+            | Op::Fsts
+            | Op::Float
+            | Op::Ftrc
+            | Op::LdsFpul
+            | Op::LdsFpscr
+            | Op::Frchg
+            | Op::Fschg
+            | Op::Fmov
+            | Op::FmovLoad
+            | Op::FmovLoadR0
+            | Op::FmovStore
+            | Op::FmovStoreR0
+            | Op::MovBStore
+            | Op::MovWStore
+            | Op::MovLStore
+            | Op::MovBStoreDisp
+            | Op::MovWStoreDisp
+            | Op::MovLStoreDisp
+            | Op::MovBStoreR0
+            | Op::MovWStoreR0
+            | Op::MovLStoreR0
+            | Op::MovBStoreGbr
+            | Op::MovWStoreGbr
+            | Op::MovLStoreGbr => true,
+            Op::MovI => {
+                if ni == base_r {
+                    return false;
+                }
+                const_r[ni] = Some(s8imm(raw));
+                true
+            }
+            Op::Mova => {
+                if base_r == 0 {
+                    return false;
+                }
+                const_r[0] = Some((pc & !3).wrapping_add(4).wrapping_add(u8imm(raw) * 4));
+                true
+            }
+            Op::AddI => {
+                let k = s8imm(raw) as i32;
+                const_r[ni] = const_r[ni].map(|v| v.wrapping_add(k as u32));
+                if ni == base_r {
+                    if let Some(d) = delta.checked_add(k) {
+                        *delta = d;
+                    } else {
+                        return false;
+                    }
+                }
+                true
+            }
+            Op::MovRR => {
+                if ni == base_r {
+                    return false;
+                }
+                const_r[ni] = const_r[mi];
+                true
+            }
+            Op::ExtuB | Op::ExtuW | Op::ExtsB | Op::ExtsW => {
+                if ni == base_r {
+                    return false;
+                }
+                const_r[ni] = const_r[mi].map(|v| match op {
+                    Op::ExtuB => v & 0xFF,
+                    Op::ExtuW => v & 0xFFFF,
+                    Op::ExtsB => (v as i8) as i32 as u32,
+                    _ => (v as i16) as i32 as u32,
+                });
+                true
+            }
+            Op::MovBPop | Op::MovWPop | Op::MovLPop => {
+                let w = i32::from(mem_width(op));
+                if ni == base_r {
+                    return false;
+                }
+                const_r[ni] = None;
+                if mi == base_r {
+                    if let Some(d) = delta.checked_add(w) {
+                        *delta = d;
+                    } else {
+                        return false;
+                    }
+                } else {
+                    const_r[mi] = const_r[mi].map(|v| v.wrapping_add(w as u32));
+                }
+                true
+            }
+            Op::FmovPop => {
+                let w = if mode.fmov_pairs { 8 } else { 4 };
+                if mi == base_r {
+                    if let Some(d) = delta.checked_add(w) {
+                        *delta = d;
+                    } else {
+                        return false;
+                    }
+                } else {
+                    const_r[mi] = const_r[mi].map(|v| v.wrapping_add(w as u32));
+                }
+                true
+            }
+            Op::MovBPush | Op::MovWPush | Op::MovLPush | Op::StsLPr | Op::FmovPush => {
+                let w = if mode.fmov_pairs && is_fpu_mem(op) { 8 } else { i32::from(mem_width(op)) };
+                if ni == base_r {
+                    if let Some(d) = delta.checked_add(-w) {
+                        *delta = d;
+                    } else {
+                        return false;
+                    }
+                } else {
+                    const_r[ni] = const_r[ni].map(|v| v.wrapping_sub(w as u32));
+                }
+                true
+            }
+            Op::LdsLPr
+            | Op::LdsLMach
+            | Op::LdsLMacl
+            | Op::LdcLGbr
+            | Op::LdsLFpul
+            | Op::LdsLFpscr
+            | Op::LdcLSsr
+            | Op::LdcLSpc
+            | Op::LdcLVbr
+            | Op::LdcLDbr => {
+                if ni == base_r {
+                    if let Some(d) = delta.checked_add(4) {
+                        *delta = d;
+                    } else {
+                        return false;
+                    }
+                } else {
+                    const_r[ni] = const_r[ni].map(|v| v.wrapping_add(4));
+                }
+                true
+            }
+            Op::StsLMach
+            | Op::StsLMacl
+            | Op::StcLGbr
+            | Op::StcLSsr
+            | Op::StcLSpc
+            | Op::StcLVbr
+            | Op::StcLDbr
+            | Op::StcLSgr
+            | Op::StsLFpul
+            | Op::StsLFpscr => {
+                if ni == base_r {
+                    if let Some(d) = delta.checked_add(-4) {
+                        *delta = d;
+                    } else {
+                        return false;
+                    }
+                } else {
+                    const_r[ni] = const_r[ni].map(|v| v.wrapping_sub(4));
+                }
+                true
+            }
+            Op::AndI
+            | Op::OrI
+            | Op::XorI
+            | Op::MovBLoadDisp
+            | Op::MovWLoadDisp
+            | Op::MovBLoadGbr
+            | Op::MovWLoadGbr
+            | Op::MovLLoadGbr => {
+                if base_r == 0 {
+                    return false;
+                }
+                const_r[0] = None;
+                true
+            }
+            _ => {
+                if ni == base_r {
+                    return false;
+                }
+                const_r[ni] = None;
+                true
+            }
+        }
+    };
+
+    // Process step 0's own effect first.
+    let s0 = tail_steps[0];
+    let m0 = Mode::of(tail_keys[0]);
+    if let Some(Plan::Simple(op0)) = plan(s0, tail_keys[0]) {
+        if !step_op_update(op0, s0.raw, s0.pc, m0, &mut const_r, &mut delta) {
+            return scan;
+        }
+    } else {
+        return scan;
+    }
+
+    for (&st, &key) in tail_steps[1..].iter().zip(&tail_keys[1..]) {
+        let mode = Mode::of(key);
+        let Some(pl) = plan(st, key) else {
+            break;
+        };
+        match pl {
+            Plan::Simple(op) => {
+                if let Some((r, disp, w, wr)) = classify_affine(op, st.raw, mode, &const_r)
+                    && r == base_r
+                    && let Some(off) = delta.checked_add(disp)
+                {
+                    let end = off.saturating_add(i32::from(w) - 1);
+                    let new_min = scan.min_off.min(off);
+                    let new_max = scan.max_end.max(end);
+                    let new_align = scan.max_align.max(w);
+                    // Only merge if span stays within MAX_SPAN and offset alignment matches.
+                    let align_ok = ((first_disp - new_min) & (i32::from(first_width) - 1)) == 0
+                        && ((off - new_min) & (i32::from(w) - 1)) == 0
+                        && ((new_min - scan.min_off) & (i32::from(scan.max_align) - 1)) == 0;
+                    if new_max - new_min <= MAX_SPAN && align_ok {
+                        scan.count += 1;
+                        scan.min_off = new_min;
+                        scan.max_end = new_max;
+                        scan.max_align = new_align;
+                        if wr {
+                            scan.has_write = true;
+                            scan.min_w_off = scan.min_w_off.min(off);
+                            scan.max_w_end = scan.max_w_end.max(end);
+                        }
+                    }
+                }
+                if !step_op_update(op, st.raw, st.pc, mode, &mut const_r, &mut delta) {
+                    break;
+                }
+            }
+            Plan::Branch { slot: None, .. } => {
+                // Mid-unit BT/BF: fall-through keeps the same registers.
+            }
+            Plan::Branch { slot: Some(slot), .. } => {
+                // Last step of the unit (or BRA/BSR continuation): check the delay slot too.
+                if let Some((r, disp, w, wr)) = classify_affine(slot, st.slot, mode, &const_r)
+                    && r == base_r
+                    && let Some(off) = delta.checked_add(disp)
+                {
+                    let end = off.saturating_add(i32::from(w) - 1);
+                    let new_min = scan.min_off.min(off);
+                    let new_max = scan.max_end.max(end);
+                    let new_align = scan.max_align.max(w);
+                    let align_ok = ((first_disp - new_min) & (i32::from(first_width) - 1)) == 0
+                        && ((off - new_min) & (i32::from(w) - 1)) == 0
+                        && ((new_min - scan.min_off) & (i32::from(scan.max_align) - 1)) == 0;
+                    if new_max - new_min <= MAX_SPAN && align_ok {
+                        scan.count += 1;
+                        scan.min_off = new_min;
+                        scan.max_end = new_max;
+                        scan.max_align = new_align;
+                        if wr {
+                            scan.has_write = true;
+                            scan.min_w_off = scan.min_w_off.min(off);
+                            scan.max_w_end = scan.max_w_end.max(end);
+                        }
+                    }
+                }
+                if !step_op_update(slot, st.slot, st.pc.wrapping_add(2), mode, &mut const_r, &mut delta) {
+                    break;
+                }
+            }
+        }
+    }
+    scan
+}
+
+/// Memory access of an instruction, if it has one; its address from the registers and `const_r` as
+/// they are before the instruction. `pc` is the instruction's own PC (PC-relative forms).
 /// With FPSCR.SZ = 1 an FMOV memory form is one 8-byte access (the push and pop step Rn/Rm by 8).
-fn mem_access(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, pc: u32, raw: u16, mode: Mode) -> Option<Access> {
+fn mem_access(
+    b: &mut FunctionBuilder,
+    rc: &mut RegCache,
+    const_r: &[Option<u32>; 16],
+    op: Op,
+    pc: u32,
+    raw: u16,
+    mode: Mode,
+) -> Option<Access> {
     let (ni, mi) = (n(raw), m(raw));
     let width = if mode.fmov_pairs && is_fpu_mem(op) { 8 } else { mem_width(op) };
     let imm = u8imm(raw);
-    // GBR forms scale the displacement by the access width; the R0 forms are not scaled.
     let scaled = i64::from(imm) * i64::from(width);
-    let disp = i64::from(d4(raw)) * i64::from(width);
-    let (addr, write) = match op {
+    let disp = d4(raw).cast_signed() * i32::from(width);
+    let affine_or_const = |base_r: usize, d: i32| -> AddrKind {
+        if let Some(c) = const_r[base_r] {
+            AddrKind::Const(c.wrapping_add(d.cast_unsigned()))
+        } else {
+            AddrKind::Affine { reg: base_r, disp: d }
+        }
+    };
+    let (kind, write) = match op {
         Op::MovLPc => {
             let a = (pc & !3).wrapping_add(4).wrapping_add(imm * 4);
-            (b.ins().iconst(types::I32, i64::from(a)), false)
+            (AddrKind::Const(a), false)
         }
         Op::MovWPc => {
             let a = pc.wrapping_add(4).wrapping_add(imm * 2);
-            (b.ins().iconst(types::I32, i64::from(a)), false)
+            (AddrKind::Const(a), false)
         }
         Op::MovLLoad | Op::MovBLoad | Op::MovWLoad | Op::MovLPop | Op::MovBPop | Op::MovWPop | Op::FmovPop | Op::FmovLoad => {
-            (reg(b, rc, mi), false)
+            (affine_or_const(mi, 0), false)
         }
-        Op::MovLLoadDisp | Op::MovBLoadDisp | Op::MovWLoadDisp => {
-            let base = reg(b, rc, mi);
-            (b.ins().iadd_imm_u(base, disp), false)
-        }
+        Op::MovLLoadDisp | Op::MovBLoadDisp | Op::MovWLoadDisp => (affine_or_const(mi, disp), false),
         Op::MovLLoadR0 | Op::MovBLoadR0 | Op::MovWLoadR0 | Op::FmovLoadR0 => {
-            let r0 = reg(b, rc, 0);
-            let rm = reg(b, rc, mi);
-            (b.ins().iadd(r0, rm), false)
+            if let (Some(c0), Some(cm)) = (const_r[0], const_r[mi]) {
+                (AddrKind::Const(c0.wrapping_add(cm)), false)
+            } else if mi != 0
+                && let Some(c0) = const_r[0]
+            {
+                (AddrKind::Affine { reg: mi, disp: c0 as i32 }, false)
+            } else {
+                let r0 = reg(b, rc, 0);
+                let rm = reg(b, rc, mi);
+                (AddrKind::Dynamic(b.ins().iadd(r0, rm)), false)
+            }
         }
-        Op::MovLLoadGbr | Op::MovBLoadGbr | Op::MovWLoadGbr => (gbr_addr(b, rc, scaled), false),
-        Op::MovLStore | Op::MovBStore | Op::MovWStore | Op::FmovStore => (reg(b, rc, ni), true),
-        Op::MovLStoreDisp => {
-            let base = reg(b, rc, ni);
-            (b.ins().iadd_imm_u(base, disp), true)
-        }
-        Op::MovBStoreDisp | Op::MovWStoreDisp => {
-            let base = reg(b, rc, mi);
-            (b.ins().iadd_imm_u(base, disp), true)
-        }
+        Op::MovLLoadGbr | Op::MovBLoadGbr | Op::MovWLoadGbr => (AddrKind::Dynamic(gbr_addr(b, rc, scaled)), false),
+        Op::MovLStore | Op::MovBStore | Op::MovWStore | Op::FmovStore => (affine_or_const(ni, 0), true),
+        Op::MovLStoreDisp => (affine_or_const(ni, disp), true),
+        Op::MovBStoreDisp | Op::MovWStoreDisp => (affine_or_const(mi, disp), true),
         Op::MovLStoreR0 | Op::MovBStoreR0 | Op::MovWStoreR0 | Op::FmovStoreR0 => {
-            let r0 = reg(b, rc, 0);
-            let rn = reg(b, rc, ni);
-            (b.ins().iadd(r0, rn), true)
+            if let (Some(c0), Some(cn)) = (const_r[0], const_r[ni]) {
+                (AddrKind::Const(c0.wrapping_add(cn)), true)
+            } else if ni != 0
+                && let Some(c0) = const_r[0]
+            {
+                (AddrKind::Affine { reg: ni, disp: c0 as i32 }, true)
+            } else {
+                let r0 = reg(b, rc, 0);
+                let rn = reg(b, rc, ni);
+                (AddrKind::Dynamic(b.ins().iadd(r0, rn)), true)
+            }
         }
-        Op::MovLStoreGbr | Op::MovBStoreGbr | Op::MovWStoreGbr => (gbr_addr(b, rc, scaled), true),
+        Op::MovLStoreGbr | Op::MovBStoreGbr | Op::MovWStoreGbr => (AddrKind::Dynamic(gbr_addr(b, rc, scaled)), true),
         Op::MovLPush | Op::MovBPush | Op::MovWPush | Op::StsLPr | Op::FmovPush => {
-            let base = reg(b, rc, ni);
-            (b.ins().iadd_imm_u(base, -i64::from(width)), true)
+            (affine_or_const(ni, -i32::from(width)), true)
         }
         Op::LdsLPr
         | Op::LdsLMach
@@ -893,7 +1746,7 @@ fn mem_access(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, pc: u32, raw: 
         | Op::LdcLSsr
         | Op::LdcLSpc
         | Op::LdcLVbr
-        | Op::LdcLDbr => (reg(b, rc, ni), false),
+        | Op::LdcLDbr => (affine_or_const(ni, 0), false),
         Op::StsLMach
         | Op::StsLMacl
         | Op::StcLGbr
@@ -903,73 +1756,134 @@ fn mem_access(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, pc: u32, raw: 
         | Op::StcLDbr
         | Op::StcLSgr
         | Op::StsLFpul
-        | Op::StsLFpscr => {
-            let base = reg(b, rc, ni);
-            (b.ins().iadd_imm_u(base, -4), true)
-        }
+        | Op::StsLFpscr => (affine_or_const(ni, -4), true),
         _ => return None,
     };
-    Some(Access { addr, write, width })
+    Some(Access { kind, write, width })
 }
 
-/// Check that an access is aligned, lies in a RAM bank, and (for a store) that its page holds no
-/// compiled code. Leaves the builder in the block where the access may proceed, and returns the
-/// host pointer of the access. Any failed check branches to `slow`.
-///
-/// Alignment is to the access width, 8 bytes for the 8-byte FMOV forms (the interpreter checks
-/// only 4 per longword: a 4-aligned address that is not 8-aligned goes to the helper, which is
-/// exact). An 8-aligned 8-byte access lies in one 16 MiB chunk and one 4 KiB page, so the one
-/// RAM-map entry and the one code-page bit below cover both of its longwords.
-///
-/// The bank is found in the run's RAM map (`BlockCtx::ram_map`, whose entries are the function's
-/// invariant `k.ram_map`): one load from the 16 MiB chunk of the address. A null entry (P4, a chunk
-/// that is not RAM, or a part of a bank that is not a whole chunk) fails the check, and the helper
-/// then does the access exactly as the interpreter does. The code-page bitmap is also an entry
-/// invariant (`k`), not reloaded per access.
-fn check_ram(b: &mut FunctionBuilder, k: Consts, access: Access, slow: Block) -> Value {
+/// Emit the single-bit code-page test for a guest address `addr`: returns 1-bit-in-low-bit value
+/// (non-zero if the page holds compiled code).
+fn load_code_page_bit(b: &mut FunctionBuilder, k: Consts, addr: Value) -> Value {
     let trusted = MemFlagsData::trusted();
-    let addr = access.addr;
+    // Physical page index is `(addr & 0x1FFF_FFFF) >> 12`: 17 bits, word = bits 16..6 (11 bits).
+    let word = b.ins().ushr_imm_u(addr, 18);
+    let word = b.ins().band_imm_u(word, 0x7FF);
+    let word64 = b.ins().uextend(types::I64, word);
+    let byte = b.ins().ishl_imm_u(word64, 3);
+    let slot_addr = b.ins().iadd(k.code_bits, byte);
+    let word_val = b.ins().load(types::I64, trusted, slot_addr, 0);
+    let shift = b.ins().ushr_imm_u(addr, 12);
+    let shift64 = b.ins().uextend(types::I64, shift);
+    let shifted = b.ins().ushr(word_val, shift64);
+    b.ins().band_imm_u(shifted, 1)
+}
+
+/// Check that the code-page bit of compile-time constant address `addr` is clear.
+fn check_code_page_const(b: &mut FunctionBuilder, k: Consts, addr: u32, slow: Block) {
+    let trusted = MemFlagsData::trusted();
+    let phys = addr & 0x1FFF_FFFF;
+    let word_off = ((phys >> 18) * 8) as i32;
+    let bit_mask = 1i64 << ((phys >> 12) & 63);
+    let word_val = b.ins().load(types::I64, trusted, k.code_bits, word_off);
+    let hit = b.ins().band_imm_u(word_val, bit_mask);
+    let clean = b.create_block();
+    b.ins().brif(hit, slow, &[], clean, &[]);
+    b.switch_to_block(clean);
+}
+
+/// Fast single-access RAM + alignment (+ optional code-page) check using the delta `ram_map`:
+/// `ptr = ram_map[addr >> 24] + zext(addr)`, and `(ptr & (RAM_MAP_INVALID | (width - 1))) != 0`
+/// tests both valid RAM and alignment in a single instruction and branch.
+fn check_ram_fast(b: &mut FunctionBuilder, k: Consts, addr: Value, width: u8, write: bool, slow: Block) -> Value {
+    let trusted = MemFlagsData::trusted();
     let chunk = b.ins().ushr_imm_u(addr, 24);
     let chunk = b.ins().uextend(types::I64, chunk);
     let entry = b.ins().ishl_imm_u(chunk, 3);
     let entry = b.ins().iadd(k.ram_map, entry);
-    let host = b.ins().load(types::I64, trusted, entry, 0);
-    let within = b.ins().band_imm_u(addr, 0x00FF_FFFF);
-    let within = b.ins().uextend(types::I64, within);
-    let ptr = b.ins().iadd(host, within);
+    let delta = b.ins().load(types::I64, trusted, entry, 0);
+    let addr64 = b.ins().uextend(types::I64, addr);
+    let ptr = b.ins().iadd(delta, addr64);
 
-    // Two branches rather than one test of both: a null entry, then (for a word, longword or
-    // 8-byte pair) the alignment. A byte is always aligned.
+    let mask = (RAM_MAP_INVALID | u64::from(width - 1)) as i64;
+    let bad = b.ins().band_imm_u(ptr, mask);
     let proceed = b.create_block();
-    if access.width > 1 {
-        let aligned_check = b.create_block();
-        b.ins().brif(host, aligned_check, &[], slow, &[]);
-        b.switch_to_block(aligned_check);
-        let low = b.ins().band_imm_u(addr, i64::from(access.width) - 1);
-        let aligned = b.ins().icmp_imm_u(IntCC::Equal, low, 0);
-        b.ins().brif(aligned, proceed, &[], slow, &[]);
-    } else {
-        b.ins().brif(host, proceed, &[], slow, &[]);
-    }
+    b.ins().brif(bad, slow, &[], proceed, &[]);
     b.switch_to_block(proceed);
-    if access.write {
-        // The code-page bit of the access's page must be clear.
-        let phys = b.ins().band_imm_u(addr, 0x1FFF_FFFF);
-        let word = b.ins().ushr_imm_u(phys, 18);
-        let word64 = b.ins().uextend(types::I64, word);
-        let byte = b.ins().ishl_imm_u(word64, 3);
-        let slot_addr = b.ins().iadd(k.code_bits, byte);
-        let word_val = b.ins().load(types::I64, trusted, slot_addr, 0);
-        let shift = b.ins().ushr_imm_u(phys, 12);
-        let shift = b.ins().band_imm_u(shift, 63);
-        let shift64 = b.ins().uextend(types::I64, shift);
-        let shifted = b.ins().ushr(word_val, shift64);
-        let code = b.ins().band_imm_u(shifted, 1);
+
+    if write {
+        let code = load_code_page_bit(b, k, addr);
         let clean = b.create_block();
         b.ins().brif(code, slow, &[], clean, &[]);
         b.switch_to_block(clean);
     }
     ptr
+}
+
+/// Validate a whole contiguous offset range `[scan.min_off ..= scan.max_end]` around `origin`
+/// once: RAM chunk + alignment + same-chunk span (+ code-page bits for at most two 4 KiB pages if
+/// the range contains writes). Returns `(host_origin, ValidatedBase)`.
+fn check_ram_range(
+    b: &mut FunctionBuilder,
+    k: Consts,
+    origin: Value,
+    scan: BaseScan,
+    slow: Block,
+) -> (Value, ValidatedBase) {
+    let trusted = MemFlagsData::trusted();
+    let addr_min = if scan.min_off == 0 { origin } else { b.ins().iadd_imm_u(origin, i64::from(scan.min_off)) };
+    let chunk = b.ins().ushr_imm_u(addr_min, 24);
+    let chunk = b.ins().uextend(types::I64, chunk);
+    let entry = b.ins().ishl_imm_u(chunk, 3);
+    let entry = b.ins().iadd(k.ram_map, entry);
+    let delta = b.ins().load(types::I64, trusted, entry, 0);
+    let addr_min64 = b.ins().uextend(types::I64, addr_min);
+    let ptr_min = b.ins().iadd(delta, addr_min64);
+
+    let mask = (RAM_MAP_INVALID | u64::from(scan.max_align - 1)) as i64;
+    let bad = b.ins().band_imm_u(ptr_min, mask);
+    let range_span = (scan.max_end - scan.min_off) as u32;
+    let ok_ram = b.create_block();
+    b.ins().brif(bad, slow, &[], ok_ram, &[]);
+    b.switch_to_block(ok_ram);
+
+    if range_span > 0 {
+        let within = b.ins().band_imm_u(addr_min, 0x00FF_FFFF);
+        let over = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, within, i64::from(0x00FF_FFFFu32 - range_span));
+        let in_chunk = b.create_block();
+        b.ins().brif(over, slow, &[], in_chunk, &[]);
+        b.switch_to_block(in_chunk);
+    }
+
+    if scan.has_write {
+        let w_lo = if scan.min_w_off == 0 { origin } else { b.ins().iadd_imm_u(origin, i64::from(scan.min_w_off)) };
+        let mut code = load_code_page_bit(b, k, w_lo);
+        // Since max_w_end - min_w_off <= 2048 < 4096, at most two 4 KiB pages can be touched.
+        if scan.max_w_end - scan.min_w_off >= 4 {
+            let w_hi = if scan.max_w_end == 0 { origin } else { b.ins().iadd_imm_u(origin, i64::from(scan.max_w_end)) };
+            let code_hi = load_code_page_bit(b, k, w_hi);
+            code = b.ins().bor(code, code_hi);
+        }
+        let clean = b.create_block();
+        b.ins().brif(code, slow, &[], clean, &[]);
+        b.switch_to_block(clean);
+    }
+
+    let host_origin = if scan.min_off == 0 {
+        ptr_min
+    } else {
+        b.ins().iadd_imm_u(ptr_min, -i64::from(scan.min_off))
+    };
+    let vb = ValidatedBase {
+        host_origin,
+        align: scan.max_align,
+        min_off: scan.min_off,
+        max_end: scan.max_end,
+        code_checked: scan.has_write,
+        min_w_off: scan.min_w_off,
+        max_w_end: scan.max_w_end,
+    };
+    (host_origin, vb)
 }
 
 /// Read guest register `i`.
@@ -1013,7 +1927,7 @@ fn set_t_cond(b: &mut FunctionBuilder, rc: &mut RegCache, cond: Value) {
 }
 
 /// Whether the host hardware flushes subnormals on `FPSCR.DN = 1` runs (`FPCR.FZ` on aarch64,
-/// `MXCSR.FTZ|DAZ` on x86_64), eliminating software `flush_f32` sequences in generated code.
+/// `MXCSR.FTZ|DAZ` on `x86_64`), eliminating software `flush_f32` sequences in generated code.
 pub(crate) const HW_DN_FLUSH: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
 
 /// Apply FPSCR.DN to an f32 value: with DN set, a denormal (0 < |x| < 2^-126) becomes the zero of

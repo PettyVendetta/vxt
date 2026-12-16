@@ -264,8 +264,10 @@ pub struct Jit {
     /// Compiled regions, by entry.
     regions: HashMap<(u32, Key), u32>,
     direct: Vec<Direct>,
-    /// Direct-linked successors, read and counted by compiled code (same slots as `direct`).
+    /// Direct-linked successors, read by compiled code (same slots as `direct`, 16 bytes each).
     links: Vec<Link>,
+    /// Chain-attempt counters parallel to `links`, touched only when `region_hot > 0`.
+    link_hits: Vec<u64>,
     /// The RAM map of the bus the last run used, rebuilt only when the bus's RAM banks change.
     ram: Option<RamMap>,
     by_page: HashMap<u32, Vec<u32>>,
@@ -344,7 +346,7 @@ struct Pending {
 /// map through a pointer, so it lives on the heap, at an address that does not change.
 struct RamMap {
     regions: [RamRegion; 2],
-    map: Box<[*mut u8; runtime::RAM_MAP_LEN]>,
+    map: Box<[u64; runtime::RAM_MAP_LEN]>,
 }
 
 impl Jit {
@@ -367,6 +369,7 @@ impl Jit {
             regions: HashMap::new(),
             direct: vec![Direct { pc: 0, key: Key(0), id: EMPTY }; DIRECT_SLOTS],
             links: vec![Link::default(); DIRECT_SLOTS],
+            link_hits: vec![0; DIRECT_SLOTS],
             ram: None,
             by_page: HashMap::new(),
             live: 0,
@@ -707,7 +710,7 @@ impl Jit {
             self.compile(bus, pc, key)?
         };
         let link = self.links[slot];
-        let hits = if link.pc == pc && link.key == u32::from(key.0) { link.hits + 1 } else { 1 };
+        let hits = if link.pc == pc && link.key_bits() == key.0 { self.link_hits[slot] + 1 } else { 1 };
         let entry = self.entries[id as usize].as_ref().expect("live entry");
         if self.region_hot > 0 && self.worker.is_none() && hits >= self.region_hot && !entry.region && !entry.no_region {
             match self.form_region(bus, pc, key) {
@@ -719,11 +722,10 @@ impl Jit {
         self.direct[slot] = Direct { pc, key, id };
         self.links[slot] = Link {
             pc,
-            key: u32::from(key.0),
+            key_steps: Link::pack(key.0, entry.info.steps),
             func: entry.func as usize,
-            steps: u64::from(entry.info.steps),
-            hits,
         };
+        self.link_hits[slot] = hits;
         Some(BlockId(id))
     }
 
@@ -939,9 +941,20 @@ impl Jit {
         if self.ram.as_ref().is_none_or(|r| r.regions != regions) {
             self.ram = Some(RamMap { regions, map: Box::new(runtime::ram_map(&regions)) });
         }
-        let map: *const [*mut u8; runtime::RAM_MAP_LEN] = &raw const *self.ram.as_ref().expect("built above").map;
+        let map: *const [u64; runtime::RAM_MAP_LEN] = &raw const *self.ram.as_ref().expect("built above").map;
         let stops = self.stops.as_ptr();
-        let outcome = runtime::execute(func, cpu, host, start, chain, &mut self.links, map, stops, self.hw_dn_scoped);
+        let outcome = runtime::execute(
+            func,
+            cpu,
+            host,
+            start,
+            chain,
+            &mut self.links,
+            &mut self.link_hits,
+            map,
+            stops,
+            self.hw_dn_scoped,
+        );
         self.stats.runs += 1;
         self.stats.block_steps += outcome.steps;
         self.stats.block_entries += outcome.entries;
@@ -1098,7 +1111,7 @@ impl Jit {
             self.direct[slot].id = EMPTY;
         }
         if self.links[slot].func == entry.func as usize {
-            self.links[slot] = Link { hits: self.links[slot].hits, ..Link::default() };
+            self.links[slot] = Link::default();
         }
         for page in &entry.pages {
             if let Some(ids) = self.by_page.get_mut(page) {
@@ -1137,6 +1150,7 @@ impl Jit {
         self.failed.clear();
         self.direct.fill(Direct { pc: 0, key: Key(0), id: EMPTY });
         self.links.fill(Link::default());
+        self.link_hits.fill(0);
         self.live = 0;
     }
 
