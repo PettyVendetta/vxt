@@ -78,7 +78,7 @@ pub fn code_cache_key(block_timing: bool, hash: &str, cache_dir: &Path) -> Optio
 }
 
 /// The part of a JIT code file name between the hash and the version, by V-Card mode.
-fn card_tag(card: CardMode) -> &'static str {
+pub(crate) fn card_tag(card: CardMode) -> &'static str {
     match card {
         CardMode::VSynth => "",
         CardMode::Vc1 => "-vc1",

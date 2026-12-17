@@ -1,7 +1,7 @@
 //! The worker thread: obtains a machine at the play screen (snapshot or boot), then keeps the
 //! ring filled with DSP frames and applies queued MIDI at the right cycle.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -179,17 +179,22 @@ pub(crate) fn run(
             prepare(&mut m, &config.options)?;
         }
         attach_code_cache(&mut m, config, &hash);
-        // Only run V-Synth warm-up script for V-Synth 2.0 (VC-1 and VC-2 have distinct firmware code).
-        let warm = if config.card == CardMode::VSynth {
-            crate::warm::warm_up(&mut m, &config.options, &config.cache_dir, &hash, stop, shared)
-        } else {
-            HashSet::new()
-        };
+        let warm = crate::warm::warm_up(
+            &mut m,
+            &config.options,
+            &config.cache_dir,
+            &hash,
+            config.card,
+            stop,
+            shared,
+        );
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let learner = (config.card == CardMode::VSynth && config.options.warm_jit)
-            .then(|| Learner::new(crate::warm::learned_path(&config.cache_dir, &hash), &m));
+        let learner = config
+            .options
+            .warm_jit
+            .then(|| Learner::new(crate::warm::learned_path(&config.cache_dir, &hash, config.card), &m));
         // Publish static catalog (512 patches + PCM waveforms), initial live synth state, and an
         // initial 320×240 LCD frame before reporting Ready so frame 1 is instantaneous in both skins.
         let mut synth_sync = SynthSync::init(&m, shared, &config.framebuffer);
