@@ -2,7 +2,7 @@
 
 Each release's notes. The section of a version also goes into its GitHub release.
 
-## 0.2.1
+## 0.2.2
 
 ### New
 
@@ -14,6 +14,14 @@ Each release's notes. The section of a version also goes into its GitHub release
 - The SH-4 JIT inlines more instructions, compiles hot loops into larger regions and promotes them in the background, so the emulator needs less CPU.
 - The LCD skin's SETUP window shows the same scrolling list instead of tabs.
 - SETUP → SOUNDS reads the disk's free space and sample memory only while those rows are on screen.
+
+### Fixed
+
+- On Windows the emulation thread runs at a raised priority and the compile threads below normal, so the emulator keeps up with real time.
+- On Windows the emulation thread's idle waits use a high-resolution timer, so it wakes on time instead of on the system's coarse timer tick.
+- The DSP compiles a patch's new microcode in the background, so a patch change no longer stalls audio.
+- The JIT no longer drops branch targets while warming up or compiles overlapping blocks in a cascade, and it installs cached and single blocks before background regions.
+- When the synth plays silence the emulator skips the quiet audio frames, so idle CPU use drops.
 
 ## 0.2.0
 

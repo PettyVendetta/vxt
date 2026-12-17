@@ -808,6 +808,12 @@ impl DeltaThreads {
     fn pending(&self) -> usize {
         self.lock().1.len()
     }
+
+    /// Whether every listed thread has exited.
+    #[cfg(test)]
+    fn all_finished(&self) -> bool {
+        self.lock().1.iter().all(std::thread::JoinHandle::is_finished)
+    }
 }
 
 /// Asks a running engine for its state. Cheap to clone; safe to use from any thread except the
@@ -1920,8 +1926,13 @@ mod tests {
     fn finished_delta_threads_are_reaped() {
         let threads = DeltaThreads::default();
         for _ in 0..3 {
+            // A thread that returned may take a while to exit on a busy machine: wait for that,
+            // not a fixed time, so each spawn finds the earlier threads finished.
+            let until = Instant::now() + Duration::from_secs(5);
+            while !threads.all_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             threads.spawn(|| {}).expect("start a delta thread");
-            std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(threads.pending(), 1, "only the newest thread is still listed");
         threads.close_and_join();
