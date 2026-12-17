@@ -33,7 +33,7 @@ use machine::Machine;
 use machine::dsp::CPU_HZ;
 use sh4_jit::Key;
 
-use crate::engine::{Options, Status};
+use crate::engine::{CardMode, Options, Status};
 use crate::shared::Shared;
 
 /// File magic and format version of the entry-point cache.
@@ -187,9 +187,11 @@ fn write_keys(path: &Path, keys: &[(u32, Key)]) -> io::Result<()> {
     Ok(())
 }
 
-/// The learned list's file for the package `hash`.
-pub(crate) fn learned_path(cache_dir: &Path, hash: &str) -> PathBuf {
-    cache_dir.join(format!("{hash}-v{}-jit-learned.keys", machine::SNAPSHOT_VERSION))
+/// The learned list's file for the package `hash` and V-Card mode. Each card runs its own firmware,
+/// so its entry points are kept apart; the V-Synth name is unchanged.
+pub(crate) fn learned_path(cache_dir: &Path, hash: &str, card: CardMode) -> PathBuf {
+    let tag = crate::cache::card_tag(card);
+    cache_dir.join(format!("{hash}{tag}-v{}-jit-learned.keys", machine::SNAPSHOT_VERSION))
 }
 
 /// Save `keys` (the live JIT's entry points) as the learned list at `path`: the given keys first,
@@ -262,9 +264,11 @@ impl CompileWait {
 }
 
 /// Set up the live machine's JIT for the worker: tiered at `opts.jit_hot_after`, and, when
-/// `opts.warm_jit` is set, the blocks of the scripted session compiled before the worker starts
-/// producing audio. When a code cache is attached, the start then waits up to [`CACHE_WAIT`] for the
-/// blocks it installs from the cache. When the warm list is mostly compiled rather than cached
+/// `opts.warm_jit` is set, the blocks of the warm list compiled before the worker starts producing
+/// audio. The scripted session plays V-Synth programs, so only the V-Synth card records one; the
+/// V-Card modes start from their learned list alone, since their firmware runs other code. When a
+/// code cache is attached, the start then waits up to [`CACHE_WAIT`] for the blocks it installs from
+/// the cache. When the warm list is mostly compiled rather than cached
 /// (see [`is_full_compile`]) and the cache is writable, the start also waits for the compile queue,
 /// reporting `Status::Compiling` until it drains, stalls for [`COMPILE_STALL_START`], or runs
 /// [`COMPILE_WAIT_MAX`] in all. A read-only cache never fills, so it never triggers that wait.
@@ -275,6 +279,7 @@ pub(crate) fn warm_up(
     opts: &Options,
     cache_dir: &Path,
     hash: &str,
+    card: CardMode,
     stop: &AtomicBool,
     shared: &Shared,
 ) -> HashSet<(u32, Key)> {
@@ -289,14 +294,18 @@ pub(crate) fn warm_up(
     let started = std::time::Instant::now();
     let warm_hot = WARM_HOT_AFTER.max(hot);
     // A failed scripted session leaves the learned list alone; it is still queued.
-    let mut keys = match entry_points(m, warm_hot, cache_dir, hash, stop) {
-        Ok(Some(keys)) => keys,
-        Ok(None) => return HashSet::new(),
-        Err(_) => Vec::new(),
+    let mut keys = if card == CardMode::VSynth {
+        match entry_points(m, warm_hot, cache_dir, hash, stop) {
+            Ok(Some(keys)) => keys,
+            Ok(None) => return HashSet::new(),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
     let mut seen: HashSet<(u32, Key)> = keys.iter().copied().collect();
     let scripted = keys.len();
-    if let Ok(learned) = read_keys(&learned_path(cache_dir, hash)) {
+    if let Ok(learned) = read_keys(&learned_path(cache_dir, hash, card)) {
         keys.extend(learned.into_iter().filter(|e| seen.insert(*e)));
     }
     let added = keys.len() - scripted;
@@ -353,6 +362,18 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create test directory");
         dir
+    }
+
+    #[test]
+    fn learned_path_is_per_card() {
+        let d = Path::new("d");
+        let n = machine::SNAPSHOT_VERSION;
+        let vsynth = learned_path(d, "h", CardMode::VSynth);
+        let vc1 = learned_path(d, "h", CardMode::Vc1);
+        let vc2 = learned_path(d, "h", CardMode::Vc2);
+        assert_eq!(vsynth, d.join(format!("h-v{n}-jit-learned.keys")));
+        assert_eq!(vc1, d.join(format!("h-vc1-v{n}-jit-learned.keys")));
+        assert_eq!(vc2, d.join(format!("h-vc2-v{n}-jit-learned.keys")));
     }
 
     #[test]
