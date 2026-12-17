@@ -2577,25 +2577,17 @@ fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32,
         }
         Op::Fmac => {
             // FRn = FR0 * FRm + FRn, the product and sum in f64 and then rounded to f32, as the
-            // interpreter computes it. The product of two finite f32s is exact in f64 (48 <= 53
-            // significand bits, no overflow/underflow), so `fma(a, c, acc)` is bit-identical to
-            // `a * c + acc` for all non-NaN results, and the cold NaN fix-up selects the first NaN.
-            // `fma` only on aarch64, where it is one instruction: Cranelift lowers it on x86_64
-            // without FMA3 (pre-Haswell Intel, Pentium/Celeron, pre-Piledriver AMD) to a call to
-            // the C runtime's `fma`, which is a slow software routine there, and FMAC runs millions
-            // of times a second.
+            // interpreter computes it. A multiply and an add, not Cranelift's `fma`: on x86_64
+            // without FMA3 `fma` becomes a call to the C runtime, and on aarch64 it measured no
+            // faster. A NaN result takes the first NaN of FR0, FRm, FRn in the cold fix-up.
             let a = fr_in(b, rc, bank, 0, dn);
             let c = fr_in(b, rc, bank, mi, dn);
             let acc = fr_in(b, rc, bank, ni, dn);
             let a = b.ins().fpromote(types::F64, a);
             let c = b.ins().fpromote(types::F64, c);
             let acc = b.ins().fpromote(types::F64, acc);
-            let sum = if cfg!(target_arch = "aarch64") {
-                b.ins().fma(a, c, acc)
-            } else {
-                let product = b.ins().fmul(a, c);
-                b.ins().fadd(product, acc)
-            };
+            let product = b.ins().fmul(a, c);
+            let sum = b.ins().fadd(product, acc);
             let fix = b.create_block();
             let join = b.create_block();
             b.append_block_param(join, types::F64);
