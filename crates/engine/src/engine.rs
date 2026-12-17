@@ -282,7 +282,8 @@ pub struct Stats {
     /// plus learned entry points, including those `precompile` skips as covered by a block already queued.
     pub jit_cached: u64,
     pub jit_warm_entries: u64,
-    /// JIT jobs sent to the compile worker and not yet installed.
+    /// JIT compile jobs sent to the compile worker and not yet installed. Loads from the on-disk
+    /// code cache are not counted.
     pub jit_pending: u64,
     /// Native DSP: frames run by the interpreter and by kernels, kernel compiles, failed compiles
     /// (refreshed a few times a second).

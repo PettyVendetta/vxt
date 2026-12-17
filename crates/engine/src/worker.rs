@@ -1378,7 +1378,7 @@ fn play(
                 shared.jit_fallback_steps.store(j.fallback_steps, Ordering::Relaxed);
                 shared.jit_compiled.store(j.compiled, Ordering::Relaxed);
                 shared.jit_cached.store(j.cache_installs, Ordering::Relaxed);
-                let pending = m.jit.as_deref().map_or(0, |jit| jit.pending_jobs() as u64);
+                let pending = m.jit.as_deref().map_or(0, |jit| jit.pending_jobs().saturating_sub(jit.warm_installs_in_flight()) as u64);
                 shared.jit_pending.store(pending, Ordering::Relaxed);
             }
             #[cfg(feature = "profiling")]

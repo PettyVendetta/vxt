@@ -78,7 +78,8 @@ pub(crate) struct Shared {
     /// scripted plus learned entry points, including those `precompile` skips as covered by a block already queued.
     pub jit_cached: AtomicU64,
     pub jit_warm_entries: AtomicU64,
-    /// JIT jobs sent to the compile worker and not yet installed (the warm-up burst draining).
+    /// JIT compile jobs sent to the compile worker and not yet installed (the warm-up burst draining).
+    /// Loads from the on-disk code cache are not counted.
     pub jit_pending: AtomicU64,
     /// Native DSP counters, refreshed a few times a second: frames run by the interpreter and by
     /// kernels, kernel compiles and failed compiles. And the kernel gate's last decision.
