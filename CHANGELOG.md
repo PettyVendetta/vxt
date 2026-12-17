@@ -2,6 +2,17 @@
 
 Each release's notes. The section of a version also goes into its GitHub release.
 
+## 0.2.4
+
+### Fixed
+
+- On Windows the JIT's compile threads run at normal priority again, so on a busy computer a start with no compiled code no longer leaves the screen black and the CPU high.
+
+### New
+
+- While the JIT has a backlog of code to compile, the HD skin shows COMPILING with its progress under the top-right keys, and the LCD skin's status light reads COMPILING.
+- The D-50 and VC-2 card modes keep their own list of the code they run, so after an update they show the compiling screen at start like the V-Synth.
+
 ## 0.2.3
 
 ### Fixed
