@@ -359,7 +359,11 @@ struct RamMap {
 }
 
 impl Jit {
-    /// A JIT with an empty cache.
+    /// Maximum speculative multi-block region promotions allowed in flight concurrently in async mode,
+/// so a burst of hot blocks never floods the compile worker ahead of missing single blocks.
+const MAX_PENDING_REGIONS: usize = 4;
+
+/// A JIT with an empty cache.
     ///
     /// # Errors
     /// Fails if Cranelift cannot target this host.
@@ -701,7 +705,7 @@ impl Jit {
     /// Never, unless the cache's own bookkeeping is broken (an indexed entry is not live).
     pub fn lookup<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key) -> Option<BlockId> {
         let from_run = std::mem::take(&mut self.ran);
-        if self.worker.is_some() {
+        if self.in_flight > 0 {
             self.install_ready(bus);
         }
         let slot = direct_slot(pc, key);
@@ -717,7 +721,7 @@ impl Jit {
         } else if let Some(id) = self.regions.get(&(pc, key)).or_else(|| self.index.get(&(pc, key))).copied() {
             id
         } else if self.worker.is_some() {
-            self.request_async(bus, pc, key, from_run);
+            self.request_async(bus, pc, key, from_run, false);
             return None;
         } else {
             if !self.tier_up(pc, key, from_run) {
@@ -730,8 +734,10 @@ impl Jit {
         let entry = self.entries[id as usize].as_ref().expect("live entry");
         if self.region_hot > 0 && hits >= self.region_hot && !entry.region && !entry.no_region {
             if self.worker.is_some() {
-                self.entries[id as usize].as_mut().expect("live entry").no_region = true;
-                self.request_async_region(bus, pc, key);
+                if self.pending_regions.len() < Self::MAX_PENDING_REGIONS {
+                    self.entries[id as usize].as_mut().expect("live entry").no_region = true;
+                    self.request_async_region(bus, pc, key);
+                }
             } else {
                 match self.form_region(bus, pc, key) {
                     Some(region) => id = region,
@@ -795,10 +801,30 @@ impl Jit {
         true
     }
 
+    /// Queue (in async mode) or compile (in synchronous mode) a known warm-list entry point `(pc, key)`,
+    /// without letting an already-pending block's `covered` step set suppress it. Returns true when a
+    /// new async request was queued or a synchronous block was compiled.
+    pub fn precompile_entry<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key) -> bool {
+        if self.in_flight > 0 {
+            self.install_ready(bus);
+        }
+        if self.regions.contains_key(&(pc, key)) || self.index.contains_key(&(pc, key)) {
+            return false;
+        }
+        if self.worker.is_some() {
+            let before = self.stats.async_requests;
+            self.request_async(bus, pc, key, true, true);
+            return self.stats.async_requests > before;
+        }
+        let before = self.stats.compiled;
+        let _ = self.compile(bus, pc, key);
+        self.stats.compiled > before
+    }
+
     /// Queue the compile of `(pc, key)` on the worker. Marks its pages as code pages at once, so a
     /// write to them is seen and cancels the request.
-    fn request_async<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key, from_run: bool) {
-        if self.pending.contains_key(&(pc, key)) || self.covered.contains_key(&pc) {
+    fn request_async<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key, from_run: bool, force_entry: bool) {
+        if self.pending.contains_key(&(pc, key)) {
             self.stats.pending_lookups += 1;
             return;
         }
@@ -807,7 +833,14 @@ impl Jit {
         }
         // A block the cache holds is wanted as it is, so it is not tiered (spec ruling 4).
         let cached = self.usable_cache().is_some_and(|c| c.contains(pc, key));
-        if !cached && !self.tier_up(pc, key, from_run) {
+        // Suppress overlapping tail compiles only when stepping through a pending block in the
+        // interpreter; known warm-list entries, cached entries, and real branch targets (`from_run`)
+        // must not be dropped because another pending block happens to cover their PC.
+        if !force_entry && !cached && !from_run && self.covered.contains_key(&pc) {
+            self.stats.pending_lookups += 1;
+            return;
+        }
+        if !force_entry && !cached && !self.tier_up(pc, key, from_run) {
             return;
         }
         let steps = discover::discover_with_stops(bus, pc, key, &self.extra_stops);

@@ -1301,7 +1301,7 @@ fn play(
                 let start = m.cycles;
                 feed_ext_audio(m, in_frames, ext_keep);
                 run_chunk(m, start + opts.chunk_cycles, &mut pending, false);
-                let _ = m.board.dsp.take_capture();
+                m.board.dsp.clear_capture();
                 origin += m.cycles - start;
                 card_slot.poll(m);
                 card_slot.publish(&shared.card_status, &shared.card_results);
@@ -1359,7 +1359,7 @@ fn play(
             );
             card.pump(m, shared);
             let mut produced = 0u64;
-            for [l, r] in m.board.dsp.take_capture() {
+            for [l, r] in m.board.dsp.drain_capture() {
                 if frames.push([to_f32(l), to_f32(r)]).is_ok() {
                     produced += 1;
                 } else {

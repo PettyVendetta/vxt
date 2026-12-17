@@ -434,6 +434,16 @@ impl Dsp {
         std::mem::take(&mut self.capture)
     }
 
+    /// Drain the stereo capture so far while keeping the buffer allocation for the next chunk.
+    pub fn drain_capture(&mut self) -> std::vec::Drain<'_, [i32; 2]> {
+        self.capture.drain(..)
+    }
+
+    /// Discard the stereo capture so far while keeping the buffer allocation.
+    pub fn clear_capture(&mut self) {
+        self.capture.clear();
+    }
+
     /// Run every frame that is due by absolute CPU cycle `now`.
     pub fn catch_up(&mut self, now: u64) {
         let due = cycle_to_frames(now);

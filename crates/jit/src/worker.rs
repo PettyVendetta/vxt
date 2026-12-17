@@ -9,6 +9,7 @@
 //! guest bytes it was compiled from are still there (see `Jit::accept`).
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -210,36 +211,86 @@ impl Drop for Worker {
 }
 
 /// A thread's body: serve jobs until the handle is dropped.
+///
+/// Ready messages are drained into three local priority lanes so cache installs (`Saved`) and
+/// single-block compiles (currently running interpreted on the emulation thread) always run ahead
+/// of speculative multi-block region promotions. `Msg::Reset` replaces the module immediately;
+/// pre-reset jobs still return `Done` so `Jit::in_flight` stays exact and `Jit::accept` discards
+/// their stale request ids.
 fn serve(jobs: &Receiver<Msg>, done: &Sender<Done>, stop: &AtomicBool) {
     let mut module = codegen::new_module().ok();
     let mut seq = 0u64;
-    while let Ok(msg) = jobs.recv() {
+    let mut saved_q: VecDeque<Job> = VecDeque::new();
+    let mut block_q: VecDeque<Job> = VecDeque::new();
+    let mut region_q: VecDeque<Job> = VecDeque::new();
+    let mut disconnected = false;
+    let push_msg = |msg: Msg,
+                    module: &mut Option<(JITModule, FuncId)>,
+                    saved_q: &mut VecDeque<Job>,
+                    block_q: &mut VecDeque<Job>,
+                    region_q: &mut VecDeque<Job>| {
+        match msg {
+            Msg::Reset => {
+                *module = codegen::new_module().ok();
+            }
+            Msg::Job(job) => {
+                if matches!(job.source, Source::Saved(_)) {
+                    saved_q.push_back(job);
+                } else if job.region.units.len() > 1 {
+                    region_q.push_back(job);
+                } else {
+                    block_q.push_back(job);
+                }
+            }
+        }
+    };
+    loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        match msg {
-            Msg::Reset => module = codegen::new_module().ok(),
-            Msg::Job(job) => {
-                let Job { id, region, source } = job;
-                let from_cache = matches!(source, Source::Saved(_));
-                let (result, saved, dropped) = match module.as_mut() {
-                    Some((m, helper)) => {
-                        seq += 1;
-                        let name = format!("sh4_async_{seq}");
-                        let helper = *helper;
-                        // A panic in code generation must not take the thread down: the request
-                        // fails and its block stays interpreted.
-                        match catch_unwind(AssertUnwindSafe(|| make(m, helper, &name, &region, source))) {
-                            Ok(made) => made,
-                            Err(_) => (Err("code generation panicked".to_string()), false, false),
-                        }
-                    }
-                    None => (Err("no code generator on the compile thread".to_string()), false, false),
-                };
-                if done.send(Done { id, region, result, from_cache, saved, dropped }).is_err() {
+        if saved_q.is_empty() && block_q.is_empty() && region_q.is_empty() {
+            if disconnected {
+                break;
+            }
+            match jobs.recv() {
+                Ok(msg) => push_msg(msg, &mut module, &mut saved_q, &mut block_q, &mut region_q),
+                Err(_) => break,
+            }
+        }
+        loop {
+            match jobs.try_recv() {
+                Ok(msg) => push_msg(msg, &mut module, &mut saved_q, &mut block_q, &mut region_q),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
                     break;
                 }
             }
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(job) = saved_q.pop_front().or_else(|| block_q.pop_front()).or_else(|| region_q.pop_front()) else {
+            continue;
+        };
+        let Job { id, region, source } = job;
+        let from_cache = matches!(source, Source::Saved(_));
+        let (result, saved, dropped) = match module.as_mut() {
+            Some((m, helper)) => {
+                seq += 1;
+                let name = format!("sh4_async_{seq}");
+                let helper = *helper;
+                // A panic in code generation must not take the thread down: the request
+                // fails and its block stays interpreted.
+                match catch_unwind(AssertUnwindSafe(|| make(m, helper, &name, &region, source))) {
+                    Ok(made) => made,
+                    Err(_) => (Err("code generation panicked".to_string()), false, false),
+                }
+            }
+            None => (Err("no code generator on the compile thread".to_string()), false, false),
+        };
+        if done.send(Done { id, region, result, from_cache, saved, dropped }).is_err() {
+            break;
         }
     }
 }

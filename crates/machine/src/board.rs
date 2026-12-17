@@ -671,6 +671,7 @@ impl Board {
             return if self.quiet_unit(job, start, mode, dst, fp) { cap } else { 0 };
         }
         // Incrementing stream: frame `k` covers `[start + k*unit, start + (k+1)*unit)`.
+        let start = phys(start);
         let bank_end = if Self::sdram_index(start).is_some() {
             SDRAM_BASE + SDRAM_SIZE as u32
         } else if self.xt_ram_index(start).is_some() {
@@ -2006,6 +2007,20 @@ mod dreq_tests {
         frames(&mut b, 1);
         let next = idle::Footprint::new(&[(SDRAM_DST + 32, SDRAM_DST + 36)], &[]);
         assert_eq!(b.quiet_horizon(&next, u64::MAX), b.dsp.frame_cycle(0), "the next unit is the one at SDRAM_DST + 32");
+    }
+
+    #[test]
+    fn quiet_horizon_accepts_p1_and_p2_dma_addresses() {
+        let mut b = xt();
+        // Real SH-4 firmware programs DMAC SAR/DAR with P1 (0x8C..) or P2 (0xAC..) addresses.
+        let p1_src = SDRAM_SRC | 0x8000_0000;
+        let p2_dst = SDRAM_DST | 0xA000_0000;
+        program(&mut b, 1, p1_src, WINDOW_IN, 8, CHCR_XT);
+        program(&mut b, 0, WINDOW_OUT, p2_dst, 8, CHCR_XT);
+        let far = idle::Footprint::new(&[(0x0C0F_0000, 0x0C0F_0004)], &[]);
+        assert_eq!(b.quiet_horizon(&far, u64::MAX), b.dsp.frame_cycle(7), "P1/P2 DMA buffers skip through quiet frames");
+        let reads_dst = idle::Footprint::new(&[(SDRAM_DST + 64, SDRAM_DST + 68)], &[]);
+        assert_eq!(b.quiet_horizon(&reads_dst, u64::MAX), b.dsp.frame_cycle(2), "overlap stops at physical frame 2");
     }
 
     #[test]

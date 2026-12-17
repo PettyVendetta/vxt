@@ -121,7 +121,7 @@ fn record(base: &Machine, hot_after: u32, stop: &AtomicBool) -> Result<Option<Ve
         let script_end = script.get(next).map_or(end, |(at, _)| (origin + seconds_to_cycles(*at)).min(end));
         let target = script_end.min(fork.cycles + CHUNK_CYCLES).max(fork.cycles + 1);
         fork.run_cycles(target);
-        fork.board.dsp.take_capture();
+        fork.board.dsp.clear_capture();
     }
     Ok(fork.jit.as_ref().map(|j| j.block_keys()))
 }
@@ -141,16 +141,17 @@ pub(crate) fn precompile(m: &mut Machine, keys: &[(u32, Key)], hot_after: u32, s
     let Some(jit) = jit.as_deref_mut() else {
         return 0;
     };
-    let (requests, compiled) = (jit.stats.async_requests, jit.stats.compiled);
-    jit.set_hot_after(1);
+    let mut queued = 0usize;
     for &(pc, key) in keys {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let _ = jit.lookup(board, pc, key);
+        if jit.precompile_entry(board, pc, key) {
+            queued += 1;
+        }
     }
     jit.set_hot_after(hot_after);
-    usize::try_from((jit.stats.async_requests - requests) + (jit.stats.compiled - compiled)).unwrap_or(usize::MAX)
+    queued
 }
 
 fn read_keys(path: &Path) -> io::Result<Vec<(u32, Key)>> {

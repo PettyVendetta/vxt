@@ -828,6 +828,26 @@ fn async_stepping_through_installed_block_does_not_cascade_compile_tails() {
     }
 }
 
+/// Warm-up precompilation must queue known branch-target entries even while an earlier block
+/// covering their PC is still in flight on the compile worker.
+#[test]
+fn async_precompile_entry_queues_branch_targets_inside_pending_blocks() {
+    let mut bus = TestBus::new();
+    bus.load(0x0001_0000, &[NOP; 16]);
+    let mut jit = Jit::new().expect("cranelift host");
+    jit.set_async(true).expect("compile worker");
+    let mut cpu = Cpu::new();
+    cpu.set_sr(sr::MD);
+    let key = Key::of_cpu(&cpu);
+    assert!(jit.precompile_entry(&mut bus, 0x0001_0000, key));
+    // 0x0001_0008 lies inside the block just queued at 0x0001_0000; precompile_entry must still queue it.
+    assert!(jit.precompile_entry(&mut bus, 0x0001_0008, key));
+    jit.wait_pending(&mut bus);
+    assert_eq!(jit.stats.compiled, 2);
+    assert!(jit.lookup(&mut bus, 0x0001_0000, key).is_some());
+    assert!(jit.lookup(&mut bus, 0x0001_0008, key).is_some());
+}
+
 #[test]
 fn delayed_slot_fpscr_change_does_not_chain_under_old_key() {
     // fadd; bra back to it with `lds r0,fpscr` in the slot. r0 sets PR, which the next
