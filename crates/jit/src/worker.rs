@@ -288,9 +288,10 @@ fn define_saved_entry(m: &mut JITModule, helper: FuncId, name: &str, entry: &Sav
     Ok(Built { func, counters: Box::new([]), kinds: Vec::new(), nanos })
 }
 
-/// Put the calling compile thread in the utility `QoS` class (macOS), so compiling never competes
-/// with the host's audio threads or the emulation thread. A pending block simply runs in the
-/// interpreter a little longer. No effect elsewhere.
+/// Put the calling compile thread in a background scheduling class (`QOS_CLASS_UTILITY` on macOS,
+/// `THREAD_PRIORITY_BELOW_NORMAL` on Windows), so compiling never competes with the host's audio
+/// threads or the emulation thread. A pending block simply runs in the interpreter a little
+/// longer. No effect elsewhere.
 #[cfg(target_os = "macos")]
 pub(crate) fn background_qos() {
     /// `QOS_CLASS_UTILITY` from `<sys/qos.h>`.
@@ -303,7 +304,20 @@ pub(crate) fn background_qos() {
     let _ = unsafe { pthread_set_qos_class_self_np(UTILITY, 0) };
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub(crate) fn background_qos() {
+    /// `THREAD_PRIORITY_BELOW_NORMAL`.
+    const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+    }
+    // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for the calling thread, and
+    // `SetThreadPriority` only lowers the calling thread's scheduling priority.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) fn background_qos() {}
 
 #[cfg(test)]

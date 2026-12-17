@@ -96,7 +96,7 @@ enum Chip {
 impl Chip {
     /// A chip in power-on state, in `engine`, with the board's 44.1 kHz external clock present
     /// (required by VC-1 D-50, which leaves ESP internal clock bit `cfg[2].7` clear).
-    fn power_on(engine: DspEngine) -> Self {
+    fn power_on(engine: DspEngine, background: bool) -> Self {
         match engine {
             DspEngine::Interpreter => {
                 let mut c = Box::new(Esp19::new());
@@ -104,7 +104,7 @@ impl Chip {
                 Self::Interpreter(c)
             }
             DspEngine::Native => {
-                let mut c = Box::new(native_chip());
+                let mut c = Box::new(native_chip(background));
                 c.set_external_clock(true);
                 Self::Native(c)
             }
@@ -112,8 +112,8 @@ impl Chip {
     }
 
     /// A chip in `engine` with the state of `image` (a chip state image from either engine).
-    fn from_image(engine: DspEngine, image: &[u8]) -> Self {
-        let mut chip = Self::power_on(engine);
+    fn from_image(engine: DspEngine, background: bool, image: &[u8]) -> Self {
+        let mut chip = Self::power_on(engine, background);
         chip.import(image);
         chip.set_external_clock(true);
         chip
@@ -213,9 +213,12 @@ impl Chip {
     }
 }
 
-/// The native engine's chip, compiled synchronously so that results do not depend on timing.
-fn native_chip() -> NativeEsp {
-    NativeEsp::new(19, NativeKernels::Native, Compile::Synchronous).expect("ERAM 2^19 is a supported size")
+/// The native engine's chip: synchronous by default so tests and offline renders do not depend on
+/// timing, or background-compiled when driving real-time audio so patch changes do not stall the
+/// audio worker thread.
+fn native_chip(background: bool) -> NativeEsp {
+    let mode = if background { Compile::Background } else { Compile::Synchronous };
+    NativeEsp::new(19, NativeKernels::Native, mode).expect("ERAM 2^19 is a supported size")
 }
 
 /// Most external audio input frames held at once. Older frames are dropped beyond this.
@@ -259,6 +262,9 @@ pub struct Dsp {
     pub time_program: bool,
     /// Wall time spent in the chip's program pass, per frame (diagnostics, not snapshotted).
     run_time: std::time::Duration,
+    /// Whether `DspEngine::Native` compiles ESP kernels on a background thread (off by default for
+    /// deterministic tests; enabled by the real-time engine worker). Transient.
+    native_background: bool,
 }
 
 /// The DSP cost report of [`Dsp::cost`].
@@ -294,13 +300,14 @@ impl Dsp {
             dint_total: 0,
             time_program: false,
             run_time: std::time::Duration::ZERO,
+            native_background: false,
         }
     }
 
     /// A DSP in power-on state, running `engine`.
     #[must_use]
     pub fn new(engine: DspEngine) -> Self {
-        Self::with_chip(Chip::power_on(engine), 0, VecDeque::new(), VecDeque::new())
+        Self::with_chip(Chip::power_on(engine, false), 0, VecDeque::new(), VecDeque::new())
     }
 
     /// The engine running the chip.
@@ -314,7 +321,21 @@ impl Dsp {
     pub fn set_engine(&mut self, engine: DspEngine) {
         if self.chip.engine() != engine {
             let image = self.chip.export();
-            self.chip = Chip::from_image(engine, &image);
+            self.chip = Chip::from_image(engine, self.native_background, &image);
+        }
+    }
+
+    /// Choose whether `DspEngine::Native` compiles newly loaded ESP microcode on a background
+    /// thread (`true`, used by the real-time engine worker so patch switches do not stall audio)
+    /// or synchronously (`false`, the default for deterministic tests and offline renders).
+    pub fn set_native_background_compile(&mut self, background: bool) {
+        if self.native_background == background {
+            return;
+        }
+        self.native_background = background;
+        if self.chip.engine() == DspEngine::Native {
+            let image = self.chip.export();
+            self.chip = Chip::from_image(DspEngine::Native, background, &image);
         }
     }
 
@@ -585,6 +606,7 @@ impl Dsp {
         let bytes = bincode::serde::encode_to_vec(self, bincode::config::standard()).map_err(|e| e.to_string())?;
         let (mut d, _): (Self, usize) =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).map_err(|e| e.to_string())?;
+        d.set_native_background_compile(self.native_background);
         d.set_engine(self.engine());
         Ok(d)
     }

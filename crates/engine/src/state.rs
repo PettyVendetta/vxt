@@ -1096,6 +1096,7 @@ pub(crate) fn resume(m: &mut Machine, opts: &Options) -> Result<(), String> {
         m.set_block_timing(opts.jit_block_timing);
     }
     m.board.dsp_enabled = true;
+    m.board.dsp.set_native_background_compile(opts.jit_async);
     m.board.dsp.set_engine(opts.dsp_engine);
     m.board.dsp.set_capture_limit(usize::MAX);
     Ok(())

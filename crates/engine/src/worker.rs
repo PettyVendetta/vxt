@@ -584,6 +584,7 @@ fn prepare(m: &mut Machine, opts: &Options) -> Result<()> {
         m.set_block_timing(opts.jit_block_timing);
     }
     m.board.dsp_enabled = true;
+    m.board.dsp.set_native_background_compile(opts.jit_async);
     m.board.dsp.set_engine(opts.dsp_engine);
     m.board.irl_sources.clear();
     setup::enable_audio(m, opts.audio_period);
@@ -1087,6 +1088,7 @@ fn play(
     let mut flows = FlowRunner::new();
     // `.p00` patches were written and their Program Change has not left the outbox yet.
     let mut patches_pending = false;
+    let sleeper = crate::qos::IdleSleeper::new();
     while !stop.load(Ordering::Relaxed) {
         // A state saved on a DISK screen: back to PATCH PLAY first, under the load mute.
         if let Some(restored) = settle_peek(&mut peek, Instant::now(), &mut abandoned_looks.0) {
@@ -1320,7 +1322,7 @@ fn play(
                 continue;
             }
             publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
-            std::thread::sleep(IDLE_SLEEP);
+            sleeper.sleep(IDLE_SLEEP);
             continue;
         }
         let burst = Instant::now();
