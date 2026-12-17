@@ -229,7 +229,7 @@ fn extras(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot, origin: Pos2) {
     small_button(ui.painter(), origin, panic_area, "PANIC", down, PANIC_TEXT);
     panic.on_hover_text("PANIC: all notes off, releases every held note.");
 
-    let (led, word) = skin::state_of(snap);
+    let (led, word) = skin::state_of(snap, state.compiling);
     let readouts = editor::readouts(state, snap, word);
     let led_colour = match led {
         Led::Ready => Color32::from_rgb(0x5A, 0xA4, 0x2F),
@@ -256,6 +256,11 @@ fn extras(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot, origin: Pos2) {
     if let Some(note) = readouts.latency_note {
         let area = Area::new(EXTRA_X, 214.0 + 52.0 - 6.0, EXTRA_W, 12.0);
         let _ = ui.interact(editor::area_rect(origin, area), ui.id().with("xt-latency"), egui::Sense::hover()).on_hover_text(note);
+    }
+    if state.compiling.is_some() {
+        // The state word is COMPILING while a JIT backlog is shown: its reason is on hover.
+        let area = Area::new(EXTRA_X, 214.0, EXTRA_W, 12.0);
+        let _ = ui.interact(editor::area_rect(origin, area), ui.id().with("xt-compiling"), egui::Sense::hover()).on_hover_text(skin::COMPILING_TIP);
     }
 }
 

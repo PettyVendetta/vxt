@@ -77,9 +77,13 @@ pub enum Led {
     Idle,
 }
 
-/// The LED and the state word the status strip shows for a snapshot.
+/// Shown on hover where the screens name a JIT compile backlog.
+pub const COMPILING_TIP: &str = "Compiling the synth's code for this computer. Until it finishes, the CPU runs higher and audio can drop out. This happens once after an update or after the cache is cleared.";
+
+/// The LED and the state word the status strip shows for a snapshot. `compiling` is the JIT
+/// backlog's percent while one is shown: a ready engine with a backlog says COMPILING.
 #[must_use]
-pub fn state_of(snap: &Snapshot) -> (Led, &'static str) {
+pub fn state_of(snap: &Snapshot, compiling: Option<f32>) -> (Led, &'static str) {
     if snap.error.is_some() {
         return (Led::Warn, "ERROR");
     }
@@ -88,6 +92,7 @@ pub fn state_of(snap: &Snapshot) -> (Led, &'static str) {
         None | Some(Status::Starting | Status::Booting { .. }) => (Led::Busy, "BOOTING\u{2026}"),
         Some(Status::LoadingSnapshot) => (Led::Busy, "LOADING\u{2026}"),
         Some(Status::Compiling { .. }) => (Led::Busy, "COMPILING\u{2026}"),
+        Some(Status::Ready { .. }) if compiling.is_some() => (Led::Busy, "COMPILING\u{2026}"),
         Some(Status::Ready { .. }) => {
             let dropouts = snap.stats.map_or(0, |s| s.underrun_calls);
             (if dropouts > 0 { Led::Warn } else { Led::Ready }, "READY")
@@ -313,7 +318,7 @@ mod tests {
         let compiling = snap(Some(Status::Compiling { percent: 63.4 }), Some("a.zip"), None);
         assert_eq!(loading_of(&compiling, false), Some(Loading::Compiling(63.4)));
         assert_eq!(loading_of(&compiling, true), Some(Loading::Compiling(63.4)));
-        assert_eq!(state_of(&compiling), (Led::Busy, "COMPILING\u{2026}"));
+        assert_eq!(state_of(&compiling, None), (Led::Busy, "COMPILING\u{2026}"));
         assert_eq!(
             loading_of(&snap(Some(Status::Compiling { percent: 140.0 }), Some("a.zip"), None), false),
             Some(Loading::Compiling(100.0))
@@ -339,6 +344,18 @@ mod tests {
         assert_eq!(Loading::Compiling(63.4).bar(), Bar::Fraction(0.634));
         assert_eq!(Loading::ReadingSnapshot.bar(), Bar::Moving);
         assert_eq!(Loading::NoPackage.bar(), Bar::Hidden);
+    }
+
+    #[test]
+    fn the_state_word_says_compiling_only_while_a_backlog_is_shown() {
+        let ready = Snapshot {
+            package: Some("a.zip".into()),
+            status: Some(Status::Ready { from_cache: true, elapsed: std::time::Duration::ZERO }),
+            error: None,
+            stats: None,
+        };
+        assert_eq!(state_of(&ready, Some(42.0)), (Led::Busy, "COMPILING\u{2026}"));
+        assert_eq!(state_of(&ready, None), (Led::Ready, "READY"));
     }
 
     #[test]

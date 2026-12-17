@@ -146,6 +146,9 @@ pub struct State {
     pub(crate) last_stats: Option<(Instant, Stats)>,
     pub(crate) speed: Option<f64>,
     pub(crate) cpu_load: Option<f64>,
+    /// The JIT compile backlog's tracker, and the percent it shows while one is on screen.
+    pub(crate) backlog: crate::compile_backlog::Backlog,
+    pub(crate) compiling: Option<f32>,
     /// The package file dialog while it is open. Polled once per frame, never blocked on.
     pub(crate) pending_pick: Arc<Mutex<Option<PickFuture>>>,
     /// The SOUNDS tab's samples, presets, projects, PC card and reset.
@@ -195,6 +198,8 @@ impl State {
             last_stats: None,
             speed: None,
             cpu_load: None,
+            backlog: crate::compile_backlog::Backlog::default(),
+            compiling: None,
             pending_pick: Arc::new(Mutex::new(None)),
             sounds: sounds::Sounds::default(),
             settled_scale: None,
@@ -413,7 +418,16 @@ fn adopt_hub_card(state: &mut State) {
 /// Speed and CPU load, sampled from the engine's counters about twice a second.
 #[allow(clippy::cast_precision_loss, reason = "counters stay far below 2^52 in a session")]
 fn sample_rates(state: &mut State) {
-    let Some(now_stats) = state.hub.snapshot().stats else {
+    let snap = state.hub.snapshot();
+    // Only a running engine shows the backlog: while it boots, the loading screen already says
+    // what it is compiling.
+    if let (Some(Status::Ready { .. }), Some(counts)) = (&snap.status, snap.stats) {
+        state.compiling = state.backlog.step(counts.jit_pending, counts.jit_compiled, Instant::now());
+    } else {
+        state.backlog.reset();
+        state.compiling = None;
+    }
+    let Some(now_stats) = snap.stats else {
         state.last_stats = None;
         state.speed = None;
         state.cpu_load = None;
@@ -452,7 +466,7 @@ const DOT_BUSY: Color32 = Color32::from_rgb(0xE0, 0x9A, 0x2A);
 const DOT_ERROR: Color32 = Color32::from_rgb(0xE0, 0x36, 0x2A);
 
 /// The status text and dot colour for a snapshot (shown in the SETUP popover).
-fn status_pill(snap: &Snapshot) -> (String, Color32) {
+fn status_pill(snap: &Snapshot, compiling: Option<f32>) -> (String, Color32) {
     if let Some(error) = &snap.error {
         return (format!("Error: {error}"), DOT_ERROR);
     }
@@ -462,7 +476,10 @@ fn status_pill(snap: &Snapshot) -> (String, Color32) {
         Some(Status::LoadingSnapshot) => ("Loading snapshot".into(), DOT_BUSY),
         Some(Status::Booting { percent }) => (format!("Booting {percent:.0}%"), DOT_BUSY),
         Some(Status::Compiling { percent }) => (format!("Compiling {percent:.0}%"), DOT_BUSY),
-        Some(Status::Ready { .. }) => ("Ready".into(), DOT_READY),
+        Some(Status::Ready { .. }) => match compiling {
+            Some(percent) => (format!("Compiling {percent:.0}%"), DOT_BUSY),
+            None => ("Ready".into(), DOT_READY),
+        },
         Some(Status::Failed(message)) => (format!("Error: {message}"), DOT_ERROR),
     }
 }
@@ -679,7 +696,7 @@ pub(crate) fn dispatch(state: &mut State, actions: Vec<NativeAction>) {
 
 /// The engine's light and readouts for the screen's SETUP key.
 pub(crate) fn engine_info(state: &State, snap: &Snapshot) -> native_ui::EngineInfo {
-    let (led, word) = skin::state_of(snap);
+    let (led, word) = skin::state_of(snap, state.compiling);
     let r = readouts(state, snap, word);
     let light = match led {
         skin::Led::Idle => native_ui::EngineLight::Idle,
@@ -703,6 +720,7 @@ pub(crate) fn engine_info(state: &State, snap: &Snapshot) -> native_ui::EngineIn
             crate::update::Status::Available(release) => Some(release.tag),
             _ => None,
         },
+        compiling: state.compiling,
     }
 }
 
@@ -1213,7 +1231,7 @@ fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
 /// The SETUP settings as one list: the status line, then GENERAL, SOUNDS, DISPLAY and ENGINE, each
 /// under its heading, with a rule between sections.
 pub(crate) fn setup_sections(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
-    let (text, dot) = status_pill(snap);
+    let (text, dot) = status_pill(snap, state.compiling);
     status_line(ui, &text, dot);
     if let Some(note) = state.hub.restore_note() {
         ui.add_space(6.0);
@@ -2279,28 +2297,40 @@ mod tests {
     #[test]
     fn pill_text_for_a_missing_package_and_errors() {
         let none = Snapshot { package: None, status: None, error: None, stats: None };
-        assert_eq!(status_pill(&none).0, "No package");
+        assert_eq!(status_pill(&none, None).0, "No package");
         let failed = Snapshot {
             package: None,
             status: Some(Status::Failed("bad zip".into())),
             error: None,
             stats: None,
         };
-        assert_eq!(status_pill(&failed).0, "Error: bad zip");
+        assert_eq!(status_pill(&failed, None).0, "Error: bad zip");
         let booting = Snapshot {
             package: None,
             status: Some(Status::Booting { percent: 42.4 }),
             error: None,
             stats: None,
         };
-        assert_eq!(status_pill(&booting).0, "Booting 42%");
+        assert_eq!(status_pill(&booting, None).0, "Booting 42%");
         let compiling = Snapshot {
             package: None,
             status: Some(Status::Compiling { percent: 63.4 }),
             error: None,
             stats: None,
         };
-        assert_eq!(status_pill(&compiling).0, "Compiling 63%");
+        assert_eq!(status_pill(&compiling, None).0, "Compiling 63%");
+    }
+
+    #[test]
+    fn pill_shows_the_backlog_percent_once_the_engine_is_ready() {
+        let ready = Snapshot {
+            package: None,
+            status: Some(Status::Ready { from_cache: true, elapsed: std::time::Duration::ZERO }),
+            error: None,
+            stats: None,
+        };
+        assert_eq!(status_pill(&ready, None), ("Ready".into(), DOT_READY));
+        assert_eq!(status_pill(&ready, Some(42.0)), ("Compiling 42%".into(), DOT_BUSY));
     }
 
     /// A `.p00`-shaped file of `len` bytes with the header fields `p00::parse` checks.

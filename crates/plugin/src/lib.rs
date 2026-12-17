@@ -12,6 +12,7 @@
 mod buffer;
 mod cancel_tcp;
 mod clock;
+mod compile_backlog;
 mod config;
 pub mod editor;
 mod controller;

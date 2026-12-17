@@ -170,6 +170,9 @@ pub struct EngineInfo {
     /// The new release's tag (e.g. `v0.1.2`) when an update is available, else None. Draws the dot
     /// on the SETUP key and names the release in its tooltip.
     pub update: Option<String>,
+    /// The percent of the JIT backlog compiled, while a backlog is shown; None otherwise. Draws the
+    /// COMPILING pill under the system keys.
+    pub compiling: Option<f32>,
 }
 
 /// One level knob as the screens show it.
@@ -710,6 +713,33 @@ pub(crate) fn system_keys(ui: &mut egui::Ui, rect: Rect, engine: &EngineInfo, ac
     };
     setup_resp.on_hover_text(tip);
     panic_resp.on_hover_text("PANIC: all notes off, releases every held note.");
+    if let Some(percent) = engine.compiling {
+        compiling_pill(ui, group, percent);
+    }
+}
+
+/// The text of the COMPILING pill: the backlog's percent, to the nearest whole number.
+pub(crate) fn compiling_label(percent: f32) -> String {
+    format!("COMPILING {percent:.0}%")
+}
+
+/// The COMPILING pill under the system keys, right-aligned to `keys`: the text, and a bar along the
+/// bottom edge that fills with the percent. It is painted on the foreground layer so the panel
+/// beneath does not cover it, and its hover says why the CPU runs high.
+fn compiling_pill(ui: &mut egui::Ui, keys: Rect, percent: f32) {
+    let text = compiling_label(percent);
+    let font = font_mono(ui.painter(), 7.5);
+    let text_width = ui.painter().layout_no_wrap(text.clone(), font.clone(), theme::ACCENT).size().x;
+    let width = text_width + 16.0;
+    let rect = Rect::from_min_size(Pos2::new(keys.right() - width, keys.bottom() + 8.0), Vec2::new(width, 18.0));
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.id().with("compiling_pill")));
+    painter.rect_filled(rect, CornerRadius::same(2), theme::with_alpha(theme::VOID, 230));
+    painter.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0_f32, theme::HAIRLINE_HI), StrokeKind::Inside);
+    painter.text(rect.center(), Align2::CENTER_CENTER, text, font, theme::ACCENT);
+    let fill = (rect.width() - 2.0) * percent.clamp(0.0, 100.0) / 100.0;
+    let bar = Rect::from_min_size(Pos2::new(rect.left() + 1.0, rect.bottom() - 3.0), Vec2::new(fill, 2.0));
+    painter.rect_filled(bar, CornerRadius::ZERO, theme::ACCENT);
+    ui.interact(rect, ui.id().with("compiling_pill"), Sense::hover()).on_hover_text(crate::skin::COMPILING_TIP);
 }
 
 /// The `IN` and `OUT` level rings, ending at `right`: each a label and a ring that shows the
@@ -1433,6 +1463,12 @@ pub(crate) mod tests {
     }
 
     /// The V-Synth navigation line: its seven pages, then SETUP, and the labels fit the 640 pt screen.
+    #[test]
+    fn the_compiling_pill_rounds_the_percent() {
+        assert_eq!(compiling_label(42.4), "COMPILING 42%");
+        assert_eq!(compiling_label(99.6), "COMPILING 100%");
+    }
+
     #[test]
     fn the_v_synth_nav_lists_its_pages_then_setup_and_fits_the_screen() {
         let labels = nav_labels(&Page::ALL.map(Page::label));
