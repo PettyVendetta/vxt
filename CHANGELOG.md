@@ -2,6 +2,12 @@
 
 Each release's notes. The section of a version also goes into its GitHub release.
 
+## 0.2.3
+
+### Fixed
+
+- The JIT compiles the SH-4's multiply-accumulate as a multiply and an add, so on x86 CPUs without FMA3 it no longer calls a slow C-runtime routine millions of times a second.
+
 ## 0.2.2
 
 ### New
