@@ -399,7 +399,8 @@ and `poc --jit` keeps the synchronous path.
   purpose: a partial compile, or a start without a writable cache, keeps the return at once and the
   install while audio plays. A cache that cannot be written never fills, so it would make every
   start wait.
-  The learned list (`{hash}-v{SNAPSHOT_VERSION}-jit-learned.keys` in the cache directory) holds the
+  The learned list (`{hash}-v{SNAPSHOT_VERSION}-jit-learned.keys` in the cache directory, and
+  `{hash}-vc1-…` and `{hash}-vc2-…` for the V-Card modes, which have no scripted session) holds the
   entry points the live JIT compiled in earlier sessions, such as program changes in the user's own
   sounds, which the scripted session does not reach. The worker saves it every 60 s while playing
   (when the JIT has compiled since the last save) and when the engine stops, merged with the previous
