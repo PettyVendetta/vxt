@@ -11,6 +11,8 @@ const SHOW_AFTER: Duration = Duration::from_millis(500);
 const HIDE_PENDING: u64 = 8;
 /// How long pending must stay below `HIDE_PENDING` before the backlog hides.
 const HIDE_AFTER: Duration = Duration::from_secs(1);
+/// A gap between samples longer than this (window closed or hidden) makes the tracker start over.
+const STALE_AFTER: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default)]
 pub(crate) struct Backlog {
@@ -18,6 +20,8 @@ pub(crate) struct Backlog {
     building: Option<(Instant, u64)>,
     /// While shown.
     shown: Option<Shown>,
+    /// The time of the previous `step`.
+    last: Option<Instant>,
 }
 
 /// A backlog on screen.
@@ -36,6 +40,21 @@ impl Backlog {
     /// Feed one sample; returns Some(percent 0..=100) while the backlog is shown, else None.
     #[allow(clippy::cast_precision_loss, reason = "job counts stay far below 2^24")]
     pub(crate) fn step(&mut self, pending: u64, compiled: u64, now: Instant) -> Option<f32> {
+        if let Some(last) = self.last {
+            if now.saturating_duration_since(last) > STALE_AFTER {
+                self.reset();
+            }
+        }
+        let base = self
+            .shown
+            .as_ref()
+            .map(|shown| shown.base)
+            .or_else(|| self.building.map(|(_, base)| base));
+        if base.is_some_and(|base| compiled < base) {
+            // The count went backwards: the engine was replaced.
+            self.reset();
+        }
+        self.last = Some(now);
         if self.shown.is_none() {
             if pending < SHOW_PENDING {
                 self.building = None;
@@ -65,6 +84,7 @@ impl Backlog {
             let since = *shown.quiet_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= HIDE_AFTER {
                 self.reset();
+                self.last = Some(now);
                 return None;
             }
         } else {
@@ -144,6 +164,26 @@ mod tests {
         assert!(backlog.step(2, 1000, at(t0, 1000)).is_some());
         assert!(backlog.step(2, 1000, at(t0, 1500)).is_some());
         assert_eq!(backlog.step(2, 1000, at(t0, 2000)), None);
+    }
+
+    #[test]
+    fn a_gap_between_samples_starts_over() {
+        let t0 = Instant::now();
+        let mut backlog = shown_since(t0);
+        let later = at(t0, 2000);
+        assert_eq!(backlog.step(40, 1000, later), None);
+        assert_eq!(backlog.step(40, 1000, at(later, 499)), None);
+        assert!(backlog.step(40, 1000, at(later, 500)).is_some());
+    }
+
+    #[test]
+    fn a_replaced_engine_starts_over() {
+        let t0 = Instant::now();
+        let mut backlog = shown_since(t0);
+        assert_eq!(backlog.step(40, 10, at(t0, 600)), None);
+        assert_eq!(backlog.step(40, 10, at(t0, 600)), None);
+        let percent = backlog.step(40, 30, at(t0, 1100)).expect("shown again");
+        assert!((percent - 100.0 * 20.0 / 60.0).abs() < 0.01, "{percent}");
     }
 
     #[test]
