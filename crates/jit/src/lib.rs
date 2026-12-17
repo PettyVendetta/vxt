@@ -761,11 +761,20 @@ impl Jit {
     /// it should be compiled now; false while the host should interpret it.
     fn tier_up(&mut self, pc: u32, key: Key, from_run: bool) -> bool {
         if self.hot_after <= 1 {
-            // In exact timing, an event-cap stop or interrupt return (`RTE`) often lands at a
-            // random interior PC of an already-compiled block; interpret the short tail until the
-            // next block head unless that exact interior PC runs hot. In block timing, blocks run
-            // to completion so interior PCs are real branch targets and compile immediately.
-            if self.block_timing || self.stats.runs == 0 || !self.interior.contains_key(&pc) {
+            // In exact timing, an event-cap stop, interrupt return (`RTE`), or an async block
+            // installing while the CPU is still stepping through its body often lands at an
+            // interior PC of an already-compiled block; interpret the short tail until the next
+            // block head unless that exact interior PC runs hot. In block timing, blocks run to
+            // completion so interior PCs reached from compiled code are real branch targets and
+            // compile immediately.
+            if !self.interior.contains_key(&pc) || (self.block_timing && (from_run || self.worker.is_none())) {
+                return true;
+            }
+            // Before any compiled block has run in synchronous mode, allow direct unit-test
+            // lookups of an interior PC; in async mode `stats.runs` stays 0 while stepping through
+            // a just-installed block, which otherwise cascades into compiling an overlapping block
+            // every few steps.
+            if self.stats.runs == 0 && self.worker.is_none() {
                 return true;
             }
             let seen = self.cold.entry((pc, key)).or_insert(0);

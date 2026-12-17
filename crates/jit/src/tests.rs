@@ -800,6 +800,34 @@ fn lookups_inside_a_live_block_after_interpreted_steps_do_not_compile_a_tail() {
     assert_eq!(jit.stats.compiled, 2);
 }
 
+/// In async mode with `hot_after <= 1`, stepping through the interior of a block that finishes
+/// installing before the CPU reaches its end must not cascade into compiling overlapping tail
+/// blocks while `stats.runs == 0` (in either exact or block timing).
+#[test]
+fn async_stepping_through_installed_block_does_not_cascade_compile_tails() {
+    for block_timing in [false, true] {
+        let mut bus = TestBus::new();
+        bus.load(0x0001_0000, &[NOP; 32]);
+        let mut jit = Jit::new().expect("cranelift host");
+        jit.set_block_timing(block_timing);
+        jit.set_async(true).expect("compile worker");
+        let mut cpu = Cpu::new();
+        cpu.set_sr(sr::MD);
+        let key = Key::of_cpu(&cpu);
+        assert!(jit.lookup(&mut bus, 0x0001_0000, key).is_none());
+        jit.wait_pending(&mut bus);
+        assert_eq!(jit.stats.compiled, 1);
+        for step in 1..32u32 {
+            assert!(jit.lookup(&mut bus, 0x0001_0000 + step * 2, key).is_none());
+            jit.wait_pending(&mut bus);
+        }
+        assert_eq!(
+            jit.stats.compiled, 1,
+            "block_timing={block_timing}: stepping through an installed block's interior must not cascade-compile tails"
+        );
+    }
+}
+
 #[test]
 fn delayed_slot_fpscr_change_does_not_chain_under_old_key() {
     // fadd; bra back to it with `lds r0,fpscr` in the slot. r0 sets PR, which the next
