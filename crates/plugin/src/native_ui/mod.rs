@@ -1462,13 +1462,13 @@ pub(crate) mod tests {
         writer.write_image_data(rgba).expect("png data");
     }
 
-    /// The V-Synth navigation line: its seven pages, then SETUP, and the labels fit the 640 pt screen.
     #[test]
     fn the_compiling_pill_rounds_the_percent() {
         assert_eq!(compiling_label(42.4), "COMPILING 42%");
         assert_eq!(compiling_label(99.6), "COMPILING 100%");
     }
 
+    /// The V-Synth navigation line: its seven pages, then SETUP, and the labels fit the 640 pt screen.
     #[test]
     fn the_v_synth_nav_lists_its_pages_then_setup_and_fits_the_screen() {
         let labels = nav_labels(&Page::ALL.map(Page::label));
