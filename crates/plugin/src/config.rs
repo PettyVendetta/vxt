@@ -29,10 +29,16 @@ pub fn app_support_dir() -> Option<PathBuf> {
     }
 }
 
-/// Boot snapshots live here.
+/// The cache folder of this plugin version: boot snapshots, JIT code and the JIT's entry-point
+/// lists. Everything in it is generated, and each version has its own folder, so a new version
+/// never runs on files an older one wrote.
 #[must_use]
 pub fn cache_dir() -> Option<PathBuf> {
-    app_support_dir().map(|d| d.join("cache"))
+    app_support_dir().map(|d| versioned_cache(&d))
+}
+
+fn versioned_cache(app_support: &Path) -> PathBuf {
+    app_support.join("cache").join(env!("CARGO_PKG_VERSION"))
 }
 
 /// The package path from the first source that names one: `persisted`, then the environment,
@@ -152,6 +158,12 @@ fn parse_config_package(text: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cache_folder_is_named_after_the_plugin_version() {
+        let dir = versioned_cache(Path::new("/support"));
+        assert_eq!(dir, Path::new("/support/cache").join(env!("CARGO_PKG_VERSION")));
+    }
 
     #[test]
     fn config_line_is_parsed_with_comments() {
