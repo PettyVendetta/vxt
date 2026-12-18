@@ -17,17 +17,23 @@
 //!   seeds the store. Text that does not decode is kept as it is and the error recorded; one of a
 //!   later layout version is pinned too, as this build cannot read it and must not write over it.
 //!
-//! **Rebuild.** Only the first engine start after the host loads a state may rebuild the work
-//! (see [`Phase`]): when that start did not use the delta (`RestoreReport::Fresh`, or there was
-//! none), the V-Synth OS runs and the host gave a copy that decodes, the refresher sends
-//! `FlowRequest::RestoreWork` with it once the engine is ready. A copy the host gives while such a
-//! start is pending is pinned at once, before any refresh can replace it with the fresh boot's;
-//! the pin goes when the delta turns out restored, or after a rebuild that brought everything
-//! back. A rebuild that did not keeps the copy pinned (the samples that failed stay in it).
-//! Switching the V-Card, choosing another package, Reset to factory and later restarts never
-//! rebuild. The host setting again the state the engine was started from is no load at all: the
-//! phase, the copy and the pin stay as they are (see `MachineState::set`). The editor's SETUP
-//! shows what happened ([`Hub::restore_note`]).
+//! **Rebuild.** Two engine starts may rebuild the work (see [`Phase`]):
+//! - The first start after the host loads a state: when it did not use the delta
+//!   (`RestoreReport::Fresh`, or there was none), the V-Synth OS runs and the host gave a copy that
+//!   decodes, the refresher sends `FlowRequest::RestoreWork` with it once the engine is ready. A
+//!   copy the host gives while such a start is pending is pinned at once, before any refresh can
+//!   replace it with the fresh boot's; the pin goes when the delta turns out restored.
+//! - A V-Card switch back to the V-Synth, when the saved copy decodes: the delta is never applied
+//!   across a switch, so the V-Synth boots fresh, and its patches and samples come back from the
+//!   copy as the refresher last kept it (a card OS leaves the copy alone). The copy is offered and
+//!   pinned at the switch, as a host load's is.
+//!
+//! The pin goes after a rebuild that brought everything back. A rebuild that did not keeps the copy
+//! pinned (the samples that failed stay in it), and so does a switch away before the rebuild
+//! answered. Choosing another package, Reset to factory and later restarts never rebuild. The host
+//! setting again the state the engine was started from is no load at all: the phase, the copy and
+//! the pin stay as they are (see `MachineState::set`). The editor's SETUP shows what happened
+//! ([`Hub::restore_note`]).
 //!
 //! **The pin is saved with the copy** (`WorkCopy::pinned`): once a rebuild is decided the saved
 //! text is the loaded copy marked pinned, so a rebuild that fails, stops part way or never ends
@@ -488,6 +494,20 @@ impl WorkCopyState {
         lock(&self.offered).clone()
     }
 
+    /// The saved text decoded: the copy the refresher last kept, or the host's, with its samples.
+    /// `None` for no copy, and for text that could not be read (kept as it is, see
+    /// [`keep_unreadable`](Self::keep_unreadable)).
+    fn saved_copy(&self) -> Option<WorkCopy> {
+        if self.error().is_some() {
+            return None;
+        }
+        let text = self.text();
+        if text.trim().is_empty() {
+            return None;
+        }
+        WorkCopy::decode(&decode_base64(&text).ok()?).ok()
+    }
+
     /// The copy the host loaded, with the epoch of its load (read together: a load sets both
     /// under the copy's lock).
     fn offered_at(&self) -> Option<(WorkCopy, u64)> {
@@ -662,7 +682,8 @@ impl WorkCopyState {
     }
 }
 
-/// Where the rebuild after a host load stands. See the module docs.
+/// Where the rebuild after a host load, or after a V-Card switch back to the V-Synth, stands. See
+/// the module docs.
 #[derive(Debug, Default)]
 enum Phase {
     /// No rebuild is due.
@@ -671,10 +692,12 @@ enum Phase {
     /// The host set a saved state; the engine start it brings has not begun (no engine runs: the
     /// plugin's activation starts it).
     Loaded,
-    /// The first start after the host load: the engine of this generation. The decision waits for
-    /// its restore report, and for the copy.
+    /// The first start after the host load, or a switch back to the V-Synth with a copy to rebuild
+    /// (see [`Rebuild::switched`]): the engine of this generation. The decision waits for its
+    /// restore report, and for the copy.
     Started(u64),
-    /// The rebuild was sent to the engine of `generation`; `reason` is why the delta was not used.
+    /// The rebuild was sent to the engine of `generation`; `reason` is why the delta was not used
+    /// (or that a V-Card switch brought the V-Synth back).
     /// `samples` are the copy's samples, (saved number, OS name), to move their files by.
     Running { generation: u64, reason: String, samples: Vec<(u16, String)> },
 }
@@ -683,6 +706,9 @@ enum Phase {
 #[derive(Debug, Default)]
 struct Rebuild {
     phase: Phase,
+    /// Whether the phase was set by a V-Card switch back to the V-Synth, not by a host load: the
+    /// rebuild's note says so instead of why the delta was not used.
+    switched: bool,
     note: Option<(u64, String)>,
 }
 
@@ -707,6 +733,9 @@ impl HubReadBack {
 /// Why the delta was not used, for the rebuild's note, when the project had none.
 const NO_DELTA: &str = "the project had no saved machine state";
 
+/// Why the rebuild runs, for its note, after a V-Card switch back to the V-Synth.
+const SWITCHED: &str = "the V-Synth was started again after a V-Card switch";
+
 /// The note of a start that did not use its delta: why.
 fn fresh_note(report: &RestoreReport) -> String {
     match report {
@@ -718,7 +747,9 @@ fn fresh_note(report: &RestoreReport) -> String {
 impl Hub {
     /// The host set a saved state: the engine start it brings may rebuild the work.
     pub(crate) fn note_host_load(&self) {
-        lock(&self.work.rebuild).phase = Phase::Loaded;
+        let mut rebuild = lock(&self.work.rebuild);
+        rebuild.phase = Phase::Loaded;
+        rebuild.switched = false;
     }
 
     /// The host's state is set. When an engine runs and was not restarted for it (it runs that
@@ -732,25 +763,38 @@ impl Hub {
         }
     }
 
-    /// The engine of `generation` was started, for `why`. A start for the host while the load's
-    /// decision is still to come is the load's start. So is one while a rebuild runs: its engine
-    /// went before the rebuild's answer came (released after a long deactivation, or replaced), so
-    /// the rebuild did not finish, and the new engine decides again from the loaded copy. A
-    /// finished rebuild has left the phase idle, so it is not run again. Any other start ends the
-    /// chance of a rebuild. A start a newer one has replaced records nothing (two starts finishing out of
+    /// The engine of `generation` was started on `card`, for `why`. A start for the host while the
+    /// load's decision is still to come is the load's start. So is one while a rebuild runs: its
+    /// engine went before the rebuild's answer came (released after a long deactivation, or
+    /// replaced), so the rebuild did not finish, and the new engine decides again from the offered
+    /// copy. A finished rebuild has left the phase idle, so it is not run again. A V-Card switch to
+    /// the V-Synth is a start that rebuilds too, when the saved copy decodes: the copy is offered
+    /// and pinned, as a host load's is, and decided once the engine is ready. Any other start ends
+    /// the chance of a rebuild; a switch away from the V-Synth while its rebuild runs leaves the
+    /// copy pinned. A start a newer one has replaced records nothing (two starts finishing out of
     /// order): the phase follows the newest engine. Checked under the phase's lock, and a start
     /// records only after its generation is bumped, so the newer start's record always comes
-    /// after this check.
-    pub(crate) fn work_started(&self, generation: u64, why: Start) {
+    /// after this check. The card's own restore is armed here too ([`Hub::card_started`]).
+    pub(crate) fn work_started(&self, generation: u64, card: CardMode, why: Start) {
+        // Decoded before the phase's lock: a copy with its samples can take a while.
+        let switched = if why == Start::Card && card == CardMode::VSynth { self.work.saved_copy() } else { None };
         let mut rebuild = lock(&self.work.rebuild);
         if generation != self.generation() {
             return;
         }
         rebuild.phase = match (&rebuild.phase, why) {
+            _ if switched.is_some() => Phase::Started(generation),
             (Phase::Loaded | Phase::Started(_) | Phase::Running { .. }, Start::Host) => Phase::Started(generation),
             _ => Phase::Idle,
         };
+        rebuild.switched = switched.is_some();
+        // Offered under the phase's lock, as `offer_work_copy` reads the phase: the copy is pinned
+        // before any refresh of the fresh V-Synth can replace it.
+        if let Some(copy) = switched {
+            self.work.offer(copy, true);
+        }
         drop(rebuild);
+        self.card_started(generation, card, why);
         // Only a host load's start applies a saved preset: a card, a package or a reset never does
         // (they bring their own patches).
         if why != Start::Host {
@@ -870,6 +914,7 @@ impl Hub {
             return None;
         }
         let reason = match &report {
+            _ if rebuild.switched => SWITCHED.to_owned(),
             RestoreReport::Restored => {
                 rebuild.phase = Phase::Idle;
                 // The delta wins: the refresher writes the copy again. A copy saved pinned stays
@@ -981,11 +1026,17 @@ impl Hub {
         let generation = self.generation();
         let rebuilding = matches!(lock(&self.work.rebuild).phase, Phase::Running { generation: g, .. } if g == generation);
         let mut note = fresh_note(&report);
-        if rebuilding {
+        let mut add = |line: &str| {
             if !note.is_empty() {
                 note.push(' ');
             }
-            note.push_str("Rebuilding your work from its saved copy\u{2026}");
+            note.push_str(line);
+        };
+        if rebuilding {
+            add("Rebuilding your work from its saved copy\u{2026}");
+        }
+        if let Some(card) = self.card_restore_note() {
+            add(&card);
         }
         (!note.is_empty()).then_some(note)
     }
@@ -2207,7 +2258,7 @@ mod tests {
         let hub = loaded(Some(&copy()));
         let now = hub.generation();
         assert!(hub.rebuild_pending());
-        hub.work_started(now - 1, crate::hub::Start::Card);
+        hub.work_started(now - 1, CardMode::VSynth, crate::hub::Start::Card);
         assert!(hub.rebuild_pending(), "a late, older start records nothing");
 
         hub.force_started(now - 1);
@@ -2260,10 +2311,10 @@ mod tests {
         hub.stop();
     }
 
-    /// Deliberate fresh starts keep their behaviour: switching the V-Card, choosing another
+    /// Deliberate fresh starts keep their behaviour: a switch to a V-Card, choosing another
     /// package and Reset to factory never rebuild; nor does a start on a card OS.
     #[test]
-    fn card_switch_package_change_and_reset_never_rebuild() {
+    fn switch_to_a_card_package_change_and_reset_never_rebuild() {
         type Change<'a> = (&'a str, &'a dyn Fn(&Hub));
         let changes: [Change<'_>; 3] = [
             ("card switch", &|hub| hub.set_card(CardMode::Vc1)),
@@ -2285,6 +2336,71 @@ mod tests {
         let hub = loaded(Some(&copy()));
         assert_eq!(hub.rebuild_due_with(fresh(), Some(CardMode::Vc1)), None, "a card OS runs");
         assert!(hub.work_copy_pinned(), "the V-Synth work is kept");
+        hub.stop();
+    }
+
+    /// A V-Card switch back to the V-Synth rebuilds the work as the refresher last kept it, not
+    /// the copy the host loaded: offered and pinned at the switch, so no refresh of the fresh
+    /// V-Synth replaces it, and decided once the engine is ready, with the switch as the reason.
+    /// With no copy saved, the switch rebuilds nothing.
+    #[test]
+    fn switch_into_vsynth_arms_the_work_copy_rebuild() {
+        let hub = loaded(Some(&copy()));
+        assert!(hub.rebuild_due_with(fresh(), VSYNTH).is_some());
+        hub.finish_rebuild(rebuilt(0));
+        assert!(hub.keep_work_copy(Some(&holding_the_work()), CardMode::VSynth, hub.work.epoch()), "the user's work since");
+        let kept = saved(&hub);
+        assert_ne!(kept, copy());
+
+        hub.set_card(CardMode::Vc1);
+        assert_eq!(hub.rebuild_due_with(Some(RestoreReport::NotRequested), Some(CardMode::Vc1)), None, "a card OS runs");
+        assert!(!hub.work_copy_pinned());
+        hub.set_card(CardMode::VSynth);
+        assert!(hub.work_copy_pinned(), "pinned at the switch");
+        assert!(hub.rebuild_pending());
+        assert!(
+            !hub.keep_work_copy(Some(&part(1, Vec::new())), CardMode::VSynth, hub.work.epoch()),
+            "a refresh of the fresh V-Synth is not kept"
+        );
+        assert_eq!(hub.rebuild_due_with(None, VSYNTH), None, "the engine is not ready yet");
+        assert_eq!(hub.rebuild_due_with(Some(RestoreReport::NotRequested), VSYNTH), Some(kept));
+        assert_eq!(
+            hub.restore_note_with(Some(RestoreReport::NotRequested)).as_deref(),
+            Some("Rebuilding your work from its saved copy\u{2026}")
+        );
+        hub.finish_rebuild(rebuilt(0));
+        assert_eq!(
+            hub.rebuild_note().as_deref(),
+            Some("Rebuilt your work from its saved copy: 1 patches, 1 samples (the V-Synth was started again after a V-Card switch).")
+        );
+        assert!(!hub.work_copy_pinned());
+        hub.stop();
+
+        let hub = loaded(None);
+        hub.set_card(CardMode::Vc1);
+        hub.set_card(CardMode::VSynth);
+        assert!(!hub.rebuild_pending(), "no copy saved");
+        assert_eq!(hub.rebuild_due_with(Some(RestoreReport::NotRequested), VSYNTH), None);
+        hub.stop();
+    }
+
+    /// A switch away from the V-Synth while its rebuild runs: the rebuild ends unanswered and the
+    /// copy stays pinned, in the saved text too, while the card runs; the switch back rebuilds it.
+    #[test]
+    fn switch_away_mid_rebuild_keeps_the_copy_pinned() {
+        let hub = loaded(Some(&copy()));
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), Some(copy()));
+        hub.set_card(CardMode::Vc1);
+        assert!(!hub.take_rebuild_answer(), "no rebuild runs");
+        assert!(!hub.rebuild_pending(), "the card's captures are kept");
+        assert!(hub.work_copy_pinned());
+        assert_eq!(saved(&hub), pinned(copy()), "pinned in the saved text");
+        let text = hub.work_copy_text();
+        assert!(!hub.keep_work_copy(Some(&part(1, Vec::new())), CardMode::Vc1, hub.work.epoch()));
+        assert_eq!(hub.work_copy_text(), text, "a card OS leaves the copy");
+
+        hub.set_card(CardMode::VSynth);
+        assert_eq!(hub.rebuild_due_with(Some(RestoreReport::NotRequested), VSYNTH), Some(pinned(copy())), "rebuilt on the way back");
         hub.stop();
     }
 

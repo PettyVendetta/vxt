@@ -10,9 +10,21 @@
 //! gave it and the card is pinned: the record cannot be read, so the plugin must not write the
 //! card's work over it. [`CardWorkState::keep`] refuses a pinned card, and
 //! [`CardWorkState::unpin_if_held`] unpins a card only once the machine holds the record it keeps.
+//! The pin of a card with a record is saved with it (`CardWork::pinned`), so it holds when the
+//! project is opened again.
 //!
 //! The store is only a store: nothing here reads the engine, and the host save never waits for it.
 //! The text is cached and rebuilt whenever a line changes.
+//!
+//! **Restore.** A card engine's start may write the card's record back into it (see
+//! [`Hub::card_started`]): a V-Card switch to the card does, and so does a start for the host that
+//! did not use its delta (`RestoreReport::Fresh`, or none was given). A start whose delta restored
+//! does not: that machine is the truth, and the next read replaces the record. The decision is made
+//! on the refresher once the engine is ready ([`Hub::tend_card_restore`]); it pins the record and
+//! sends `FlowRequest::RestoreCard`, which the engine runs under the load mute. Whatever the answer,
+//! the record stays pinned until a later read holds it, so a restore that did not finish never lets
+//! a fresh card's read replace the saved work. Until the restore has answered, no read is taken of
+//! the card. The editor's SETUP shows what happened ([`Hub::restore_note`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -20,11 +32,15 @@ use std::time::{Duration, Instant};
 
 use nih_plug::params::persist::PersistentField;
 use vxt_engine::card_sysex::Model;
+use vxt_engine::disk::DiskError;
+#[cfg(not(test))]
+use vxt_engine::flow::FlowRequest;
+use vxt_engine::flow::{FlowReply, FlowResult};
 #[cfg(test)]
 use vxt_engine::CardImage;
-use vxt_engine::{CardMode, CardRead, CardWork, StateError};
+use vxt_engine::{CardMode, CardRead, CardWork, RestoreReport, StateError};
 
-use crate::hub::Hub;
+use crate::hub::{EngineView, Hub, Owner, Start};
 use crate::preset::PRESET_TIMEOUT;
 use crate::state::{BUSY_RETRY, FAILED_RETRY, decode_base64, encode_base64};
 
@@ -80,6 +96,23 @@ impl Inner {
             .join("\n");
     }
 
+    /// Write the line of the card in `slot` from its record, as `name=base64`, in place of the line
+    /// it has or as a new one. Nothing happens for a card with no record.
+    fn write_line(&mut self, slot: usize) {
+        let Some(record) = &self.records[slot] else { return };
+        let name = CARDS[slot].1;
+        let text = format!("{name}={}", encode_base64(&record.encode()));
+        match self.lines.iter_mut().find(|l| l.card == Some(slot)) {
+            Some(line) => line.text = text,
+            None => self.lines.push(Line {
+                key: name.to_owned(),
+                text,
+                card: Some(slot),
+            }),
+        }
+        self.rebuild();
+    }
+
     /// The store the host's text gives: each card's line that decodes to the card's model sets
     /// its record, and any other line of a card pins it. The first line of a card is the card's;
     /// a later line with the same name is kept as a line the store does not own.
@@ -96,7 +129,10 @@ impl Inner {
                 }
                 let model = CARDS[slot].2;
                 match decode_record(value, model) {
-                    Some(work) => inner.records[slot] = Some(work),
+                    Some(work) => {
+                        inner.pinned[slot] = work.pinned;
+                        inner.records[slot] = Some(work);
+                    }
                     None => inner.pinned[slot] = true,
                 }
                 Some(slot)
@@ -142,11 +178,16 @@ impl CardWorkState {
     }
 
     /// The decoded record of `card`, if it has one. `None` for the V-Synth, which keeps none.
-    #[allow(dead_code, reason = "the restore and unpin of a later task use it")]
     #[must_use]
     pub fn record(&self, card: CardMode) -> Option<CardWork> {
         let slot = slot_of(card)?;
         lock(&self.inner).records[slot].clone()
+    }
+
+    /// Whether `card` has a decoded record (without copying it, as [`record`](Self::record) does).
+    #[must_use]
+    pub fn has_record(&self, card: CardMode) -> bool {
+        slot_of(card).is_some_and(|slot| lock(&self.inner).records[slot].is_some())
     }
 
     /// Keep `read` as the record of `card` and write its line. Returns `false`, changing nothing,
@@ -156,42 +197,45 @@ impl CardWorkState {
         let Some(slot) = slot_of(card) else {
             return false;
         };
-        let (_, name, model) = CARDS[slot];
-        if read.model != model {
+        if read.model != CARDS[slot].2 {
             return false;
         }
         let mut inner = lock(&self.inner);
         if inner.pinned[slot] {
             return false;
         }
-        let text = format!("{name}={}", encode_base64(&read.encode()));
-        match inner.lines.iter_mut().find(|l| l.card == Some(slot)) {
-            Some(line) => line.text = text,
-            None => inner.lines.push(Line {
-                key: name.to_owned(),
-                text,
-                card: Some(slot),
-            }),
-        }
-        inner.records[slot] = Some(read);
-        inner.rebuild();
+        inner.records[slot] = Some(CardWork { pinned: false, ..read });
+        inner.write_line(slot);
         true
     }
 
     /// Pin `card`: [`keep`](Self::keep) changes nothing for it until [`unpin_if_held`](Self::unpin_if_held)
-    /// unpins it. Nothing happens for a card that keeps no record.
-    #[allow(dead_code, reason = "the restore and unpin of a later task use it")]
+    /// unpins it. A card with a record has its line written again with the record marked pinned
+    /// (once: a record marked already is left as it is), so the pin holds in the saved project. A
+    /// card whose line did not decode keeps the line as the host gave it. Nothing happens for a card
+    /// that keeps no record. Encodes the record: on the refresher, never on a host callback.
     pub fn pin(&self, card: CardMode) {
-        if let Some(slot) = slot_of(card) {
-            lock(&self.inner).pinned[slot] = true;
+        let Some(slot) = slot_of(card) else { return };
+        let mut inner = lock(&self.inner);
+        inner.pinned[slot] = true;
+        if let Some(record) = inner.records[slot].as_mut().filter(|r| !r.pinned) {
+            record.pinned = true;
+            inner.write_line(slot);
         }
+    }
+
+    /// Whether `card` is pinned (see [`pin`](Self::pin)) (tests only).
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_pinned(&self, card: CardMode) -> bool {
+        slot_of(card).is_some_and(|slot| lock(&self.inner).pinned[slot])
     }
 
     /// Unpin `card` and return `true`, when it has a decoded record that `read` holds (see
     /// [`CardWork::holds`]): the machine has the work the record keeps, so a later keep may replace
-    /// it. Otherwise the pin stays, and so does a card whose host line did not decode, which has no
-    /// record to be held. `read` must be a read of the card; another card's returns `false`.
-    #[allow(dead_code, reason = "the restore and unpin of a later task use it")]
+    /// it. A record marked pinned has its line written again unmarked. Otherwise the pin stays, and
+    /// so does a card whose host line did not decode, which has no record to be held. `read` must be
+    /// a read of the card; another card's returns `false`.
     pub fn unpin_if_held(&self, card: CardMode, read: &CardWork) -> bool {
         let Some(slot) = slot_of(card) else {
             return false;
@@ -205,6 +249,10 @@ impl CardWorkState {
             .is_some_and(|record| read.holds(record));
         if held {
             inner.pinned[slot] = false;
+            if let Some(record) = inner.records[slot].as_mut().filter(|r| r.pinned) {
+                record.pinned = false;
+                inner.write_line(slot);
+            }
         }
         held
     }
@@ -219,9 +267,11 @@ pub(crate) struct CardReadState {
     confirm: AtomicBool,
     /// The last read kept, with the generation of the engine it came from.
     last: Mutex<Option<(u64, CardWork)>>,
-    /// When the engine last answered busy, and when a read last failed.
-    last_busy: Mutex<Option<Instant>>,
-    last_failed: Mutex<Option<Instant>>,
+    /// When the engine last answered busy, and when a read last failed, with the generation of the
+    /// engine that answered: only that engine's next read waits for them, so a card switched to is
+    /// read as soon as its change is due.
+    last_busy: Mutex<Option<(u64, Instant)>>,
+    last_failed: Mutex<Option<(u64, Instant)>>,
     /// The engine's answer to every read, instead of a ready engine (tests only).
     #[cfg(test)]
     pub(crate) stand_in: Mutex<Option<Result<Option<CardRead>, StateError>>>,
@@ -233,7 +283,174 @@ pub(crate) struct CardReadState {
     pub(crate) asked: std::sync::atomic::AtomicUsize,
 }
 
+/// The least time left for the last read of a card being left ([`Hub::keep_last_card_read`]): with
+/// less, the read is not asked.
+const LAST_READ_MIN: Duration = Duration::from_millis(50);
+
+/// The SETUP note when the card OS's tables were not where the engine expected them at its start.
+const TABLES_NOTE: &str = "VC card work could not be read on this card OS; the saved patches are kept.";
+
+/// The name the editor shows for `card`.
+fn card_name(card: CardMode) -> &'static str {
+    match card {
+        CardMode::Vc1 => "VC-1",
+        CardMode::Vc2 => "VC-2",
+        CardMode::VSynth => "V-Synth",
+    }
+}
+
+/// Where the restore of a card's record stands, for the engine of a generation. Each engine start
+/// sets it ([`Hub::card_started`]), so it follows the newest engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RestorePhase {
+    /// No restore is due.
+    #[default]
+    Idle,
+    /// The engine of `generation` was started on `card` for `why`, and the project held a record
+    /// for the card: the decision waits for the engine to be ready, and for its restore report.
+    Started { generation: u64, card: CardMode, why: Start },
+    /// `FlowRequest::RestoreCard` was sent to the engine of `generation`; its answer is to come.
+    Running { generation: u64, card: CardMode },
+}
+
+/// The restore of a card's record, kept by the hub: its phase and the note of its outcome, for the
+/// engine of a generation.
+#[derive(Default)]
+pub(crate) struct CardRestoreState {
+    phase: Mutex<RestorePhase>,
+    note: Mutex<Option<(u64, String)>>,
+    /// The records sent to the engine, instead of a `RestoreCard` flow (tests only).
+    #[cfg(test)]
+    pub(crate) sent: Mutex<Vec<CardWork>>,
+}
+
 impl Hub {
+    /// The engine of `generation` was started on `card`, for `why`: a restore of the card's record
+    /// is armed when the card keeps one, the project holds it, and the start is a V-Card switch or
+    /// one for the host (whose report, once ready, says whether its delta restored). Any other
+    /// start, and a start on the V-Synth, arms none. A start a newer one has replaced records
+    /// nothing, as in [`Hub::work_started`]: checked under the phase's lock, and a start records
+    /// only after its generation is bumped.
+    pub(crate) fn card_started(&self, generation: u64, card: CardMode, why: Start) {
+        let mut phase = lock(&self.card_restore.phase);
+        if generation != self.generation() {
+            return;
+        }
+        let armed = matches!(why, Start::Card | Start::Host) && self.card_work.has_record(card);
+        *phase = if armed { RestorePhase::Started { generation, card, why } } else { RestorePhase::Idle };
+    }
+
+    /// Whether a card's restore is armed or running, its answer still to come. Meanwhile no card
+    /// read is taken: the machine does not hold the saved work yet.
+    pub(crate) fn card_restore_pending(&self) -> bool {
+        *lock(&self.card_restore.phase) != RestorePhase::Idle
+    }
+
+    /// The refresher's work on the card's restore, each tick and never while parked: take the
+    /// answer of a running restore ([`Hub::finish_card_restore`]), or decide an armed one once its
+    /// engine is ready.
+    pub(crate) fn tend_card_restore(&self) {
+        self.tend_card_restore_from(self.engine_view());
+    }
+
+    /// [`Hub::tend_card_restore`] from `view`, one engine's generation, card and report read
+    /// together. Only the engine the phase waits for decides. A start for the host whose delta
+    /// restored decides nothing: the delta wins, and the record stays as the host set it. Otherwise
+    /// the record is pinned and sent as `FlowRequest::RestoreCard`; when it cannot be sent (the
+    /// engine went), the restore ends and the record stays pinned.
+    pub(crate) fn tend_card_restore_from(&self, view: EngineView) {
+        let mut phase = lock(&self.card_restore.phase);
+        let (generation, card, why) = match *phase {
+            RestorePhase::Idle => return,
+            RestorePhase::Running { .. } => {
+                drop(phase);
+                // The hub's own flows: on a card engine only the restore sends one (the V-Synth
+                // rebuild runs on the V-Synth OS), and the answers of each engine are its own.
+                if let Some(result) = self.take_flow(Owner::Hub) {
+                    self.finish_card_restore(result);
+                }
+                return;
+            }
+            RestorePhase::Started { generation, card, why } => (generation, card, why),
+        };
+        if view.generation != generation {
+            return;
+        }
+        let Some(report) = view.report else { return };
+        if view.card != Some(card) || (why == Start::Host && report == RestoreReport::Restored) {
+            *phase = RestorePhase::Idle;
+            return;
+        }
+        // The decision pins the record, in the saved text too: a restore that fails, stops part
+        // way or never ends leaves it pinned in the project.
+        self.card_work.pin(card);
+        let Some(record) = self.card_work.record(card) else {
+            *phase = RestorePhase::Idle;
+            return;
+        };
+        *phase = RestorePhase::Running { generation, card };
+        drop(phase);
+        if self.send_card_restore(generation, record).is_none() {
+            let mut phase = lock(&self.card_restore.phase);
+            if *phase == (RestorePhase::Running { generation, card }) {
+                *phase = RestorePhase::Idle;
+            }
+        }
+    }
+
+    /// Send `record` as `FlowRequest::RestoreCard` to the engine of `generation`; the generation it
+    /// went to, or `None` when that engine is not the one running (see [`Hub::send_flow`]).
+    #[cfg(not(test))]
+    fn send_card_restore(&self, generation: u64, record: CardWork) -> Option<u64> {
+        self.send_flow(Owner::Hub, Some(generation), None, FlowRequest::RestoreCard(Box::new(record)))
+    }
+
+    /// [`Hub::send_card_restore`] as the engine would take it, keeping the record (tests only).
+    #[cfg(test)]
+    fn send_card_restore(&self, generation: u64, record: CardWork) -> Option<u64> {
+        lock(&self.card_restore.sent).push(record);
+        (self.generation() == generation).then_some(generation)
+    }
+
+    /// The restore's answer: whatever it is, the record stays pinned until a later read holds it
+    /// (see [`Hub::tend_card_work`]). Notes what happened.
+    pub(crate) fn finish_card_restore(&self, result: FlowResult) {
+        let (generation, card) = {
+            let mut phase = lock(&self.card_restore.phase);
+            let RestorePhase::Running { generation, card } = *phase else { return };
+            *phase = RestorePhase::Idle;
+            (generation, card)
+        };
+        let name = card_name(card);
+        let note = match result {
+            Ok(FlowReply::CardRestored(done)) => format!("Restored the saved {name} patches: {} changed patches.", done.entries),
+            // The card OS's tables were not verified at the engine's start: the record is the card's.
+            Err(DiskError::NotThisCard) => TABLES_NOTE.to_owned(),
+            other => {
+                let why = match other {
+                    Err(e) => e.to_string(),
+                    Ok(reply) => format!("unexpected answer {reply:?}"),
+                };
+                if cfg!(any(debug_assertions, feature = "profiling")) {
+                    log::warn!("VXT Emulator: the {name} card work could not be restored: {why}");
+                }
+                format!("The saved {name} patches could not be restored ({why}); they are kept.")
+            }
+        };
+        self.note_card_restore(generation, note);
+    }
+
+    /// Keep `note` as the card restore's note for the engine of `generation`.
+    fn note_card_restore(&self, generation: u64, note: String) {
+        *lock(&self.card_restore.note) = Some((generation, note));
+    }
+
+    /// The card restore's note for the running engine, if it has one.
+    pub(crate) fn card_restore_note(&self) -> Option<String> {
+        let generation = self.generation();
+        lock(&self.card_restore.note).as_ref().filter(|(g, _)| *g == generation).map(|(_, note)| note.clone())
+    }
+
     /// One card read, on the refresher and never while parked. Asked when the running card is a
     /// V-Card and a read is due ([`SavedState::card_due`](crate::state::SavedState::card_due): the
     /// changes and timing a preset read uses), when the last read differed from the one before it,
@@ -243,8 +460,9 @@ impl Hub {
     /// `FAILED_RETRY`, and the read's change stays due.
     pub(crate) fn tend_card_work(&self, now: Instant) {
         let state = &self.card_read;
-        let within = |at: &Mutex<Option<Instant>>, wait: Duration| {
-            lock(at).is_some_and(|at| now.saturating_duration_since(at) < wait)
+        let generation = self.generation();
+        let within = |at: &Mutex<Option<(u64, Instant)>>, wait: Duration| {
+            lock(at).is_some_and(|(g, at)| g == generation && now.saturating_duration_since(at) < wait)
         };
         if within(&state.last_busy, BUSY_RETRY) || within(&state.last_failed, FAILED_RETRY) {
             return;
@@ -257,8 +475,9 @@ impl Hub {
             return;
         }
         // A read that would be refused while a rebuild or a host load runs is not asked: its change
-        // stays due, and it is read once they are over.
-        if self.rebuild_pending() || self.host_load_starting() {
+        // stays due, and it is read once they are over. So is a read before the card's restore has
+        // answered: the machine does not hold the saved work yet.
+        if self.rebuild_pending() || self.host_load_starting() || self.card_restore_pending() {
             return;
         }
         // The refresh turn: a capture and a read never ask the engine at once.
@@ -282,24 +501,31 @@ impl Hub {
                 let agrees = last.as_ref().is_some_and(|(g, old)| *g == generation && *old == work);
                 *last = Some((generation, work.clone()));
                 drop(last);
-                // A pinned card keeps nothing and is not read again until something new is due.
+                // A pinned card keeps nothing and is not read again until something new is due,
+                // unless the machine holds its record again (a restore that brought it back).
+                self.card_work.unpin_if_held(card, &work);
                 let kept = self.card_work.keep(card, work);
                 state.confirm.store(kept && !agrees, Ordering::Relaxed);
             }
-            // No card to read (the V-Synth, or tables the engine did not verify at its start).
+            // No card to read: the card OS's tables were not where the engine expected them at its
+            // start (another package). A record of the card is kept as it is, and pinned.
             Ok(None) => {
                 state.confirm.store(false, Ordering::Relaxed);
                 *lock(&state.last) = None;
+                if self.card_work.has_record(card) {
+                    self.card_work.pin(card);
+                    self.note_card_restore(generation, TABLES_NOTE.to_owned());
+                }
             }
             Err(StateError::Busy) => {
-                *lock(&state.last_busy) = Some(now);
+                *lock(&state.last_busy) = Some((generation, now));
                 self.saved.card_read_failed(taken);
             }
             Err(e) => {
                 if cfg!(any(debug_assertions, feature = "profiling")) {
                     log::warn!("VXT Emulator: no card read ({e}); the last one is kept");
                 }
-                *lock(&state.last_failed) = Some(now);
+                *lock(&state.last_failed) = Some((generation, now));
                 self.saved.card_read_failed(taken);
             }
         }
@@ -323,17 +549,26 @@ impl Hub {
         let Some(card) = self.engine_card().filter(|&card| slot_of(card).is_some()) else {
             return;
         };
+        // A card whose restore has not answered does not hold the saved work: nothing to keep.
+        if self.card_restore_pending() {
+            return;
+        }
         let deadline = Instant::now() + PRESET_TIMEOUT;
         let Some(_turn) = self.saved.hold_turn_until(deadline) else {
             return;
         };
         let epoch = self.work.epoch();
         let left = deadline.saturating_duration_since(Instant::now());
+        // Too little time for the engine to reach a chunk boundary: the read would only time out.
+        if left < LAST_READ_MIN {
+            return;
+        }
         let Some((Ok(Some(read)), generation)) = self.ask_card(left) else {
             return;
         };
         let work = self.with_edit_buffer(card, read.work);
         if self.engine_card() == Some(card) && self.capture_current(epoch, generation) {
+            self.card_work.unpin_if_held(card, &work);
             let _ = self.card_work.keep(card, work);
         }
     }
@@ -464,6 +699,8 @@ mod tests {
         assert_eq!(state.text(), line("vc2", &vc1));
     }
 
+    /// A pinned record is not replaced, and its line says it is pinned, so the pin holds when the
+    /// project is opened again; a read that holds it unpins it in the line too.
     #[test]
     fn pinned_record_is_not_replaced() {
         let kept = record(Model::Vc2, 2, 0x77);
@@ -471,7 +708,16 @@ mod tests {
         state.set_from_host(&line("vc2", &kept));
         state.pin(CardMode::Vc2);
         assert!(!state.keep(CardMode::Vc2, record(Model::Vc2, 2, 0x88)));
-        assert_eq!(state.record(CardMode::Vc2), Some(kept));
+        let pinned = CardWork { pinned: true, ..kept.clone() };
+        assert_eq!(state.record(CardMode::Vc2), Some(pinned.clone()));
+        assert_eq!(state.text(), line("vc2", &pinned), "pinned in the saved text");
+
+        let reopened = CardWorkState::default();
+        reopened.set_from_host(&state.text());
+        assert!(reopened.is_pinned(CardMode::Vc2), "pinned again when the project opens");
+        assert!(!reopened.keep(CardMode::Vc2, record(Model::Vc2, 2, 0x88)));
+        assert!(reopened.unpin_if_held(CardMode::Vc2, &kept));
+        assert_eq!(reopened.text(), line("vc2", &kept), "unpinned in the saved text");
     }
 
     #[test]
@@ -708,5 +954,265 @@ mod tests {
         assert_eq!(hub.with_edit_buffer(CardMode::Vc2, record(model, 1, 0x55)).edit_buffer, None, "another card's");
         *lock(&hub.card_read.image) = None;
         assert_eq!(hub.with_edit_buffer(CardMode::Vc2, record(model, 1, 0x55)).edit_buffer, None, "no image");
+    }
+
+    /// The card read's retry waits belong to the engine that answered: a failed read on one card
+    /// does not hold back the first read of the card switched to.
+    #[test]
+    fn retry_stamps_do_not_cross_an_engine_switch() {
+        let hub = card_hub(CardMode::Vc1);
+        hub.saved.note_change(Change::Edit);
+        let due = Instant::now() + SETTLE;
+        answer(&hub, Err(StateError::Failed("no chunk boundary".into())));
+        hub.tend_card_work(due);
+        assert_eq!(asked(&hub), 1);
+        hub.tend_card_work(due + Duration::from_secs(1));
+        assert_eq!(asked(&hub), 1, "the same engine waits for FAILED_RETRY");
+
+        hub.set_card(CardMode::Vc2);
+        assert_eq!(asked(&hub), 2, "the last read of the card left");
+        let work = record(Model::Vc2, 6, 0x31);
+        answer(&hub, card_read(work.clone()));
+        hub.saved.note_change(Change::Edit);
+        hub.tend_card_work(Instant::now() + SETTLE);
+        assert_eq!(asked(&hub), 3, "the new card is read as soon as its change is due");
+        assert_eq!(hub.card_work.record(CardMode::Vc2), Some(work));
+    }
+
+    /// The last read of a card being left is not asked when the wait for the refresh turn left
+    /// under `LAST_READ_MIN` of its `PRESET_TIMEOUT`: the read could only time out.
+    #[test]
+    fn a_last_read_with_too_little_time_left_is_not_asked() {
+        let hub = card_hub(CardMode::Vc1);
+        answer(&hub, card_read(record(Model::Vc1, 9, 0x44)));
+        let (held, holding) = std::sync::mpsc::channel();
+        let holder = {
+            let hub = Arc::clone(&hub);
+            std::thread::spawn(move || {
+                let _turn = hub.saved.hold_turn();
+                held.send(()).expect("the test waits");
+                std::thread::sleep(PRESET_TIMEOUT - Duration::from_millis(20));
+            })
+        };
+        holding.recv().expect("the turn is held");
+        hub.keep_last_card_read();
+        holder.join().expect("the holder ends");
+        assert_eq!(asked(&hub), 0, "not asked with too little time left");
+        assert_eq!(hub.card_work.text(), "");
+    }
+
+    // The restore of a card's record. The engine never becomes ready here, so the decision is
+    // given the view of a ready engine, and the restore's answer is planted as the engine's.
+
+    use vxt_engine::RestoreReport;
+    use vxt_engine::disk::DiskError;
+    use vxt_engine::flow::CardRestore;
+
+    /// A hub whose project holds the field `text`, its engine started for the host on `card`.
+    fn project_hub(card: CardMode, text: &str) -> Arc<Hub> {
+        let hub = Arc::new(Hub::new());
+        hub.card_work.set_from_host(text);
+        hub.ensure_package_and_card(Path::new(MISSING), card);
+        let until = Instant::now() + Duration::from_secs(10);
+        while hub.loading() {
+            assert!(Instant::now() < until, "the engine start did not release its mute");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        hub
+    }
+
+    /// The running engine, ready on `card` with `report`.
+    fn ready(hub: &Hub, card: CardMode, report: RestoreReport) -> EngineView {
+        EngineView { generation: hub.generation(), card: Some(card), report: Some(report) }
+    }
+
+    fn sent(hub: &Hub) -> Vec<CardWork> {
+        lock(&hub.card_restore.sent).clone()
+    }
+
+    /// The restore's answer, taken as the engine's on the next tend.
+    fn answered(hub: &Hub, result: FlowResult) {
+        hub.plant_flow_answer(Owner::Hub, result);
+        hub.tend_card_restore();
+    }
+
+    #[allow(clippy::unnecessary_wraps, reason = "the flow's result, as `finish_card_restore` takes it")]
+    fn restored(entries: usize) -> FlowResult {
+        Ok(FlowReply::CardRestored(CardRestore { entries, selected: true, edit_buffer: true }))
+    }
+
+    /// The VC-2's saved work: one changed patch.
+    fn vc2_work() -> CardWork {
+        record(Model::Vc2, 4, 0x21)
+    }
+
+    /// A switch to a card whose record the project holds restores it once the engine is ready:
+    /// the record is pinned and sent. Until the answer, no read of the fresh card is taken; after
+    /// it, the record stays pinned until a read holds it. A switch to a card with no record, or to
+    /// the V-Synth, arms nothing.
+    #[test]
+    fn card_switch_arms_a_card_restore() {
+        let saved = vc2_work();
+        let hub = project_hub(CardMode::Vc1, &line("vc2", &saved));
+        assert!(!hub.card_restore_pending(), "the VC-1 has no record");
+        hub.set_card(CardMode::Vc2);
+        assert!(hub.card_restore_pending(), "armed by the switch");
+        hub.tend_card_restore_from(EngineView { report: None, ..ready(&hub, CardMode::Vc2, RestoreReport::NotRequested) });
+        assert!(sent(&hub).is_empty(), "the engine is not ready yet");
+
+        answer(&hub, card_read(record(Model::Vc2, 4, 0x99)));
+        hub.saved.note_change(Change::Edit);
+        hub.tend_card_work(Instant::now() + SETTLE);
+        assert_eq!(asked(&hub), 0, "the fresh card is not read before its restore");
+
+        hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, RestoreReport::NotRequested));
+        assert_eq!(sent(&hub), [CardWork { pinned: true, ..saved.clone() }], "the record is sent");
+        assert!(hub.card_work.is_pinned(CardMode::Vc2));
+        hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, RestoreReport::NotRequested));
+        assert_eq!(sent(&hub).len(), 1, "sent once");
+
+        answered(&hub, restored(1));
+        assert!(!hub.card_restore_pending());
+        assert_eq!(
+            hub.restore_note_with(Some(RestoreReport::NotRequested)).as_deref(),
+            Some("Restored the saved VC-2 patches: 1 changed patches.")
+        );
+        assert!(hub.card_work.is_pinned(CardMode::Vc2), "pinned until a read holds the record");
+        let mut machine = saved.clone();
+        machine.entries.push((9, vec![0x10; entry_len(Model::Vc2)]));
+        answer(&hub, card_read(machine.clone()));
+        hub.saved.note_change(Change::Edit);
+        hub.tend_card_work(Instant::now() + SETTLE);
+        assert!(!hub.card_work.is_pinned(CardMode::Vc2), "the machine holds the record");
+        assert_eq!(hub.card_work.record(CardMode::Vc2), Some(machine), "and the read is kept");
+        hub.stop();
+
+        for (to, what) in [(CardMode::Vc1, "a card with no record"), (CardMode::VSynth, "the V-Synth")] {
+            let hub = project_hub(CardMode::Vc2, &line("vc2", &saved));
+            hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, RestoreReport::Restored));
+            hub.set_card(to);
+            assert!(!hub.card_restore_pending(), "{what}");
+            hub.stop();
+        }
+    }
+
+    /// A start for the host that did not use its delta (it did not restore, or there was none)
+    /// restores the card's record, and the note says both.
+    #[test]
+    fn fresh_host_start_arms_a_card_restore() {
+        let fresh = RestoreReport::Fresh("snapshot format version 9, this build is version 8".into());
+        for report in [fresh.clone(), RestoreReport::NotRequested] {
+            let hub = project_hub(CardMode::Vc2, &line("vc2", &vc2_work()));
+            assert!(hub.card_restore_pending(), "{report:?}");
+            hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, report.clone()));
+            assert_eq!(sent(&hub).len(), 1, "{report:?}");
+            assert!(!hub.card_work.keep(CardMode::Vc2, record(Model::Vc2, 4, 0x55)), "{report:?}: pinned");
+            hub.stop();
+        }
+        let hub = project_hub(CardMode::Vc2, &line("vc2", &vc2_work()));
+        hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, fresh.clone()));
+        answered(&hub, restored(1));
+        assert_eq!(
+            hub.restore_note_with(Some(fresh)).as_deref(),
+            Some(
+                "Saved state not used: snapshot format version 9, this build is version 8. Started fresh. Restored the \
+                 saved VC-2 patches: 1 changed patches."
+            )
+        );
+        hub.stop();
+    }
+
+    /// A start for the host whose delta restored arms nothing: the delta wins, and the next read
+    /// replaces the record. Nor does choosing another package.
+    #[test]
+    fn restored_delta_arms_nothing() {
+        let hub = project_hub(CardMode::Vc2, &line("vc2", &vc2_work()));
+        hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, RestoreReport::Restored));
+        assert!(!hub.card_restore_pending());
+        assert!(sent(&hub).is_empty());
+        assert!(!hub.card_work.is_pinned(CardMode::Vc2));
+        let machine = record(Model::Vc2, 5, 0x66);
+        answer(&hub, card_read(machine.clone()));
+        hub.saved.note_change(Change::Edit);
+        hub.tend_card_work(Instant::now() + SETTLE);
+        assert_eq!(hub.card_work.record(CardMode::Vc2), Some(machine), "the read replaces the record");
+        assert_eq!(hub.restore_note_with(Some(RestoreReport::Restored)), None);
+
+        hub.set_package(Path::new(MISSING));
+        assert!(!hub.card_restore_pending(), "a package change");
+        hub.stop();
+    }
+
+    /// A host save while the restore runs saves the record pinned, not the fresh card's; so does
+    /// one after a restore whose read does not hold the record yet. The project opened again keeps
+    /// the pin, also when its delta restores.
+    #[test]
+    fn save_during_card_restore_keeps_the_pinned_record() {
+        let saved = vc2_work();
+        let hub = project_hub(CardMode::Vc1, &line("vc2", &saved));
+        hub.set_card(CardMode::Vc2);
+        hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, RestoreReport::NotRequested));
+        let field = CardWorkField::new(Arc::clone(&hub));
+        let pinned = line("vc2", &CardWork { pinned: true, ..saved.clone() });
+        assert_eq!(field.map(String::clone), pinned, "saved while the restore runs");
+
+        answer(&hub, card_read(record(Model::Vc2, 4, 0x77)));
+        hub.saved.note_change(Change::Edit);
+        hub.tend_card_work(Instant::now() + SETTLE);
+        assert_eq!(asked(&hub), 0, "no read while the restore runs");
+        answered(&hub, Err(DiskError::CardNotLoaded));
+        assert!(
+            hub.restore_note_with(Some(RestoreReport::NotRequested)).is_some_and(|n| n.ends_with("; they are kept.")),
+            "a note says the restore did not finish"
+        );
+        hub.saved.note_change(Change::Edit);
+        hub.tend_card_work(Instant::now() + SETTLE);
+        assert_eq!(asked(&hub), 1, "read after the answer");
+        assert_eq!(field.map(String::clone), pinned, "a read that does not hold the record keeps nothing");
+        hub.stop();
+
+        let hub = project_hub(CardMode::Vc2, &pinned);
+        hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, RestoreReport::Restored));
+        assert!(hub.card_work.is_pinned(CardMode::Vc2), "a restored delta does not unpin a pinned record");
+        answer(&hub, card_read(record(Model::Vc2, 4, 0x77)));
+        hub.saved.note_change(Change::Edit);
+        hub.tend_card_work(Instant::now() + SETTLE);
+        assert_eq!(hub.card_work.text(), pinned);
+        hub.stop();
+    }
+
+    /// A card OS whose tables were not verified at the engine's start (another package) refuses
+    /// the restore: the record is kept as it is and pinned, and the note says so. A start whose
+    /// delta restored finds it out at the first read. With no record there is no note.
+    #[test]
+    fn failed_table_check_keeps_the_record_pinned() {
+        let saved = vc2_work();
+        let hub = project_hub(CardMode::Vc1, &line("vc2", &saved));
+        hub.set_card(CardMode::Vc2);
+        hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, RestoreReport::NotRequested));
+        answered(&hub, Err(DiskError::NotThisCard));
+        assert_eq!(hub.restore_note_with(Some(RestoreReport::NotRequested)).as_deref(), Some(TABLES_NOTE));
+        assert!(!hub.card_work.keep(CardMode::Vc2, record(Model::Vc2, 4, 0x55)), "pinned");
+        assert_eq!(hub.card_work.text(), line("vc2", &CardWork { pinned: true, ..saved.clone() }));
+        hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, RestoreReport::NotRequested));
+        assert_eq!(sent(&hub).len(), 1, "a refused restore is not sent again");
+        hub.stop();
+
+        let hub = project_hub(CardMode::Vc2, &line("vc2", &saved));
+        hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, RestoreReport::Restored));
+        answer(&hub, Ok(None));
+        hub.saved.note_change(Change::Edit);
+        hub.tend_card_work(Instant::now() + SETTLE);
+        assert!(hub.card_work.is_pinned(CardMode::Vc2));
+        assert_eq!(hub.card_work.record(CardMode::Vc2), Some(CardWork { pinned: true, ..saved }));
+        assert_eq!(hub.restore_note_with(Some(RestoreReport::Restored)).as_deref(), Some(TABLES_NOTE));
+        hub.stop();
+
+        let hub = card_hub(CardMode::Vc2);
+        answer(&hub, Ok(None));
+        hub.saved.note_change(Change::Edit);
+        hub.tend_card_work(Instant::now() + SETTLE);
+        assert_eq!(hub.restore_note_with(Some(RestoreReport::Restored)), None, "no record, no note");
+        hub.stop();
     }
 }

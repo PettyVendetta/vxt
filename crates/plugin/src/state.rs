@@ -1405,10 +1405,12 @@ impl Hub {
                 hub.settle_empty_repeat(now);
                 // That may have started an engine: what follows reads the clock after it.
                 let now = Instant::now();
-                // The rebuild and the read-back first: a refresh after the rebuild's end then
-                // finds the copy unpinned.
+                // The rebuild, the read-back and a card's restore first: a refresh after the
+                // rebuild's end then finds the copy unpinned, and a card read after the restore's
+                // answer reads the restored card.
                 if !parked {
                     hub.tend_work_copy(now);
+                    hub.tend_card_restore();
                 }
                 // The preset's mute ends by its limit even when parked, so this runs each tick.
                 hub.tend_preset(now, parked);

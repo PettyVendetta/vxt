@@ -185,13 +185,14 @@ pub(crate) struct EngineView {
     pub report: Option<RestoreReport>,
 }
 
-/// Why the engine is (re)started, for the rebuild of the work copy: only the first start after
-/// the host loads a state may rebuild (see `work_copy`).
+/// Why the engine is (re)started, for the rebuild of the work copy and the restore of a card's
+/// record: the first start after the host loads a state, and a V-Card switch, may put the saved
+/// work back (see `work_copy` and `card_work`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Start {
     /// For the host: its saved state, or the plugin's activation.
     Host,
-    /// The user switched the V-Card (the saved state is not applied).
+    /// The user switched the V-Card (the saved state is not applied; the card's own saved work is).
     Card,
     /// The user chose another package.
     Package,
@@ -259,6 +260,8 @@ pub struct Hub {
     pub(crate) card_work: CardWorkState,
     /// The card read's timing and last read. See `card_work`.
     pub(crate) card_read: crate::card_work::CardReadState,
+    /// The restore of a card's record at a card engine's start, and its note. See `card_work`.
+    pub(crate) card_restore: crate::card_work::CardRestoreState,
     /// The engine's flow answers, and its disk answers, by sender (see [`Owner`]). Taken before
     /// the slot, never after it.
     flows: Mutex<Routed<FlowResult>>,
@@ -329,6 +332,7 @@ impl Hub {
             preset: PresetState::default(),
             card_work: CardWorkState::default(),
             card_read: crate::card_work::CardReadState::default(),
+            card_restore: crate::card_work::CardRestoreState::default(),
             flows: Mutex::new(Routed::default()),
             disks: Mutex::new(Routed::default()),
             parked: AtomicBool::new(false),
@@ -435,7 +439,7 @@ impl Hub {
         }
         let card = self.card();
         if fresh && self.runs_package_and_card(&package, card) {
-            self.work_started(self.generation(), Start::Host);
+            self.work_started(self.generation(), card, Start::Host);
         } else if self.is_parked() {
             let engine = {
                 let mut slot = self.lock_slot();
@@ -483,7 +487,7 @@ impl Hub {
             self.saved.engine_started();
             (slot.engine.take(), pc_card, generation)
         };
-        self.work_started(generation, why);
+        self.work_started(generation, card, why);
         // The port the audio thread last retired is no longer needed; drop it here, not there.
         let retired = self.lock_handoff().retired.take();
         drop(retired);
