@@ -508,7 +508,10 @@ impl Hub {
         #[cfg(test)]
         let cache = lock(&self.cache).clone().or_else(config::cache_dir);
         #[cfg(not(test))]
-        let cache = config::cache_dir();
+        let cache = {
+            config::prune_other_caches();
+            config::cache_dir()
+        };
         let started = match cache {
             Some(cache) => Self::start(package, card, &cache, restore, (self.fill_frames(), host_pull), pc_card, self.load_mute.clone()),
             None => Err("no application support folder for the snapshot cache".to_owned()),

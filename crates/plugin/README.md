@@ -62,7 +62,7 @@ The package path is looked up in this order:
    stored there, so it stays in the instance only.
 
 Boot snapshots are cached in `~/Library/Application Support/VXT Emulator/cache/<plugin version>/`, so a
-new version starts with a fresh cache. The file name is the SHA-256 of the ZIP and the snapshot format
+new version starts with a fresh cache and deletes the caches of other versions (never its own). The file name is the SHA-256 of the ZIP and the snapshot format
 version, so a different package gets its own snapshot.
 Nothing from the package is written anywhere else.
 

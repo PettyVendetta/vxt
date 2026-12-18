@@ -41,6 +41,41 @@ fn versioned_cache(app_support: &Path) -> PathBuf {
     app_support.join("cache").join(env!("CARGO_PKG_VERSION"))
 }
 
+/// Delete the caches of other plugin versions, once per process: their version folders, and the
+/// files versions before 0.2.5 kept directly in the cache folder. This version's folder is never
+/// touched. A file another running instance holds open may not go; it is tried again next time.
+/// Not in tests: they must never delete the developer's real caches.
+#[cfg(not(test))]
+pub fn prune_other_caches() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Some(dir) = app_support_dir() {
+            prune_caches_except(&dir.join("cache"), env!("CARGO_PKG_VERSION"));
+        }
+    });
+}
+
+/// In `cache`: remove every version folder but `keep`, and the generated files of the old flat
+/// layout. Anything else is left alone.
+fn prune_caches_except(cache: &Path, keep: &str) {
+    let Ok(entries) = fs::read_dir(cache) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            let is_version = !name.is_empty() && name.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+            if is_version && name != keep {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        } else if kind.is_file()
+            && [".snap", ".keys", ".code", ".code.lock"].iter().any(|ext| name.ends_with(ext))
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// The package path from the first source that names one: `persisted`, then the environment,
 /// then the config file.
 #[must_use]
@@ -163,6 +198,26 @@ mod tests {
     fn the_cache_folder_is_named_after_the_plugin_version() {
         let dir = versioned_cache(Path::new("/support"));
         assert_eq!(dir, Path::new("/support/cache").join(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn pruning_keeps_this_version_and_everything_not_generated() {
+        let cache = std::env::temp_dir().join(format!("vxt-prune-test-{}", std::process::id())).join("cache");
+        let _ = fs::remove_dir_all(&cache);
+        for dir in ["0.2.5", "0.2.4", "0.10.0", "mine"] {
+            fs::create_dir_all(cache.join(dir)).unwrap();
+            fs::write(cache.join(dir).join("a-v7-sealed.snap"), "x").unwrap();
+        }
+        for file in ["h-v7-sealed.snap", "h-v7-jit-learned.keys", "h-v7-jit-c2-1.code", "h-v7-jit-c2-1.code.lock", "notes.txt"] {
+            fs::write(cache.join(file), "x").unwrap();
+        }
+        prune_caches_except(&cache, "0.2.5");
+        let mut left: Vec<String> =
+            fs::read_dir(&cache).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["0.2.5", "mine", "notes.txt"]);
+        assert!(cache.join("0.2.5/a-v7-sealed.snap").exists(), "this version's cache is never touched");
+        let _ = fs::remove_dir_all(cache.parent().unwrap());
     }
 
     #[test]
