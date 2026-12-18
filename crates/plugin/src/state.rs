@@ -442,6 +442,9 @@ pub struct SavedState {
     /// `last_change`; zero for none. Set only while zero, so it keeps the first change of a run.
     /// Only a patch, edit, `SysEx` or disk change sets it: a controller never makes a read due.
     preset_first: AtomicU64,
+    /// The same as `preset_first`, for the V-Card's card read (see `Hub::tend_card_work`): its own
+    /// stamp, so a card read and a preset read each take their change without the other's.
+    card_first: AtomicU64,
     /// When the last patch, edit, `SysEx` or disk change came, in the same form as `last_change`.
     /// The settle of a preset read waits for these only, so controllers never delay it.
     preset_last: AtomicU64,
@@ -579,6 +582,7 @@ impl SavedState {
         if matches!(change, Change::Patch | Change::Edit | Change::SysEx | Change::Disk) {
             self.preset_last.store(stamp, Ordering::Relaxed);
             let _ = self.preset_first.compare_exchange(0, stamp, Ordering::Relaxed, Ordering::Relaxed);
+            let _ = self.card_first.compare_exchange(0, stamp, Ordering::Relaxed, Ordering::Relaxed);
         }
         let run = self.behind_run.load(Ordering::Relaxed);
         if run != 0 && self.change_reset_run.swap(run, Ordering::Relaxed) != run {
@@ -768,10 +772,31 @@ impl SavedState {
     /// waits for no quiet: notes held, the transport playing and note-ons do not hold it back.
     #[must_use]
     pub(crate) fn preset_due(&self, now: Instant) -> bool {
-        let first = self.preset_first.load(Ordering::Relaxed);
-        first != 0
-            && (!Self::within(&self.preset_last, now, SETTLE)
-                || !Self::within(&self.preset_first, now, PRESET_CAP))
+        self.read_due(&self.preset_first, now)
+    }
+
+    /// Whether the read whose first unread change is stamped in `first` is due at `now`: by the
+    /// rule of [`SavedState::preset_due`], which every read of the machine's patches shares.
+    fn read_due(&self, first: &AtomicU64, now: Instant) -> bool {
+        first.load(Ordering::Relaxed) != 0
+            && (!Self::within(&self.preset_last, now, SETTLE) || !Self::within(first, now, PRESET_CAP))
+    }
+
+    /// Whether a card read is due at `now`: by the same rule and the same changes as a preset read
+    /// ([`SavedState::preset_due`]), taken apart from it.
+    #[must_use]
+    pub(crate) fn card_due(&self, now: Instant) -> bool {
+        self.read_due(&self.card_first, now)
+    }
+
+    /// Takes the pending card read, as [`SavedState::begin_preset_read`] takes the preset's.
+    pub(crate) fn begin_card_read(&self) -> u64 {
+        self.card_first.swap(0, Ordering::Relaxed)
+    }
+
+    /// Puts back the stamp a card read that did not end took, as [`SavedState::preset_read_failed`].
+    pub(crate) fn card_read_failed(&self, taken: u64) {
+        let _ = self.card_first.compare_exchange(0, taken, Ordering::Relaxed, Ordering::Relaxed);
     }
 
     /// Takes the pending preset read: clears the first change not yet read and returns its stamp
@@ -1032,6 +1057,22 @@ impl SavedState {
         Self::lock(&self.turn)
     }
 
+    /// The refresh turn if it is free now, or becomes free before `deadline`; `None` otherwise.
+    /// For a caller that must not wait longer than that (see `Hub::keep_last_card_read`).
+    pub(crate) fn hold_turn_until(&self, deadline: Instant) -> Option<MutexGuard<'_, ()>> {
+        loop {
+            match self.turn.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Start the background refresher once; returns `false` if it already runs.
     fn claim_refresher(&self) -> bool {
         !self.refresher_started.swap(true, Ordering::Relaxed)
@@ -1200,6 +1241,8 @@ impl Hub {
         }
         if let Some(card) = self.engine_card() {
             self.keep_work_copy(part, card, epoch);
+            // The card's patch work is read once after each capture (see `Hub::tend_card_work`).
+            self.note_card_capture();
             // The preset is written from the same patch part, so it is never older than the delta.
             if let Some(part) = part {
                 self.keep_capture_preset(part, epoch, generation);
@@ -1371,6 +1414,7 @@ impl Hub {
                 hub.tend_preset(now, parked);
                 if !parked {
                     hub.read_preset(now);
+                    hub.tend_card_work(now);
                 }
                 if !parked && hub.saved.refresh_due(now) {
                     hub.run_refresh(now);

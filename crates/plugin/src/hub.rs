@@ -257,6 +257,8 @@ pub struct Hub {
     pub(crate) preset: PresetState,
     /// The saved record of each V-Card's user patches. See `card_work`.
     pub(crate) card_work: CardWorkState,
+    /// The card read's timing and last read. See `card_work`.
+    pub(crate) card_read: crate::card_work::CardReadState,
     /// The engine's flow answers, and its disk answers, by sender (see [`Owner`]). Taken before
     /// the slot, never after it.
     flows: Mutex<Routed<FlowResult>>,
@@ -326,6 +328,7 @@ impl Hub {
             work: WorkCopyState::default(),
             preset: PresetState::default(),
             card_work: CardWorkState::default(),
+            card_read: crate::card_work::CardReadState::default(),
             flows: Mutex::new(Routed::default()),
             disks: Mutex::new(Routed::default()),
             parked: AtomicBool::new(false),
@@ -381,6 +384,8 @@ impl Hub {
             }
         };
         if let Some(package) = pkg {
+            // The card being left: its patch work is read once more, before its engine goes.
+            self.keep_last_card_read();
             // Another machine: captured once its engine is ready. Logged before the start: the
             // new engine runs its fresh boot, unchanged (see `SavedState::engine_changed`).
             self.saved.note_change(Change::Other);

@@ -4295,6 +4295,7 @@ dependencies = [
  "audioadapter-buffers",
  "chacha20poly1305",
  "fat16",
+ "flate2",
  "hmac",
  "machine",
  "machine-uid",
