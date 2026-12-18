@@ -3,14 +3,13 @@
 //!
 //! No Roland firmware, data or artwork is part of this crate. The package is read from a path the
 //! user supplies (see [`config`]), and boot snapshots are cached only in the user's application
-//! support folder. The one network request is the daily check for a newer release (see [`update`]).
+//! support folder. The plugin makes no network requests.
 //!
 //! The audio callback never blocks or allocates: it queues MIDI for the engine, pulls frames from
 //! the engine's ring and converts them to the host rate. Boot, snapshot load and resampler
 //! construction happen in `initialize` or on the editor's thread.
 
 mod buffer;
-mod cancel_tcp;
 mod clock;
 mod compile_backlog;
 mod config;
@@ -36,13 +35,12 @@ mod state;
 /// Profiling builds only.
 #[cfg(feature = "profiling")]
 pub mod threads;
-mod update;
 mod work_copy;
 mod card_work;
 pub mod window_scale;
 
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use nih_plug::prelude::*;
@@ -259,7 +257,6 @@ impl<K: Kind> Vxt<K> {
     fn with_settings(global: settings::Global) -> Self {
         quiet_logging();
         let start = *global.start();
-        INSTANCES.fetch_add(1, Ordering::AcqRel);
         let hub = Arc::new(Hub::new());
         hub.prefer_card(K::START_CARD);
         let plugin = Self {
@@ -405,19 +402,11 @@ impl<K: Kind> Vxt<K> {
     }
 }
 
-/// Live plugin instances in this process. When the last one is dropped the process-wide threads
-/// (the update check) are stopped too, since the host may unload the library right after.
-static INSTANCES: AtomicUsize = AtomicUsize::new(0);
-
-/// Joins every thread the instance started (see `helpers` and `Hub::stop`) before it returns, and
-/// the process-wide ones with the last instance: the host may unload the library right after, and a
-/// thread left running would then crash it.
+/// Joins every thread the instance started (see `helpers` and `Hub::stop`) before it returns: the
+/// host may unload the library right after, and a thread left running would then crash it.
 impl<K: Kind> Drop for Vxt<K> {
     fn drop(&mut self) {
         self.hub.stop();
-        if INSTANCES.fetch_sub(1, Ordering::AcqRel) == 1 {
-            update::shutdown();
-        }
     }
 }
 
@@ -751,6 +740,7 @@ fn wants_skip(note_on: bool, held: bool) -> bool {
 mod tests {
     use super::*;
     use nih_plug::params::persist::PersistentField;
+    use std::sync::atomic::Ordering;
 
     /// A block skips the boost when a note-on came in it or the pre-buffer is held back.
     #[test]

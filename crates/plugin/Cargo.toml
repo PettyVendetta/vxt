@@ -43,11 +43,7 @@ rubato = "5.1"
 audioadapter-buffers = "5.2"
 # The version epaint already uses; rasterises the chassis labels (src/skin/chassis.rs).
 ab_glyph = "0.2.32"
-# The daily check for a newer release on GitHub (src/update.rs). Default features: rustls, no OpenSSL.
-# Held to 3.5: the check resolves host names through ureq's `unversioned` resolver API (so that no
-# lookup thread outlives the plugin), which may change in a minor release.
-ureq = "~3.5.2"
-# Reads the release JSON from GitHub and writes the update record (src/update.rs).
+# Reads the JSON chunk of the 3D background's GLB model (src/native_ui/bg3d.rs).
 serde_json = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]

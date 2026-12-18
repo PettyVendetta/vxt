@@ -94,7 +94,7 @@ The internal disk has 18.7 MB free on a fresh instance, the same figure the synt
 - In Logic Pro and GarageBand, reload the plugin after changing BUFFER. The Audio Unit can't tell Logic about the new latency while it runs, so Logic keeps compensating for the old one until then.
 - The emulator has to run faster than real time, so an older machine may struggle.
 - macOS on Apple silicon is where this gets played and tested day to day. The Windows and Linux builds come straight from CI and have had much less use, so bug reports are welcome.
-- Once a day the plugin asks GitHub for the latest release, and a dot on the SETUP gear tells you when a newer one is out. That request is the only network traffic and sends nothing about you. Turn it off under SETUP → UPDATES.
+- The plugin makes no network requests. The Zerosize Audio manager handles updates.
 - The HD editor's MATRIX page shows and edits the patch's eight matrix controls, and RANDOM rolls them too. The XT rack has no C1/C2 knobs, Time Trip pad or D Beam, so the plugin adds five host parameters (C1, C2, Pad X, Pad Y, Beam) and sends them as CC20–CC24 on MIDI channel 1. A keyboard sending those CCs drives the same matrix sources (the host parameters don't follow it), and while the plugin runs it replaces the XT's own knob, pad and beam CC settings.
 
 ## Building
