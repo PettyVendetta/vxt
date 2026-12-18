@@ -28,6 +28,9 @@ use machine::Machine;
 use machine::delta::{self, DeltaError};
 
 use crate::cache;
+use crate::card_sysex::Model;
+use crate::card_tables;
+use crate::card_work::CardWork;
 use crate::engine::Options;
 use crate::p00::BODY_LEN;
 use crate::patch_waves::PatchLayout;
@@ -149,6 +152,9 @@ pub(crate) enum RequestKind {
     Capture,
     /// The patch memory only, copied without a pause (see [`StateRequester::request_preset`]).
     Preset,
+    /// A card's stored patches, edit buffer and selection, copied without a pause (see
+    /// [`StateRequester::request_card`]).
+    Card,
 }
 
 /// A request from a caller to the worker: send back the state at the next chunk boundary.
@@ -174,6 +180,10 @@ enum Reply {
     /// is the copy (empty when `current_patch` is `None`, which means the V-Synth OS is not
     /// running), `snap` the snapshot the copy is compared with, and `package` its package hash.
     Preset { raw: Vec<u8>, current_patch: Option<u16>, snap: Arc<Path>, package: Arc<str>, copy: Duration },
+    /// The card tables copied for a card request ([`card_tables::copy_read`]): `raw` is the copy
+    /// (empty when `model` is `None`, which means no card table can be read), `snap` the snapshot it
+    /// is compared with, and `package` its package hash.
+    Card { raw: Vec<u8>, model: Option<Model>, snap: Arc<Path>, package: Arc<str>, copy: Duration },
     /// A flow is under way (see [`StateError::Busy`]); the request's buffer comes back unused.
     Busy(Vec<u8>),
     /// The capture gave way (see [`StateError::Yielded`]); the buffer comes back.
@@ -187,7 +197,7 @@ impl Reply {
     fn into_buffer(self) -> Vec<u8> {
         match self {
             Self::Captured(state) => state.payload,
-            Self::Preset { raw, .. } => raw,
+            Self::Preset { raw, .. } | Self::Card { raw, .. } => raw,
             Self::Busy(buffer) | Self::Yielded(buffer) | Self::Behind(buffer) => buffer,
         }
     }
@@ -458,6 +468,31 @@ pub(crate) fn patch_part_from_copy(current_patch: u16, raw: &[u8], base_xt_ram: 
     Some((part, boot))
 }
 
+/// A card's patch work at the moment of a card read: [`StateRequester::request_card`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardRead {
+    /// The table entries that differ from the boot snapshot, the edit buffer (VC-1) and the
+    /// selection (VC-1). Not pinned.
+    pub work: CardWork,
+    /// How long the worker spent copying the tables (its only pause-free work).
+    pub copy: Duration,
+}
+
+/// The card work a light read's copy `raw` holds, against `base_xt_ram`, the boot snapshot's RAM:
+/// every table entry whose bytes differ from the same entry there, in ascending index order. `None`
+/// when `raw` is not a copy for `model` or the boot RAM is too short for the table.
+pub(crate) fn card_work_from_copy(model: Model, raw: &[u8], base_xt_ram: &[u8]) -> Option<CardWork> {
+    let parts = card_tables::split_read(raw, model)?;
+    let len = card_tables::entry_len(model);
+    let mut entries = Vec::new();
+    for (index, now) in parts.table.chunks_exact(len).enumerate() {
+        if card_tables::entry(base_xt_ram, model, index)? != now {
+            entries.push((u16::try_from(index).ok()?, now.to_vec()));
+        }
+    }
+    Some(CardWork { model, selected: parts.selected, edit_buffer: parts.edit_buffer.map(<[u8]>::to_vec), entries, pinned: false })
+}
+
 /// The worker's end of the state channel, with what a payload is tagged with.
 pub(crate) struct StateQueue<'a> {
     pub rx: &'a mpsc::Receiver<StateRequest>,
@@ -470,8 +505,12 @@ pub(crate) struct StateQueue<'a> {
     /// unanswered, or answered after its caller left, leaves its buffer here, so the next capture
     /// need not grow a new one.
     pub spare: &'a Mutex<Option<Vec<u8>>>,
-    /// The same for preset reads (`Shared::preset_buffer`).
+    /// The same for preset reads and card reads, which share it (`Shared::preset_buffer`).
     pub preset_spare: &'a Mutex<Option<Vec<u8>>>,
+    /// The card whose tables a card read copies: set when the engine runs a card OS and
+    /// [`card_tables::verify`] held on the machine as loaded from the boot snapshot. `None` answers a
+    /// card read with no tables.
+    pub card: Option<Model>,
     /// Where a buffer not kept is freed (`Shared::delta_threads`): a few hundred MB, too long to
     /// free on the worker.
     pub threads: &'a DeltaThreads,
@@ -500,6 +539,7 @@ const PRESET_BUFFER_MARGIN: Duration = Duration::from_secs(2);
 /// the worker: the copy writes 2.75 MB into it, and a fresh buffer's first touch of every page
 /// would be a stall in the audio.
 fn preset_spare_buffer() -> Vec<u8> {
+    const { assert!(card_tables::READ_BYTES <= synth_state::PRESET_BYTES) };
     let mut buffer = Vec::with_capacity(synth_state::PRESET_BYTES);
     buffer.resize(synth_state::PRESET_BYTES, 0);
     buffer.clear();
@@ -571,9 +611,16 @@ pub(crate) fn serve(
         }
     }
     while let Ok(request) = queue.rx.try_recv() {
-        if request.kind == RequestKind::Preset {
-            serve_preset(m, queue, request, flow_busy, now);
-            continue;
+        match request.kind {
+            RequestKind::Preset => {
+                serve_preset(m, queue, request, flow_busy, now);
+                continue;
+            }
+            RequestKind::Card => {
+                serve_card(m, queue, request, flow_busy, now);
+                continue;
+            }
+            RequestKind::Capture => {}
         }
         if request.until <= now {
             keep_spare(queue, request.buffer);
@@ -606,16 +653,37 @@ pub(crate) fn serve(
 /// left over (expired, or its caller gone before the answer) goes to `preset_spare`, never to the
 /// capture spare.
 fn serve_preset(m: &Machine, queue: &StateQueue<'_>, request: StateRequest, flow_busy: bool, now: Instant) {
+    serve_light(queue, request, flow_busy, now, |mut raw| {
+        let started = Instant::now();
+        let current_patch = synth_state::copy_patch_memory(&m.board.xt_ram, &mut raw);
+        let copy = started.elapsed();
+        Reply::Preset { raw, current_patch, snap: Arc::clone(&queue.snap), package: Arc::clone(&queue.package), copy }
+    });
+}
+
+/// Answer a card request the same way: the card's tables copied now into the preset buffer
+/// ([`card_tables::copy_read`], which allocates nothing within [`card_tables::READ_BYTES`]), with the
+/// same rules for `Busy`, expiry and leftover buffers. Without a verified card table the reply has
+/// no model and an empty buffer.
+fn serve_card(m: &Machine, queue: &StateQueue<'_>, request: StateRequest, flow_busy: bool, now: Instant) {
+    serve_light(queue, request, flow_busy, now, |mut raw| {
+        let started = Instant::now();
+        let model = queue.card.filter(|&model| card_tables::copy_read(&m.board.xt_ram, model, &mut raw));
+        let copy = started.elapsed();
+        Reply::Card { raw, model, snap: Arc::clone(&queue.snap), package: Arc::clone(&queue.package), copy }
+    });
+}
+
+/// What preset and card requests share: a request whose caller has gone is dropped, one that comes
+/// during a flow is answered [`Reply::Busy`], and otherwise `fill` makes the reply from the buffer.
+/// Whatever is not delivered keeps its buffer as a preset buffer.
+fn serve_light(queue: &StateQueue<'_>, request: StateRequest, flow_busy: bool, now: Instant, fill: impl FnOnce(Vec<u8>) -> Reply) {
     let reply = if request.until <= now {
         return keep_preset_spare(queue, request.buffer);
     } else if flow_busy {
         Reply::Busy(request.buffer)
     } else {
-        let mut raw = request.buffer;
-        let started = Instant::now();
-        let current_patch = synth_state::copy_patch_memory(&m.board.xt_ram, &mut raw);
-        let copy = started.elapsed();
-        Reply::Preset { raw, current_patch, snap: Arc::clone(&queue.snap), package: Arc::clone(&queue.package), copy }
+        fill(request.buffer)
     };
     // Never waits (see `answer`).
     if let Err(mpsc::TrySendError::Full(reply) | mpsc::TrySendError::Disconnected(reply)) = request.reply.try_send(reply) {
@@ -899,6 +967,34 @@ impl StateRequester {
     /// [`StateError::Failed`] if the engine has stopped, does not reach a chunk boundary within
     /// `timeout`, or the cached boot snapshot cannot be read.
     pub fn request_preset(&self, timeout: Duration) -> Result<Option<PresetRead>, StateError> {
+        let (raw, current_patch, snap, package, copy) = match self.light_read(timeout, RequestKind::Preset)? {
+            Reply::Preset { raw, current_patch, snap, package, copy } => (raw, current_patch, snap, package, copy),
+            other => {
+                drop(keep_larger(&self.shared.preset_buffer, other.into_buffer()));
+                return Err(StateError::Failed("the engine answered a preset request with another reply".into()));
+            }
+        };
+        let Some(current_patch) = current_patch else {
+            drop(keep_larger(&self.shared.preset_buffer, raw));
+            return Ok(None);
+        };
+        let read = base_payload(&snap, &package)
+            .map_err(|e| StateError::Failed(format!("reading the cached boot snapshot: {e}")))
+            .and_then(|base| {
+                let boot = delta::payload_rams(&base).map_err(|e| StateError::Failed(format!("saved state: {e}")))?;
+                patch_part_from_copy(current_patch, &raw, boot.xt_ram).ok_or_else(|| {
+                    StateError::Failed("the patch copy or the boot snapshot does not hold every user slot".into())
+                })
+            });
+        // The copy goes back for the next preset read, whatever the outcome.
+        drop(keep_larger(&self.shared.preset_buffer, raw));
+        let (part, boot_slots) = read?;
+        Ok(Some(PresetRead { part, boot_slots, copy }))
+    }
+
+    /// A light read's reply: a copy of RAM taken by the worker between two chunks, into the one
+    /// buffer preset and card reads share. `kind` is the request's; the caller takes the reply apart.
+    fn light_read(&self, timeout: Duration, kind: RequestKind) -> Result<Reply, StateError> {
         let now = Instant::now();
         // The worker copies into a buffer that was touched when it was made, so it never allocates or
         // first-touches memory for a preset read. A spare that is out is a read in flight: refused at
@@ -921,7 +1017,7 @@ impl StateRequester {
         *self.shared.preset_read_until.lock().unwrap_or_else(PoisonError::into_inner) = Some(window);
         let (reply, answered) = mpsc::sync_channel(1);
         self.tx
-            .send(StateRequest { reply, buffer, until: deadline, boost: true, kind: RequestKind::Preset })
+            .send(StateRequest { reply, buffer, until: deadline, boost: true, kind })
             .map_err(|_| "the engine has stopped".to_string())?;
         let reply = match answered.recv_timeout(timeout) {
             Ok(reply) => reply,
@@ -937,33 +1033,48 @@ impl StateRequester {
                 }));
             }
         };
-        let (raw, current_patch, snap, package, copy) = match reply {
-            Reply::Preset { raw, current_patch, snap, package, copy } => (raw, current_patch, snap, package, copy),
-            Reply::Busy(buffer) => {
-                drop(keep_larger(&self.shared.preset_buffer, buffer));
-                return Err(StateError::Busy);
-            }
+        if let Reply::Busy(buffer) = reply {
+            drop(keep_larger(&self.shared.preset_buffer, buffer));
+            return Err(StateError::Busy);
+        }
+        Ok(reply)
+    }
+
+    /// A card's stored patches now, without a pause: the table entries that differ from the boot
+    /// snapshot, the edit buffer and the selection ([`CardRead`]). The worker copies the tables
+    /// between two chunks and answers at once, even while a capture waits for its pre-buffer; the
+    /// comparison runs on the calling thread. The boot snapshot stays the base after a restored
+    /// state, so the entries are the changes since the card booted.
+    ///
+    /// `Ok(None)` when the running OS is not a card, or when the card's tables were not where
+    /// [`card_tables::verify`] expects them on the machine this engine started from.
+    ///
+    /// # Errors
+    /// As for [`request_preset`](Self::request_preset): [`StateError::Busy`] while a flow runs and
+    /// while a light read is in flight, [`StateError::Failed`] if the engine has stopped, does not
+    /// reach a chunk boundary within `timeout`, or the cached boot snapshot cannot be read.
+    pub fn request_card(&self, timeout: Duration) -> Result<Option<CardRead>, StateError> {
+        let (raw, model, snap, package, copy) = match self.light_read(timeout, RequestKind::Card)? {
+            Reply::Card { raw, model, snap, package, copy } => (raw, model, snap, package, copy),
             other => {
                 drop(keep_larger(&self.shared.preset_buffer, other.into_buffer()));
-                return Err(StateError::Failed("the engine answered a preset request with a capture".into()));
+                return Err(StateError::Failed("the engine answered a card request with another reply".into()));
             }
         };
-        let Some(current_patch) = current_patch else {
+        let Some(model) = model else {
             drop(keep_larger(&self.shared.preset_buffer, raw));
             return Ok(None);
         };
-        let read = base_payload(&snap, &package)
+        let work = base_payload(&snap, &package)
             .map_err(|e| StateError::Failed(format!("reading the cached boot snapshot: {e}")))
             .and_then(|base| {
                 let boot = delta::payload_rams(&base).map_err(|e| StateError::Failed(format!("saved state: {e}")))?;
-                patch_part_from_copy(current_patch, &raw, boot.xt_ram).ok_or_else(|| {
-                    StateError::Failed("the patch copy or the boot snapshot does not hold every user slot".into())
-                })
+                card_work_from_copy(model, &raw, boot.xt_ram)
+                    .ok_or_else(|| StateError::Failed("the card copy or the boot snapshot does not hold the card's tables".into()))
             });
-        // The copy goes back for the next preset read, whatever the outcome.
+        // The copy goes back for the next light read, whatever the outcome.
         drop(keep_larger(&self.shared.preset_buffer, raw));
-        let (part, boot_slots) = read?;
-        Ok(Some(PresetRead { part, boot_slots, copy }))
+        Ok(Some(CardRead { work: work?, copy }))
     }
 
     /// A capture and its delta, and with `work` its [`PatchPart`]. `boost` as for
@@ -996,9 +1107,9 @@ impl StateRequester {
                 drop(keep_larger(&self.shared.state_buffer, buffer));
                 return Err(StateError::Behind);
             }
-            Reply::Preset { raw, .. } => {
+            Reply::Preset { raw, .. } | Reply::Card { raw, .. } => {
                 drop(keep_larger(&self.shared.preset_buffer, raw));
-                return Err(StateError::Failed("the engine answered a capture with a preset copy".into()));
+                return Err(StateError::Failed("the engine answered a capture with a light read's copy".into()));
             }
         };
         // The card's file gets the changes made before the capture; a write error is the card's
@@ -1164,7 +1275,7 @@ mod tests {
                 let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
                 let mut card = CardSlot::new(None);
                 let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-                let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+                let queue = StateQueue { card: None, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
                 let mut captures = Captures::default();
                 while !stop.load(Ordering::SeqCst) {
                     let busy = flow_busy.load(Ordering::SeqCst);
@@ -1208,7 +1319,7 @@ mod tests {
                 let before = m.payload();
                 let mut card = CardSlot::new(None);
                 let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-                let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+                let queue = StateQueue { card: None, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
                 let mut captures = Captures::default();
                 while !stop.load(Ordering::SeqCst) {
                     let mut waiting = |_, _| input.load(Ordering::SeqCst).then_some(GiveWay::Music);
@@ -1295,7 +1406,7 @@ mod tests {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
         let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let queue = StateQueue { card: None, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let (reply, answer) = mpsc::sync_channel(1);
         tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until, boost, kind: RequestKind::Capture }).expect("queued");
         serve(&mut m, &queue, &mut card, false, false, captures, &mut |_, _| true, give_way);
@@ -1331,7 +1442,7 @@ mod tests {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
         let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let queue = StateQueue { card: None, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let (reply, answer) = mpsc::sync_channel(1);
         tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: Instant::now() + Duration::from_secs(5), boost: true, kind: RequestKind::Capture }).expect("queued");
         let mut captures = Captures::default();
@@ -1355,7 +1466,7 @@ mod tests {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
         let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let queue = StateQueue { card: None, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let (reply, answer) = mpsc::sync_channel(1);
         tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: Instant::now() + Duration::from_secs(5), boost: false, kind: RequestKind::Capture })
             .expect("queued");
@@ -1374,7 +1485,7 @@ mod tests {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
         let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let queue = StateQueue { card: None, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let (reply, answer) = mpsc::sync_channel(1);
         tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: Instant::now() + Duration::from_secs(5), boost: false, kind: RequestKind::Capture })
             .expect("queued");
@@ -1397,7 +1508,7 @@ mod tests {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
         let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let queue = StateQueue { card: None, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let (reply, answer) = mpsc::sync_channel(1);
         tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: Instant::now() + Duration::from_secs(5), boost: true, kind: RequestKind::Capture })
             .expect("queued");
@@ -1450,7 +1561,7 @@ mod tests {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
         let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let queue = StateQueue { card: None, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let (reply, gone) = mpsc::sync_channel(1);
         drop(gone);
         let until = Instant::now() + Duration::from_secs(5);
@@ -1490,7 +1601,7 @@ mod tests {
         let mut card = CardSlot::new(None);
         let len = m.payload_len();
         let (spare, preset_spare, threads, parked) = (Mutex::new(Some(Vec::with_capacity(len + 4096))), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let queue = StateQueue { card: None, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let (reply, answer) = mpsc::sync_channel(1);
         tx.send(StateRequest { reply, buffer: Vec::new(), until: Instant::now() + Duration::from_secs(5), boost: true, kind: RequestKind::Capture }).expect("queued");
         serve(&mut m, &queue, &mut card, false, false, &mut Captures::default(), &mut |_, _| true, &mut |_, _| None);
@@ -1507,7 +1618,7 @@ mod tests {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
         let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let queue = StateQueue { card: None, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let until = Instant::now() + Duration::from_secs(5);
         let (first, first_answer) = mpsc::sync_channel(1);
         let (second, second_answer) = mpsc::sync_channel(1);
@@ -1629,7 +1740,7 @@ mod tests {
         let mut card = CardSlot::new(None);
         let (spare, preset_spare, threads, parked) =
             (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, preset_spare: &preset_spare, threads: &threads, parked: &parked };
+        let queue = StateQueue { card: None, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, preset_spare: &preset_spare, threads: &threads, parked: &parked };
         let until = Instant::now() + Duration::from_secs(5);
         let (capture, _capture_answer) = mpsc::sync_channel(1);
         let (preset, preset_answer) = mpsc::sync_channel(1);
@@ -1676,6 +1787,77 @@ mod tests {
         worker.join().expect("worker");
     }
 
+    /// A worker answering light reads for `card` on a machine whose XT RAM is `xt_ram`.
+    fn serving_cards(flow_busy: bool, card: Option<Model>, xt_ram: Vec<u8>) -> (StateRequester, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new(0, 4096));
+        *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
+        let requester = StateRequester::new(tx, shared);
+        let (stop, worker) = serve_light_on(rx, flow_busy, card, xt_ram);
+        (requester, stop, worker)
+    }
+
+    /// A card read while a flow runs is answered `Busy` at once, as a preset read is.
+    #[test]
+    fn card_read_is_busy_during_a_flow() {
+        let (requester, stop, worker) = serving_cards(true, Some(Model::Vc2), Vec::new());
+        let started = Instant::now();
+        assert_eq!(requester.request_card(Duration::from_secs(5)), Err(StateError::Busy));
+        assert!(started.elapsed() < Duration::from_secs(2), "a busy answer does not wait");
+        // The buffer came back: the next read is not refused as in flight.
+        assert_eq!(requester.request_card(Duration::from_secs(5)), Err(StateError::Busy));
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("worker");
+    }
+
+    /// Without a card table to read (the V-Synth OS, or a card whose check failed) a card read is
+    /// `Ok(None)`, and the buffer is kept for the next read.
+    #[test]
+    fn card_read_on_vsynth_is_none() {
+        let (requester, stop, worker) = serving_cards(false, None, vec![0; 0x1000]);
+        assert_eq!(requester.request_card(Duration::from_secs(5)), Ok(None));
+        assert_eq!(requester.request_card(Duration::from_secs(5)), Ok(None));
+        assert_eq!(requester.request_preset(Duration::from_secs(5)), Ok(None));
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("worker");
+    }
+
+    /// A card whose RAM is too short for its table has nothing to read: `Ok(None)`, not a failure.
+    #[test]
+    fn card_read_of_a_machine_without_the_table_is_none() {
+        let (requester, stop, worker) = serving_cards(false, Some(Model::Vc2), vec![0; 0x1000]);
+        assert_eq!(requester.request_card(Duration::from_secs(5)), Ok(None));
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("worker");
+    }
+
+    /// The card work lists exactly the entries that differ from the boot RAM, in index order, with the
+    /// edit buffer and the selection of a VC-1 copy.
+    #[test]
+    fn card_work_from_copy_lists_the_changed_entries() {
+        for model in [Model::Vc1, Model::Vc2] {
+            let len = card_tables::entry_len(model);
+            let mut boot = vec![0u8; 64 << 20];
+            for index in 0..card_tables::entries(model) {
+                assert!(card_tables::write_entry(&mut boot, model, index, &vec![(index % 251) as u8; len]));
+            }
+            let mut now = boot.clone();
+            for index in [2usize, 7, card_tables::entries(model) - 1] {
+                assert!(card_tables::write_entry(&mut now, model, index, &vec![0xEE; len]));
+            }
+            let mut raw = Vec::with_capacity(card_tables::READ_BYTES);
+            assert!(card_tables::copy_read(&now, model, &mut raw));
+            let work = card_work_from_copy(model, &raw, &boot).expect("work");
+            let last = u16::try_from(card_tables::entries(model) - 1).expect("index");
+            assert_eq!(work.entries.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [2, 7, last]);
+            assert!(work.entries.iter().all(|(_, body)| *body == vec![0xEE; len]));
+            assert!(!work.pinned);
+            assert_eq!(work.edit_buffer.as_ref().map(Vec::len), (model == Model::Vc1).then_some(448));
+            assert!(card_work_from_copy(model, &raw[1..], &boot).is_none());
+            assert!(card_work_from_copy(model, &raw, &boot[..1000]).is_none());
+        }
+    }
+
     /// A preset request that expired leaves its buffer as a preset buffer: the capture spare stays
     /// empty, so no capture grows a preset-sized buffer on the worker.
     #[test]
@@ -1685,7 +1867,7 @@ mod tests {
         let mut card = CardSlot::new(None);
         let (spare, preset_spare, threads, parked) =
             (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let queue = StateQueue { card: None, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let (reply, _answer) = mpsc::sync_channel(1);
         let expired = Instant::now().checked_sub(Duration::from_millis(1)).expect("an instant");
         tx.send(StateRequest { reply, buffer: Vec::with_capacity(4321), until: expired, boost: true, kind: RequestKind::Preset }).expect("queued");
@@ -1704,7 +1886,7 @@ mod tests {
             let mut card = CardSlot::new(None);
             let (spare, preset_spare, threads, parked) =
                 (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-            let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+            let queue = StateQueue { card: None, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
             let (reply, gone) = mpsc::sync_channel(1);
             drop(gone);
             let until = Instant::now() + Duration::from_secs(5);
@@ -1733,7 +1915,7 @@ mod tests {
             let mut card = CardSlot::new(None);
             let (spare, preset_spare, threads, parked) =
                 (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-            let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+            let queue = StateQueue { card: None, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
             let (reply, answer) = mpsc::sync_channel(1);
             let until = Instant::now() + Duration::from_secs(5);
             tx.send(StateRequest { reply, buffer: Vec::new(), until, boost, kind: RequestKind::Capture }).expect("queued");
@@ -1748,7 +1930,7 @@ mod tests {
         m.board.xt_ram = synth_state::os_ram_selecting(5);
         let mut card = CardSlot::new(None);
         let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let queue = StateQueue { card: None, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let until = Instant::now() + Duration::from_secs(5);
         let (reply, answer) = mpsc::sync_channel(1);
         tx.send(StateRequest { reply, buffer: Vec::new(), until, boost: true, kind: RequestKind::Capture }).expect("queued");
@@ -1782,6 +1964,16 @@ mod tests {
 
     /// A worker answering the requests on `rx` until the returned flag is set.
     fn serve_presets_on(rx: mpsc::Receiver<StateRequest>, flow_busy: bool, xt_ram: Vec<u8>) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        serve_light_on(rx, flow_busy, None, xt_ram)
+    }
+
+    /// As [`serve_presets_on`], on a machine that runs the card `card` (`None`: the V-Synth OS).
+    fn serve_light_on(
+        rx: mpsc::Receiver<StateRequest>,
+        flow_busy: bool,
+        card_model: Option<Model>,
+        xt_ram: Vec<u8>,
+    ) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
         let stop = Arc::new(AtomicBool::new(false));
         let worker = {
             let stop = Arc::clone(&stop);
@@ -1791,7 +1983,7 @@ mod tests {
                 let mut card = CardSlot::new(None);
                 let (spare, preset_spare, threads, parked) =
                     (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-                let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, preset_spare: &preset_spare, threads: &threads, parked: &parked };
+                let queue = StateQueue { card: card_model, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, preset_spare: &preset_spare, threads: &threads, parked: &parked };
                 let mut captures = Captures::default();
                 while !stop.load(Ordering::SeqCst) {
                     serve(&mut m, &queue, &mut card, flow_busy, false, &mut captures, &mut |_, _| true, &mut |_, _| None);
@@ -1896,7 +2088,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let (spare, preset_spare, threads, parked) =
                 (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-            let queue = StateQueue { rx: &queue_rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, preset_spare: &preset_spare, threads: &threads, parked: &parked };
+            let queue = StateQueue { card: None, rx: &queue_rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, preset_spare: &preset_spare, threads: &threads, parked: &parked };
             answer(&queue, &reply, Reply::Behind(Vec::with_capacity(4321)));
             let kept = spare_lock(&spare).as_ref().map(Vec::capacity);
             done.send(kept).expect("reported");
@@ -1946,7 +2138,7 @@ mod tests {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSlot::new(None);
         let (spare, preset_spare, threads, parked) = (Mutex::new(None), Mutex::new(None), DeltaThreads::default(), Mutex::new(Vec::new()));
-        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
+        let queue = StateQueue { card: None, rx: &rx, package: "pkg".into(), snap: Arc::from(Path::new("/nonexistent/base.snap")), spare: &spare, threads: &threads, parked: &parked, preset_spare: &preset_spare };
         let until = Instant::now() + Duration::from_secs(5);
         let mut captures = Captures::default();
         let seen = std::cell::RefCell::new(Vec::new());

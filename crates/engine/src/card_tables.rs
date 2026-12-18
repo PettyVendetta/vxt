@@ -238,16 +238,19 @@ pub struct Selected {
 #[must_use]
 pub fn selected(xt_ram: &[u8], model: Model) -> Option<Selected> {
     match model {
-        Model::Vc1 => {
-            let raw = xt_ram.get(VC1_SELECTED..VC1_SELECTED + SELECTED_LEN)?;
-            let index = usize::from(u16::from_le_bytes([raw[0], raw[1]])).checked_sub(1)?;
-            (index < entries(Model::Vc1)).then(|| Selected {
-                set: u8::try_from(index / CARD_PATCHES).unwrap_or(u8::MAX),
-                patch: u8::try_from(index % CARD_PATCHES).unwrap_or(u8::MAX),
-            })
-        }
+        Model::Vc1 => selected_from(xt_ram.get(VC1_SELECTED..VC1_SELECTED + SELECTED_LEN)?),
         Model::Vc2 => None,
     }
+}
+
+/// The VC-1 selection record `raw` (two bytes) as a [`Selected`], or `None` for a value outside the
+/// table.
+fn selected_from(raw: &[u8]) -> Option<Selected> {
+    let index = usize::from(u16::from_le_bytes([*raw.first()?, *raw.get(1)?])).checked_sub(1)?;
+    (index < entries(Model::Vc1)).then(|| Selected {
+        set: u8::try_from(index / CARD_PATCHES).unwrap_or(u8::MAX),
+        patch: u8::try_from(index % CARD_PATCHES).unwrap_or(u8::MAX),
+    })
 }
 
 /// Bytes a light read copies for `model`: the table, the edit buffer and the selection.
@@ -266,6 +269,54 @@ pub const READ_BYTES: usize = if read_len(Model::Vc1) > read_len(Model::Vc2) {
 } else {
     read_len(Model::Vc2)
 };
+
+/// Copy what a light read holds into `out`, replacing its contents: the table, then on the VC-1 the
+/// edit buffer and the selection record. `out` is appended to only, so with the capacity of
+/// [`READ_BYTES`] it never allocates. Returns `false`, and leaves `out` empty, when `xt_ram` is too
+/// short for any of it.
+pub(crate) fn copy_read(xt_ram: &[u8], model: Model, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    let Some(table) = xt_ram.get(table_range(model)) else { return false };
+    out.extend_from_slice(table);
+    if model == Model::Vc2 {
+        return true;
+    }
+    let (Some(edit), Some(selection)) =
+        (xt_ram.get(VC1_EDIT_BUFFER..VC1_EDIT_BUFFER + VC1_ENTRY_LEN), xt_ram.get(VC1_SELECTED..VC1_SELECTED + SELECTED_LEN))
+    else {
+        out.clear();
+        return false;
+    };
+    out.extend_from_slice(edit);
+    out.extend_from_slice(selection);
+    true
+}
+
+/// A light read's copy, split into what [`copy_read`] put in it.
+pub(crate) struct ReadParts<'a> {
+    /// The whole table, [`entries`] entries of [`entry_len`] bytes.
+    pub table: &'a [u8],
+    /// The edit buffer in the `SysEx` layout; `None` on the VC-2.
+    pub edit_buffer: Option<&'a [u8]>,
+    /// The selected patch; `None` on the VC-2 and for a value outside the table.
+    pub selected: Option<Selected>,
+}
+
+/// Split `raw`, a copy [`copy_read`] made for `model`. `None` when it is not [`read_len`] bytes.
+pub(crate) fn split_read(raw: &[u8], model: Model) -> Option<ReadParts<'_>> {
+    if raw.len() != read_len(model) {
+        return None;
+    }
+    let table_len = table_range(model).len();
+    let (table, rest) = raw.split_at(table_len);
+    match model {
+        Model::Vc1 => {
+            let (edit, selection) = rest.split_at(VC1_ENTRY_LEN);
+            Some(ReadParts { table, edit_buffer: Some(edit), selected: selected_from(selection) })
+        }
+        Model::Vc2 => Some(ReadParts { table, edit_buffer: None, selected: None }),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -311,5 +362,31 @@ mod tests {
         assert_eq!(selected(&ram, Model::Vc1), None);
         assert_eq!(selected(&ram, Model::Vc2), None);
         assert_eq!(edit_buffer_sysex(&ram, Model::Vc2), None);
+    }
+
+    #[test]
+    fn a_read_copy_splits_back_into_its_parts() {
+        let mut ram = vec![0u8; 64 << 20];
+        let mut out = Vec::with_capacity(READ_BYTES);
+        for model in [Model::Vc1, Model::Vc2] {
+            let len = entry_len(model);
+            assert!(write_entry(&mut ram, model, 3, &vec![9; len]));
+            ram[VC1_EDIT_BUFFER..VC1_EDIT_BUFFER + VC1_ENTRY_LEN].fill(5);
+            ram[VC1_SELECTED..VC1_SELECTED + 2].copy_from_slice(&66u16.to_le_bytes());
+            assert!(copy_read(&ram, model, &mut out));
+            assert_eq!(out.len(), read_len(model));
+            assert!(out.capacity() <= READ_BYTES, "the copy did not reallocate");
+            let parts = split_read(&out, model).expect("split");
+            assert_eq!(parts.table, &ram[table_range(model)]);
+            if model == Model::Vc1 {
+                assert_eq!(parts.edit_buffer, edit_buffer_sysex(&ram, model).as_deref());
+                assert_eq!(parts.selected, Some(Selected { set: 1, patch: 1 }));
+            } else {
+                assert_eq!((parts.edit_buffer, parts.selected), (None, None));
+            }
+            assert!(split_read(&out[1..], model).is_none());
+        }
+        assert!(!copy_read(&ram[..table_range(Model::Vc1).start], Model::Vc1, &mut out));
+        assert!(out.is_empty());
     }
 }

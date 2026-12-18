@@ -433,3 +433,187 @@ fn edit_buffer_and_selection_are_found() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The engine's light card read (`StateRequester::request_card`)
+// ---------------------------------------------------------------------------------------------
+
+use std::time::{Duration, Instant};
+
+use vxt_engine::{AudioPort, CardMode, Config, Engine, EngineHandle, Status};
+
+/// Frames per second the engine delivers.
+const RATE: usize = 44_100;
+
+/// A cache folder of its own holding copies of the snapshots (and code caches) of the shared one, so
+/// an engine writes nothing into the shared cache. Made once per run; `None` without the variables or
+/// without the VC-2 snapshot.
+fn engine_cache() -> Option<&'static (PathBuf, PathBuf)> {
+    static CACHE: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let env = env()?;
+            let zip = PathBuf::from(std::env::var_os("VSYNTH_XT_ZIP")?);
+            if !cache::snapshot_path_for(&env.cache, &env.hash, CardMode::Vc2).is_file() {
+                eprintln!("skipped: no VC-2 boot snapshot in {}", env.cache.display());
+                return None;
+            }
+            let dir = env.cache.with_file_name(format!("card-read-cache-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).ok()?;
+            for file in std::fs::read_dir(&env.cache).ok()?.flatten() {
+                let name = file.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with(&env.hash) && !name.ends_with(".lock") {
+                    std::fs::copy(file.path(), dir.join(&*name)).ok()?;
+                }
+            }
+            Some((zip, dir))
+        })
+        .as_ref()
+}
+
+/// Start a VC-2 engine on the private cache, with `restore` as its saved state, and wait for it.
+fn start_vc2(restore: Option<Vec<u8>>) -> Option<(EngineHandle, AudioPort)> {
+    let (zip, dir) = engine_cache()?;
+    let config = Config { card: CardMode::Vc2, restore, ..Config::new(zip, dir) };
+    let mut engine = Engine::start(config).expect("spawn");
+    let status = engine.wait_ready(Duration::from_mins(15));
+    assert!(matches!(status, Status::Ready { .. }), "expected Ready, got {status:?}");
+    let audio = engine.take_audio().expect("audio port");
+    let gate = Instant::now();
+    while !audio.is_ready() && gate.elapsed() < Duration::from_mins(1) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(audio.is_ready(), "audio port never became ready");
+    Some((engine, audio))
+}
+
+/// Pull audio at the real-time rate for `wall`, as a host does, calling `each` after every block.
+fn play_paced(audio: &mut AudioPort, wall: Duration, mut each: impl FnMut(&mut AudioPort, Duration)) {
+    let start = Instant::now();
+    let mut block = [[0.0f32; 2]; 512];
+    let mut pulled = 0u64;
+    while start.elapsed() < wall {
+        let _ = audio.pop_frames(&mut block);
+        pulled += block.len() as u64;
+        each(audio, start.elapsed());
+        let due = Duration::from_secs_f64(pulled as f64 / RATE as f64);
+        if let Some(wait) = due.checked_sub(start.elapsed()) {
+            std::thread::sleep(wait);
+        }
+    }
+}
+
+/// A `DT1` that renames stored patch `patch` of the VC-2, which rewrites its table entry in place.
+fn rename_stored(engine: &EngineHandle, patch: usize, text: &str) {
+    let model = Model::Vc2;
+    let offset = model.name_address(0) as usize - stored_address(model, 0, 0) as usize;
+    let dt1 = cs::dt1(model, stored_address(model, patch, offset), &name_bytes(model, text));
+    assert!(engine.send_midi_raw(dt1));
+}
+
+/// A `DT1` to a stored patch shows up in a light read within 3 s, as exactly that entry; a read with
+/// nothing changed lists no entry, and the VC-2 has no edit buffer or selection to read.
+#[test]
+fn card_read_sees_a_dt1_change() {
+    let Some((engine, mut audio)) = start_vc2(None) else { return };
+    let requester = engine.state_requester();
+    play_paced(&mut audio, Duration::from_secs(1), |_, _| {});
+    let read = requester.request_card(Duration::from_secs(5)).expect("a read").expect("a VC-2 card read");
+    println!("unchanged card: {} entries listed, copy {:?}", read.work.entries.len(), read.copy);
+    assert_eq!(read.work.model, Model::Vc2);
+    assert!(read.work.entries.is_empty(), "a card nobody changed lists no entry");
+    assert!(read.work.edit_buffer.is_none() && read.work.selected.is_none() && !read.work.pinned);
+
+    let patch = 9;
+    rename_stored(&engine, patch, "LIGHT READ");
+    let want = ct::sysex_patch_entry(Model::Vc2, patch) as u16;
+    let started = Instant::now();
+    let mut seen = None;
+    play_paced(&mut audio, Duration::from_secs(3), |_, _| {
+        if seen.is_none() {
+            let read = requester.request_card(Duration::from_secs(2)).ok().flatten();
+            if let Some(read) = read.filter(|r| !r.work.entries.is_empty()) {
+                seen = Some((read, started.elapsed()));
+            }
+        }
+    });
+    let (read, after) = seen.expect("the changed entry never showed in a read within 3 s");
+    println!("DT1 to stored patch {patch} read after {after:?}, copy {:?}", read.copy);
+    assert_eq!(read.work.entries.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [want]);
+    assert_eq!(read.work.entries[0].1.len(), ct::entry_len(Model::Vc2));
+}
+
+/// A read after a restored state still works, and lists the user's changes since the boot snapshot,
+/// which stays the base: the restored table holds them, and the check of the table against the disk
+/// files ran on the boot snapshot.
+#[test]
+fn card_read_after_a_restored_delta_still_works() {
+    let Some((engine, mut audio)) = start_vc2(None) else { return };
+    let patch = 21;
+    rename_stored(&engine, patch, "RESTORED");
+    play_paced(&mut audio, Duration::from_secs(2), |_, _| {});
+    let delta = engine.request_state(Duration::from_secs(30)).expect("a delta");
+    drop(audio);
+    drop(engine);
+
+    let (engine, mut audio) = start_vc2(Some(delta)).expect("restart");
+    assert_eq!(engine.restore_report(), vxt_engine::RestoreReport::Restored);
+    play_paced(&mut audio, Duration::from_secs(1), |_, _| {});
+    let read = engine.state_requester().request_card(Duration::from_secs(5)).expect("a read").expect("a card read after a restore");
+    let want = ct::sysex_patch_entry(Model::Vc2, patch) as u16;
+    assert_eq!(read.work.entries.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [want]);
+}
+
+/// Frames the host went short of, over 20 s of notes at the real-time rate, with and without a light
+/// card read every 200 ms. Returns the underrun frames and the copy times of the reads.
+fn underruns_over_play(reads: bool) -> Option<(u64, Vec<Duration>)> {
+    let (engine, mut audio) = start_vc2(None)?;
+    let requester = engine.state_requester();
+    // The first seconds include the JIT compiling the notes' code paths.
+    play_paced(&mut audio, Duration::from_secs(8), |audio, at| {
+        if at.as_millis() % 500 < 12 {
+            audio.send_midi(audio.consumed(), &[0x90, 48 + (at.as_secs() % 12) as u8, 100]);
+        }
+    });
+    let before = engine.stats().underrun_frames;
+    let mut copies = Vec::new();
+    let mut next_read = Duration::from_millis(200);
+    let mut next_note = Duration::ZERO;
+    let mut note = 0u8;
+    play_paced(&mut audio, Duration::from_secs(20), |audio, at| {
+        if at >= next_note {
+            audio.send_midi(audio.consumed(), &[0x80, 48 + note % 12, 0x40]);
+            note = (note + 1) % 12;
+            audio.send_midi(audio.consumed(), &[0x90, 48 + note % 12, 100]);
+            next_note = at + Duration::from_millis(500);
+        }
+        if reads && at >= next_read {
+            next_read = at + Duration::from_millis(200);
+            match requester.request_card(Duration::from_secs(2)) {
+                Ok(Some(read)) => copies.push(read.copy),
+                other => println!("read at {at:?}: {other:?}"),
+            }
+        }
+    });
+    Some((engine.stats().underrun_frames - before, copies))
+}
+
+/// The light read must not make the host run short of audio: the underrun frames of a run with a read
+/// every 200 ms stay within the tolerance of a run without reads (both are wall-clock runs, so they
+/// are compared, not required to be zero).
+#[test]
+fn card_read_does_not_underrun() {
+    let Some((without, _)) = underruns_over_play(false) else { return };
+    let Some((with, copies)) = underruns_over_play(true) else { return };
+    let worst = copies.iter().max().copied().unwrap_or_default();
+    let mean = copies.iter().sum::<Duration>() / u32::try_from(copies.len().max(1)).unwrap_or(1);
+    println!("underrun frames without reads {without}, with {} reads {with}; copy mean {mean:?}, worst {worst:?}", copies.len());
+    assert!(copies.len() >= 80, "most of the 100 reads were answered: {}", copies.len());
+    assert!(with <= without + TOLERANCE_FRAMES, "reads added underruns: {with} against {without}");
+}
+
+/// Underrun frames the run with reads may have beyond the run without them: one host block of
+/// 512 frames, the unit of one missed pull.
+const TOLERANCE_FRAMES: u64 = 512;

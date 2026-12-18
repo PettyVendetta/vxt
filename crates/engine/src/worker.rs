@@ -170,6 +170,9 @@ pub(crate) fn run(
                 }
             }
         };
+        // The card's tables are checked against its disk files on the machine as the boot snapshot
+        // holds it: a restored state's tables hold the user's changes (see `card_tables::verify`).
+        let card_tables = verified_card_tables(config, &hash, &snap, &m, report == RestoreReport::Restored);
         let mut peek = None;
         if report == RestoreReport::Restored {
             state::resume(&mut m, &config.options).map_err(anyhow::Error::msg)?;
@@ -219,6 +222,7 @@ pub(crate) fn run(
             snap: Arc::from(snap.as_path()),
             spare: &shared.state_buffer,
             preset_spare: &shared.preset_buffer,
+            card: card_tables,
             threads: &shared.delta_threads,
             parked: &shared.parked_buffers,
         };
@@ -239,6 +243,20 @@ pub(crate) fn run(
     if let Err(e) = outcome {
         shared.set_status(Status::Failed(format!("{e:#}")));
     }
+}
+
+/// The card whose tables a card read may copy: the card the engine runs, when [`card_tables::verify`]
+/// holds for the machine as the boot snapshot `snap` loads it. `m` is that machine unless `restored`
+/// (a saved state was applied to it), when the snapshot is loaded once more for the check. `None`
+/// for the V-Synth OS, or when the check fails or the snapshot cannot be loaded.
+fn verified_card_tables(config: &Config, hash: &str, snap: &Path, m: &Machine, restored: bool) -> Option<crate::card_sysex::Model> {
+    let model = crate::card_sysex::Model::from_card(config.card)?;
+    let holds = if restored {
+        cache::load_snapshot(snap, hash).is_ok_and(|boot| crate::card_tables::verify(&boot, model))
+    } else {
+        crate::card_tables::verify(m, model)
+    };
+    holds.then_some(model)
 }
 
 /// The look at where the V-Synth OS of a machine just restored from `config.restore` is (see
