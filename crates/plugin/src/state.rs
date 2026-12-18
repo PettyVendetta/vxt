@@ -172,9 +172,6 @@ impl PersistentField<'_, String> for MachineState {
         // again meanwhile (see `Hub::settle_empty_repeat`). A new load drops one waiting.
         let mut turn = self.hub.work.load_turn();
         *turn = None;
-        // A project without a `card-work` field brings no card records: those of the project
-        // before are dropped, before any engine start of this load decides a card's restore.
-        self.hub.card_work.settle_host_load(Instant::now());
         // Whatever the load starts, it is worth a capture without the wait an engine behind set.
         self.hub.saved.forget_behind();
         let decoded = decode_base64(&text);
@@ -185,11 +182,17 @@ impl PersistentField<'_, String> for MachineState {
         let same = decoded.as_ref().is_ok_and(|delta| self.hub.runs_state(delta));
         self.hub.work.note_same_load(same);
         if same {
+            // Its `card-work` set changes nothing either: a card's restore keeps its pin.
+            self.hub.card_work.pass_over_host_set();
             if let Ok(delta) = &decoded {
                 self.hub.offer_restore(delta);
             }
             return;
         }
+        // The project's `card-work` set just before takes effect, and a project without one brings
+        // no card records: those of the project before are dropped, before any engine start of this
+        // load decides a card's restore.
+        self.hub.card_work.settle_host_load(Instant::now());
         // An empty state again while the empty load before it rebuilds its copy is the same load
         // only if the copy that follows is the same work too: the `work-copy` set decides, or the
         // refresher once none came (see `Hub::settle_empty_repeat`). Another preset's empty state,
@@ -1407,8 +1410,10 @@ impl Hub {
                 // A parked engine (deactivated, within its grace period) is neither refreshed nor
                 // logged: it does no work, and its counters would only repeat.
                 let parked = hub.is_parked();
-                // An empty state set again that no copy followed takes effect, parked or not.
+                // An empty state set again that no copy followed takes effect, parked or not, and
+                // so does a `card-work` set that no machine state followed.
                 hub.settle_empty_repeat(now);
+                hub.card_work.settle_lone_set(now);
                 // That may have started an engine: what follows reads the clock after it.
                 let now = Instant::now();
                 // The rebuild, the read-back and a card's restore first: a refresh after the

@@ -166,9 +166,9 @@ fn decode_record(value: &str, model: Model) -> Option<CardWork> {
 #[derive(Default)]
 pub struct CardWorkState {
     inner: Mutex<Inner>,
-    /// When the host last set the field, for the host load that follows (see
-    /// [`CardWorkState::settle_host_load`]).
-    set_at: Mutex<Option<Instant>>,
+    /// The text the host set last and when, not yet taken: the `machine-state` set of its load
+    /// decides whether it takes effect (see [`CardWorkState::settle_host_load`]).
+    host_set: Mutex<Option<(String, Instant)>>,
 }
 
 impl CardWorkState {
@@ -180,22 +180,51 @@ impl CardWorkState {
     }
 
     /// Replace everything with the store the host's text gives (see [`Inner::from_host`]). Empty
-    /// text clears every record and pin. Noted as set for the host load it belongs to.
+    /// text clears every record and pin.
     pub fn set_from_host(&self, text: &str) {
         *lock(&self.inner) = Inner::from_host(text);
-        *lock(&self.set_at) = Some(Instant::now());
     }
 
-    /// A host load's `machine-state` is being set at `now`. The host sets a state's fields in key
-    /// order, in one call, so a project that has a `card-work` field set it just before (within
-    /// [`LOAD_FIELDS`]). When it did not, the project has none, and the store is cleared (records,
-    /// pins and lines it does not own): the records of the project before must not be restored
-    /// into this one. Called before the load starts its engine, so the restore decision of that
-    /// start sees the cleared store. The note is taken either way: each load is decided once.
+    /// The host set the field at `now`. The text is kept aside for the `machine-state` set of the
+    /// same load, which comes next (the host sets a state's fields in key order, in one call): it
+    /// takes effect there unless that state is the one the running engine was started from, set
+    /// again, which changes nothing (see [`settle_host_load`](Self::settle_host_load)). A set with
+    /// no `machine-state` after it takes effect on the refresher (see
+    /// [`settle_lone_set`](Self::settle_lone_set)).
+    pub(crate) fn stash_from_host(&self, text: String, now: Instant) {
+        *lock(&self.host_set) = Some((text, now));
+    }
+
+    /// A host load's `machine-state` is being set at `now`, and it is not the running engine's
+    /// state set again. A project that has a `card-work` field set it just before (within
+    /// [`LOAD_FIELDS`]), and that text takes effect now. When it did not, the project has none, and
+    /// the store is cleared (records, pins and lines it does not own): the records of the project
+    /// before must not be restored into this one. Called before the load starts its engine, so
+    /// the restore decision of that start sees the store as the load leaves it.
     pub(crate) fn settle_host_load(&self, now: Instant) {
-        let set = lock(&self.set_at).take();
-        if set.is_none_or(|at| now.saturating_duration_since(at) >= LOAD_FIELDS) {
-            *lock(&self.inner) = Inner::default();
+        let set = lock(&self.host_set).take();
+        match set {
+            Some((text, at)) if now.saturating_duration_since(at) < LOAD_FIELDS => self.set_from_host(&text),
+            _ => *lock(&self.inner) = Inner::default(),
+        }
+    }
+
+    /// The `machine-state` set of a host load is the running engine's state set again: the
+    /// `card-work` text set just before it is passed over, as the work copy's is, so a restore
+    /// under way keeps its pin and the session's records stay.
+    pub(crate) fn pass_over_host_set(&self) {
+        lock(&self.host_set).take();
+    }
+
+    /// The refresher's look at `now`: a `card-work` set that no `machine-state` set followed
+    /// within [`LOAD_FIELDS`] was a load of that field alone, and takes effect.
+    pub(crate) fn settle_lone_set(&self, now: Instant) {
+        let mut set = lock(&self.host_set);
+        if set.as_ref().is_some_and(|(_, at)| now.saturating_duration_since(*at) >= LOAD_FIELDS)
+            && let Some((text, _)) = set.take()
+        {
+            drop(set);
+            self.set_from_host(&text);
         }
     }
 
@@ -729,7 +758,8 @@ impl CardWorkField {
 
 impl PersistentField<'_, String> for CardWorkField {
     fn set(&self, text: String) {
-        self.hub.card_work.set_from_host(&text);
+        // Taken by the `machine-state` set that follows, unless it sets the running state again.
+        self.hub.card_work.stash_from_host(text, Instant::now());
     }
 
     fn map<F, R>(&self, f: F) -> R
@@ -1482,6 +1512,62 @@ mod tests {
         assert!(!hub.card_restore_pending(), "nothing to restore");
         hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, RestoreReport::NotRequested));
         assert!(sent(&hub).is_empty());
+        hub.stop();
+    }
+
+    /// A hub whose host set `card_work` and the machine state before its activation, activated on
+    /// `card` and started from that state.
+    fn loaded_hub(card: CardMode, card_work: &str) -> Arc<Hub> {
+        let hub = Arc::new(Hub::new());
+        host_load(&hub, Some(card_work));
+        hub.ensure_package_and_card(Path::new(MISSING), card);
+        let until = Instant::now() + Duration::from_secs(10);
+        while hub.loading() {
+            assert!(Instant::now() < until, "the engine start did not release its mute");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        hub
+    }
+
+    /// The state the running engine was started from, set again (some hosts set a project's state
+    /// twice when it opens; an undo): its `card-work` field changes nothing, as its `work-copy`
+    /// field does not. A restore under way keeps its pin, and a load that brings no `card-work`
+    /// clears nothing.
+    #[test]
+    fn the_running_state_set_again_keeps_the_card_work() {
+        let saved = vc2_work();
+        let hub = loaded_hub(CardMode::Vc2, &line("vc2", &saved));
+        hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, RestoreReport::NotRequested));
+        assert_eq!(sent(&hub).len(), 1, "the restore runs");
+        let pinned = line("vc2", &CardWork { pinned: true, ..saved.clone() });
+        let generation = hub.generation();
+
+        std::thread::sleep(LOAD_FIELDS);
+        host_load(&hub, Some(&line("vc2", &record(Model::Vc2, 4, 0x99))));
+        assert_eq!(hub.generation(), generation, "the running state: no restart");
+        assert!(hub.card_work.is_pinned(CardMode::Vc2), "the restore keeps its pin");
+        assert_eq!(hub.card_work.text(), pinned, "and its record");
+        assert!(hub.card_restore_pending());
+
+        std::thread::sleep(LOAD_FIELDS);
+        host_load(&hub, None);
+        assert_eq!(hub.generation(), generation);
+        assert_eq!(hub.card_work.text(), pinned, "a load without the field clears nothing");
+        hub.stop();
+    }
+
+    /// A host set of `card-work` with no `machine-state` after it takes effect once the refresher
+    /// finds no load following it.
+    #[test]
+    fn a_card_work_set_alone_takes_effect() {
+        let hub = card_hub(CardMode::Vc1);
+        let text = line("vc2", &vc2_work());
+        CardWorkField::new(Arc::clone(&hub)).set(text.clone());
+        hub.card_work.settle_lone_set(Instant::now());
+        assert_eq!(hub.card_work.text(), "", "a load's machine state may still follow");
+        hub.card_work.settle_lone_set(Instant::now() + LOAD_FIELDS);
+        assert_eq!(hub.card_work.text(), text);
+        assert_eq!(hub.card_work.record(CardMode::Vc2), Some(vc2_work()));
         hub.stop();
     }
 
