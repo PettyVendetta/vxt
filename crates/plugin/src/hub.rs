@@ -290,6 +290,10 @@ pub struct Hub {
     /// A step a test runs once at a named point of a host load or a reset (tests only).
     #[cfg(test)]
     point: Mutex<Option<(&'static str, TestStep)>>,
+    /// The snapshot cache the engines of this hub use instead of the application support folder's,
+    /// so a test against the firmware writes nothing there (tests only).
+    #[cfg(test)]
+    pub(crate) cache: Mutex<Option<PathBuf>>,
 }
 
 /// The panel's analog channels (see `vxt_engine::PanelInput::Analog`).
@@ -345,6 +349,8 @@ impl Hub {
             helpers: Helpers::default(),
             #[cfg(test)]
             point: Mutex::new(None),
+            #[cfg(test)]
+            cache: Mutex::new(None),
         }
     }
 
@@ -498,7 +504,16 @@ impl Hub {
         let pending = self.saved.take_pending();
         let restore = if matches!(why, Start::Card | Start::Reset) { None } else { pending };
         let host_pull = self.host_pull.load(Ordering::Relaxed);
-        match Self::start(package, card, restore, (self.fill_frames(), host_pull), pc_card, self.load_mute.clone()) {
+        // The folder the boot snapshots are cached in; a test may give its own.
+        #[cfg(test)]
+        let cache = lock(&self.cache).clone().or_else(config::cache_dir);
+        #[cfg(not(test))]
+        let cache = config::cache_dir();
+        let started = match cache {
+            Some(cache) => Self::start(package, card, &cache, restore, (self.fill_frames(), host_pull), pc_card, self.load_mute.clone()),
+            None => Err("no application support folder for the snapshot cache".to_owned()),
+        };
+        match started {
             Ok(mut handle) => {
                 handle.set_framebuffer_enabled(self.framebuffer_wanted.load(Ordering::Relaxed));
                 handle.set_hd_enabled(self.hd_wanted.load(Ordering::Relaxed));
@@ -591,12 +606,12 @@ impl Hub {
     fn start(
         package: &Path,
         card: CardMode,
+        cache: &Path,
         restore: Option<Vec<u8>>,
         (fill, host_pull_frames): (usize, usize),
         pc_card: Option<PathBuf>,
         load_mute: LoadMute,
     ) -> Result<EngineHandle, String> {
-        let cache = config::cache_dir().ok_or("no application support folder for the snapshot cache")?;
         // `host_pull_frames`: the host's pull as last said (zero before `initialize`: no capture
         // pauses the new engine until the audio side says it).
         let options = Options { target_fill_frames: fill, host_pull_frames, ..Options::default() };

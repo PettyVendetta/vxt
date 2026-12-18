@@ -37,9 +37,7 @@ use std::time::{Duration, Instant};
 use nih_plug::params::persist::PersistentField;
 use vxt_engine::card_sysex::Model;
 use vxt_engine::disk::DiskError;
-#[cfg(not(test))]
-use vxt_engine::flow::FlowRequest;
-use vxt_engine::flow::{FlowReply, FlowResult};
+use vxt_engine::flow::{FlowReply, FlowRequest, FlowResult};
 use vxt_engine::{CardImage, CardMode, CardRead, CardWork, RestoreReport, StateError};
 
 use crate::hub::{EngineView, Hub, Owner, Start};
@@ -312,7 +310,7 @@ pub(crate) struct CardReadState {
     /// The engine's answer to every read, instead of a ready engine (tests only).
     #[cfg(test)]
     pub(crate) stand_in: Mutex<Option<Result<Option<CardRead>, StateError>>>,
-    /// The card's image, instead of the engine's (tests only).
+    /// The card's image, instead of the engine's when set (tests only).
     #[cfg(test)]
     pub(crate) image: Mutex<Option<CardImage>>,
     /// How many reads were asked of the engine (tests only).
@@ -359,6 +357,10 @@ pub(crate) struct CardRestoreState {
     /// The records sent to the engine, instead of a `RestoreCard` flow (tests only).
     #[cfg(test)]
     pub(crate) sent: Mutex<Vec<CardWork>>,
+    /// Set by the tests against the firmware: the record goes to the engine as a `RestoreCard`
+    /// flow, as in the plugin, instead of into `sent` (tests only).
+    #[cfg(test)]
+    pub(crate) to_engine: AtomicBool,
 }
 
 impl Hub {
@@ -447,17 +449,15 @@ impl Hub {
     }
 
     /// Send `record` as `FlowRequest::RestoreCard` to the engine of `generation`; the generation it
-    /// went to, or `None` when that engine is not the one running (see [`Hub::send_flow`]).
-    #[cfg(not(test))]
+    /// went to, or `None` when that engine is not the one running (see [`Hub::send_flow`]). A unit
+    /// test's hub keeps the record instead, as the engine would take it.
     fn send_card_restore(&self, generation: u64, record: CardWork) -> Option<u64> {
+        #[cfg(test)]
+        if !self.card_restore.to_engine.load(Ordering::Relaxed) {
+            lock(&self.card_restore.sent).push(record);
+            return (self.generation() == generation).then_some(generation);
+        }
         self.send_flow(Owner::Hub, Some(generation), None, FlowRequest::RestoreCard(Box::new(record)))
-    }
-
-    /// [`Hub::send_card_restore`] as the engine would take it, keeping the record (tests only).
-    #[cfg(test)]
-    fn send_card_restore(&self, generation: u64, record: CardWork) -> Option<u64> {
-        lock(&self.card_restore.sent).push(record);
-        (self.generation() == generation).then_some(generation)
     }
 
     /// The restore's answer: whatever it is, the record stays pinned until a later read holds it
@@ -646,7 +646,7 @@ impl Hub {
             return work;
         }
         #[cfg(test)]
-        let image = lock(&self.card_read.image).clone();
+        let image = lock(&self.card_read.image).clone().or_else(|| self.card_image(0));
         #[cfg(not(test))]
         let image = self.card_image(0);
         work.edit_buffer = image.filter(|image| image.card() == card).and_then(|image| linear_image(&image, work.model));
@@ -1396,5 +1396,531 @@ mod tests {
         hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, RestoreReport::Fresh("another package".into())));
         assert_eq!(sent(&hub), [CardWork { pinned: true, ..vc2_work() }]);
         hub.stop();
+    }
+}
+
+/// The card work end to end on the firmware, through the hub as the plugin drives it: a card's
+/// patches across a switch to the V-Synth and back, the V-Synth's work across a visit to a card, a
+/// project whose delta is dropped, and a save while notes play.
+///
+/// Needs the user's V-Synth XT OS package and the boot snapshots cached for it, which are not in the
+/// repository. Each test prints a skip note and passes without:
+/// - `VSYNTH_XT_ZIP`: the V-Synth XT OS package;
+/// - `VSYNTH_XT_CACHE`: a cache folder holding the V-Synth, VC-1 and VC-2 boot snapshots of that
+///   package (and their code caches, so the JIT does not compile during a run).
+///
+/// The tests run the engine on the wall clock, so they need a release build:
+/// `cargo test --release card_work -- --nocapture`. They print only counts, patch numbers and short
+/// patch names.
+#[cfg(test)]
+mod firmware {
+    #![allow(clippy::cast_possible_truncation, reason = "patch numbers and frame counts are small")]
+
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use nih_plug::params::persist::PersistentField;
+    use vxt_engine::card_sysex::{self as cs, Model};
+    use vxt_engine::card_tables::{Selected, sysex_patch_entry};
+    use vxt_engine::disk::AudioFile;
+    use vxt_engine::flow::{FlowReply, FlowRequest};
+    use vxt_engine::p00::{BODY_LEN, PatchFile, PatchLoadResult};
+    use vxt_engine::synth_state::{addr_zone, dt1_nib4_u16, dt1_u7};
+    use vxt_engine::{AudioPort, CardMode, CardWork, RestoreReport, Status, WorkCopy};
+
+    use super::CardWorkField;
+    use crate::hub::Hub;
+    use crate::state::{CardField, MachineState, decode_base64, encode_base64};
+    use crate::work_copy::{SentFiles, keep_imported};
+
+    /// One test against the firmware at a time: each runs engines on the wall clock.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// A cache folder of one test's own, holding copies of every file of `VSYNTH_XT_CACHE`, so the
+    /// engines write nothing into the shared cache. The folder has a fixed name per test, next to the
+    /// shared one, cleared before the copy (a run that was killed leaves one behind) and removed when
+    /// this drops.
+    struct PrivateCache {
+        zip: PathBuf,
+        dir: PathBuf,
+    }
+
+    impl PrivateCache {
+        /// The copy for `test`, or `None` (with a skip note) without the variables or in a debug build.
+        fn new(test: &str) -> Option<Self> {
+            let (Some(zip), Some(shared)) = (std::env::var_os("VSYNTH_XT_ZIP"), std::env::var_os("VSYNTH_XT_CACHE")) else {
+                eprintln!("skipped: set VSYNTH_XT_ZIP and VSYNTH_XT_CACHE to run the card work firmware tests");
+                return None;
+            };
+            if crate::native_ui::skip_real_time_test() {
+                return None;
+            }
+            // No info lines from the engine's JIT (gigabytes a run, see `crate::quiet_logging`), but
+            // the panic of a failed check, which goes through the logger.
+            log::set_max_level(log::LevelFilter::Warn);
+            let shared = PathBuf::from(shared);
+            let dir = shared.with_file_name(format!("card-work-cache-{test}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("private cache folder");
+            for file in std::fs::read_dir(&shared).expect("read the cache").flatten() {
+                let path = file.path();
+                if path.is_file() && path.extension().is_none_or(|e| e != "lock") {
+                    std::fs::copy(&path, dir.join(file.file_name())).expect("copy a cache file");
+                }
+            }
+            Some(Self { zip: PathBuf::from(zip), dir })
+        }
+    }
+
+    impl Drop for PrivateCache {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The host's side of the audio: takes the audio at the real-time rate, as a host does, sends the
+    /// MIDI queued with [`Puller::midi`] as the plugin's audio thread does (into the port, and noted
+    /// for the saved state), and counts the frames it was short of.
+    struct Puller {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        midi: Arc<Mutex<Vec<Vec<u8>>>>,
+        short: Arc<AtomicU64>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Puller {
+        fn start(hub: &Arc<Hub>) -> Self {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let midi: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+            let short = Arc::new(AtomicU64::new(0));
+            let thread = {
+                let (hub, stop, midi, short) = (Arc::clone(hub), Arc::clone(&stop), Arc::clone(&midi), Arc::clone(&short));
+                std::thread::spawn(move || {
+                    let mut port: Option<AudioPort> = None;
+                    let mut block = [[0.0f32; 2]; 512];
+                    let (start, mut taken) = (Instant::now(), 0usize);
+                    while !stop.load(Ordering::Relaxed) {
+                        hub.exchange_audio(&mut port);
+                        #[allow(clippy::cast_sign_loss, reason = "a frame count")]
+                        let due = ((start.elapsed().as_secs_f64() * vxt_engine::ENGINE_RATE) as usize).saturating_sub(taken);
+                        let due = due.min(block.len());
+                        taken += due;
+                        if let Some(port) = port.as_mut()
+                            && port.is_ready()
+                        {
+                            let pull = crate::buffer::floor_frames(block.len(), vxt_engine::ENGINE_RATE);
+                            if port.host_pull() != pull {
+                                port.set_host_pull(pull);
+                            }
+                            hub.saved.note_block(false, due, vxt_engine::ENGINE_RATE, Instant::now());
+                            let at = port.consumed() + port.target_fill() as u64;
+                            for message in std::mem::take(&mut *super::lock(&midi)) {
+                                hub.saved.note_midi(&message);
+                                assert!(port.send_midi(at, &message), "the port takes the message");
+                            }
+                            let n = port.pop_frames(&mut block[..due]);
+                            short.fetch_add((due - n) as u64, Ordering::Relaxed);
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                })
+            };
+            Self { stop, midi, short, thread: Some(thread) }
+        }
+
+        /// Send `message` from the host, at the next block.
+        fn midi(&self, message: &[u8]) {
+            super::lock(&self.midi).push(message.to_vec());
+        }
+
+        /// The frames the host was short of since the last call.
+        fn drop_outs(&self) -> u64 {
+            self.short.swap(0, Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for Puller {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// A plugin instance against the firmware: its hub on the test's own cache, the host pulling its
+    /// audio, and the refresher running.
+    struct Instance {
+        hub: Arc<Hub>,
+        puller: Puller,
+    }
+
+    impl Instance {
+        /// A hub on `cache` whose host fields were set by `load` before its activation, activated on
+        /// `card` and ready.
+        fn activate(cache: &PrivateCache, card: CardMode, load: impl FnOnce(&Arc<Hub>)) -> Self {
+            let hub = Arc::new(Hub::new());
+            *super::lock(&hub.cache) = Some(cache.dir.clone());
+            hub.card_restore.to_engine.store(true, Ordering::Relaxed);
+            load(&hub);
+            let before = hub.generation();
+            hub.ensure_package_and_card(&cache.zip, card);
+            hub.start_refresher();
+            let puller = Puller::start(&hub);
+            let instance = Self { hub, puller };
+            instance.wait_ready(before);
+            instance
+        }
+
+        /// Wait until an engine newer than generation `after` is ready, then let the OS settle.
+        fn wait_ready(&self, after: u64) {
+            let start = Instant::now();
+            while self.hub.generation() == after || !matches!(self.hub.snapshot().status, Some(Status::Ready { .. })) {
+                assert!(start.elapsed() < Duration::from_mins(5), "engine not ready: {:?}", self.hub.snapshot().status);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            eprintln!("engine {:?} ready after {:.1?}", self.hub.engine_card(), start.elapsed());
+            std::thread::sleep(Duration::from_secs(4));
+        }
+
+        /// Switch to `card` as the editor's V-Card selector does, and wait for its engine.
+        fn switch(&self, card: CardMode) {
+            let before = self.hub.generation();
+            self.hub.set_card(card);
+            self.wait_ready(before);
+        }
+
+        /// The names of stored patches `patches` of `model`, read with an `RQ1` each.
+        fn names(&self, model: Model, patches: &[usize]) -> Vec<String> {
+            for &p in patches {
+                assert!(self.hub.send_midi_raw(cs::rq1(model, model.name_address(p), model.name_len() as u32)));
+            }
+            std::thread::sleep(Duration::from_secs(3));
+            let names = self.hub.card_patch_names(0).expect("patch names");
+            patches.iter().map(|&p| names.name(p).expect("a name").to_owned()).collect()
+        }
+
+        /// The card's temporary area, read back with [`cs::dump_requests`]: every block's bytes, the
+        /// bytes between blocks left zero.
+        fn temp_area(&self, model: Model) -> Vec<u8> {
+            for request in cs::dump_requests(model) {
+                assert!(self.hub.send_midi_raw(request));
+            }
+            std::thread::sleep(Duration::from_secs(3));
+            let image = self.hub.card_image(0).expect("a card image");
+            assert!(image.is_complete(), "{model:?}: the temporary area did not come back whole");
+            let mut bytes = vec![0; model.image_len()];
+            for b in model.blocks() {
+                bytes[b.offset..b.offset + b.len].copy_from_slice(image.bytes_at(b.offset, b.len).expect("a block"));
+            }
+            bytes
+        }
+
+        /// Wait up to `timeout` for the record of `card` to pass `done`; the record it ended with.
+        fn record_when(&self, card: CardMode, timeout: Duration, done: impl Fn(&CardWork) -> bool) -> CardWork {
+            let start = Instant::now();
+            loop {
+                let record = self.hub.card_work.record(card);
+                if let Some(record) = record.as_ref().filter(|r| done(r)) {
+                    eprintln!("{card:?} record after {:.1?}", start.elapsed());
+                    return record.clone();
+                }
+                assert!(start.elapsed() < timeout, "{card:?}: the record never came: {:?}", record.map(|r| summary(&r)));
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+
+        /// Wait up to 5 minutes for the card restore's note.
+        fn card_note(&self) -> String {
+            let start = Instant::now();
+            loop {
+                if let Some(note) = self.hub.card_restore_note() {
+                    eprintln!("card note after {:.1?}: {note}", start.elapsed());
+                    return note;
+                }
+                assert!(start.elapsed() < Duration::from_mins(5), "no card restore note");
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+
+    impl Drop for Instance {
+        fn drop(&mut self) {
+            self.hub.stop();
+        }
+    }
+
+    /// What a record holds, for a failure message: no patch bytes.
+    fn summary(work: &CardWork) -> String {
+        let entries: Vec<u16> = work.entries.iter().map(|(i, _)| *i).collect();
+        format!("entries {entries:?}, selected {:?}, edit buffer {}, pinned {}", work.selected, work.edit_buffer.is_some(), work.pinned)
+    }
+
+    /// A name of the card's name length: D-50 codes on the VC-1, ASCII on the VC-2.
+    fn name_bytes(model: Model, text: &str) -> Vec<u8> {
+        match model {
+            Model::Vc1 => cs::d50_name_codes::<18>(text).to_vec(),
+            Model::Vc2 => format!("{text:<12}").into_bytes()[..12].to_vec(),
+        }
+    }
+
+    /// A `DT1` that renames stored patch `patch` of `model`'s card (on the VC-1, in the current
+    /// memory set).
+    fn rename_stored(model: Model, patch: usize, text: &str) -> Vec<u8> {
+        cs::dt1(model, model.name_address(patch), &name_bytes(model, text))
+    }
+
+    /// A `DT1` that renames the temporary area (the edit buffer) of `model`'s card: the name sits at the
+    /// same offset in a stored patch and in the temporary area.
+    fn rename_temp(model: Model, text: &str) -> Vec<u8> {
+        let stored_base = match model {
+            Model::Vc1 => 2 << 14,
+            Model::Vc2 => 0x20 << 21,
+        };
+        let offset = (model.name_address(0) - stored_base) as usize;
+        cs::dt1(model, model.address_of(offset), &name_bytes(model, text))
+    }
+
+    /// The table entries a record of `model` holds for the stored patches `patches`.
+    fn entries_of(model: Model, patches: &[usize]) -> Vec<u16> {
+        patches.iter().map(|&p| sysex_patch_entry(model, p) as u16).collect()
+    }
+
+    fn indices(work: &CardWork) -> Vec<u16> {
+        work.entries.iter().map(|(i, _)| *i).collect()
+    }
+
+    /// Two VC-2 stored patches and the edit buffer, changed by `DT1`, come back after a switch to the
+    /// V-Synth and back: the `RQ1` names and the temporary area read back equal to before the switch.
+    /// The bytes are compared, not the audio: the restore's `DT1`s to the temporary area change the
+    /// VC-2's output level (see `vxt_engine::card_tables`).
+    #[test]
+    fn vc2_patches_survive_a_switch_to_vsynth_and_back() {
+        let _serial = super::lock(&SERIAL);
+        let Some(cache) = PrivateCache::new("vc2-switch") else { return };
+        let model = Model::Vc2;
+        let patches = [5, 12];
+        let fw = Instance::activate(&cache, CardMode::Vc2, |_| {});
+        for p in patches {
+            assert!(fw.hub.send_midi_raw(rename_stored(model, p, &format!("SWITCH {p}"))));
+        }
+        assert!(fw.hub.send_midi_raw(rename_temp(model, "EDIT BUF")));
+        std::thread::sleep(Duration::from_secs(2));
+        let names = fw.names(model, &patches);
+        let temp = fw.temp_area(model);
+        eprintln!("before the switch: {names:?}");
+        assert!(names.iter().all(|n| n.starts_with("SWITCH")), "{names:?}");
+
+        // The record holds both patches and the edit buffer, from the card's image, before the switch.
+        let want = entries_of(model, &patches);
+        let record = fw.record_when(CardMode::Vc2, Duration::from_mins(1), |r| indices(r) == want && r.edit_buffer.as_deref() == Some(&temp[..]));
+        assert_eq!(record.selected, None, "the VC-2 has no selection to record");
+
+        fw.switch(CardMode::VSynth);
+        assert_eq!(fw.hub.card_work.record(CardMode::Vc2), Some(record.clone()), "the VC-2 record is kept on the V-Synth");
+        fw.switch(CardMode::Vc2);
+        assert_eq!(fw.card_note(), "Restored the saved VC-2 patches: 2 changed patches.");
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(fw.names(model, &patches), names, "RQ1 names after the switch back");
+        assert_eq!(fw.temp_area(model), temp, "the temporary area after the switch back");
+        // A read of the restored card holds the record, and the pin goes.
+        fw.hub.saved.note_change(crate::state::Change::Edit);
+        let back = fw.record_when(CardMode::Vc2, Duration::from_mins(1), |r| !r.pinned);
+        assert_eq!(indices(&back), want);
+        assert!(!fw.hub.card_work.is_pinned(CardMode::Vc2));
+    }
+
+    /// Half a second of a sine at `hz`, as a 16-bit mono WAV file.
+    fn sine_wav(hz: f64) -> Vec<u8> {
+        let samples = (0..22_050).map(|i| (((f64::from(i) * hz * std::f64::consts::TAU / 44_100.0).sin() * 12_000.0) as i32) << 16).collect();
+        vxt_engine::wavefile::encode_wav(&vxt_engine::wavefile::Audio { rate: 44_100, channels: 1, bits: 16, samples })
+    }
+
+    /// The work copy the instance would save now.
+    fn saved_copy(hub: &Hub) -> WorkCopy {
+        WorkCopy::decode(&decode_base64(&hub.work_copy_text()).expect("base64")).expect("a work copy")
+    }
+
+    /// The V-Synth's patch memory and samples now, from a capture.
+    fn patch_part(hub: &Hub) -> vxt_engine::PatchPart {
+        let (requester, _) = hub.ready_requester().expect("a ready engine");
+        let (_, _, part) = requester.request_work(Duration::from_secs(10)).expect("a capture");
+        part.expect("the V-Synth OS")
+    }
+
+    /// Wait up to `timeout` for the editor's flow answer.
+    fn flow_answer(hub: &Hub, timeout: Duration) -> vxt_engine::flow::FlowResult {
+        let start = Instant::now();
+        loop {
+            if let Some(result) = hub.take_flow_result() {
+                return result;
+            }
+            assert!(start.elapsed() < timeout, "the flow did not end");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// A V-Synth user slot (017, set to play an imported sample) and the sample come back after a
+    /// visit to the VC-1: the switch back rebuilds the V-Synth's work copy.
+    #[test]
+    fn vsynth_patches_survive_a_visit_to_vc1() {
+        let _serial = super::lock(&SERIAL);
+        let Some(cache) = PrivateCache::new("vsynth-visit") else { return };
+        let fw = Instance::activate(&cache, CardMode::VSynth, |_| {});
+        let hub = &fw.hub;
+        std::thread::sleep(Duration::from_secs(4));
+
+        let wav = sine_wav(440.0);
+        assert!(hub.run_flow(FlowRequest::ImportSamples(vec![AudioFile { name: "Visit Tone.wav".into(), bytes: wav.clone() }])));
+        let Ok(FlowReply::Imported(waves)) = flow_answer(hub, Duration::from_mins(3)) else { panic!("the import failed") };
+        // As the editor's LOAD SAMPLES… does: the file is kept for the work copy.
+        let sent = SentFiles::new(vec![AudioFile { name: "Visit Tone.wav".into(), bytes: wav.clone() }]);
+        hub.with_sample_store(|store| keep_imported(store, &waves, &sent));
+        let number = waves.first().expect("one sample").number;
+        eprintln!("imported sample {number}");
+
+        // The edit buffer plays the sample (OSC1 PCM, then the wave), and is written into slot 017.
+        assert!(hub.send_midi_raw(dt1_u7(addr_zone(0, 0x12), 1)) && hub.send_midi_raw(dt1_nib4_u16(addr_zone(0, 0x28), number)));
+        std::thread::sleep(Duration::from_secs(2));
+        let edited = patch_part(hub).edit_buffer;
+        let body: [u8; BODY_LEN] = vxt_engine::p00::ram_to_file(&edited);
+        assert!(hub.load_patches(vec![PatchFile { slot: 16, body: body.to_vec() }]));
+        let start = Instant::now();
+        let loaded = loop {
+            if let Some(result) = hub.take_patch_load() {
+                break result;
+            }
+            assert!(start.elapsed() < Duration::from_mins(1), "the patch load did not end");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert_eq!(loaded, PatchLoadResult::Loaded(1));
+        std::thread::sleep(Duration::from_secs(2));
+        let slot = patch_part(hub).slots.iter().find(|(n, _)| *n == 16).map(|(_, b)| *b).expect("slot 017 differs from the factory's");
+
+        // The work copy holds the slot and the sample before the switch.
+        hub.run_refresh(Instant::now());
+        let copy = saved_copy(hub);
+        assert_eq!(copy.slots.iter().find(|(n, _)| *n == 16).map(|(_, b)| *b), Some(slot), "slot 017 is in the copy");
+        assert!(copy.samples.iter().any(|f| f.number == number && f.bytes == wav), "the sample's file is in the copy");
+
+        fw.switch(CardMode::Vc1);
+        std::thread::sleep(Duration::from_secs(2));
+        fw.switch(CardMode::VSynth);
+        let start = Instant::now();
+        let note = loop {
+            if let Some(note) = hub.rebuild_note() {
+                break note;
+            }
+            assert!(start.elapsed() < Duration::from_mins(5), "no rebuild: {:?}", hub.restore_note());
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        eprintln!("rebuild note after {:.1?}: {note}", start.elapsed());
+        assert!(note.starts_with("Rebuilt your work from its saved copy: ") && !note.contains("could not"), "{note}");
+        std::thread::sleep(Duration::from_secs(2));
+        let part = patch_part(hub);
+        assert_eq!(part.slots.iter().find(|(n, _)| *n == 16).map(|(_, b)| *b), Some(slot), "slot 017 is back");
+        let back = part.samples.iter().find(|w| w.name == "Visit Tone").expect("the sample is back in sample RAM");
+        eprintln!("the sample came back as {}", back.number);
+        assert_eq!(back.number, number, "under the number slot 017 plays");
+    }
+
+    /// A VC-1 project whose machine state this build refuses (its snapshot version changed) brings its
+    /// changed patches back through the card's record: a new instance loads it, its engine starts
+    /// fresh, and `RestoreCard` writes the patches back.
+    #[test]
+    fn card_work_survives_a_dropped_delta() {
+        let _serial = super::lock(&SERIAL);
+        let Some(cache) = PrivateCache::new("dropped-delta") else { return };
+        let model = Model::Vc1;
+        let patches = [2, 7];
+        let (card_work, mut delta, names) = {
+            let fw = Instance::activate(&cache, CardMode::Vc1, |_| {});
+            for p in patches {
+                assert!(fw.hub.send_midi_raw(rename_stored(model, p, &format!("DROPPED {p}"))));
+            }
+            let want = entries_of(model, &patches);
+            fw.record_when(CardMode::Vc1, Duration::from_mins(1), |r| indices(r) == want);
+            let names = fw.names(model, &patches);
+            assert!(names.iter().all(|n| n.starts_with("DROPPED")), "{names:?}");
+            fw.hub.run_refresh(Instant::now());
+            let delta = decode_base64(&fw.hub.saved_state_text()).expect("base64");
+            assert!(!delta.is_empty(), "a delta was taken");
+            (CardWorkField::new(Arc::clone(&fw.hub)).map(String::clone), delta, names)
+        };
+        // The snapshot version of the delta, changed: this build refuses it and starts fresh.
+        let version = u32::from_le_bytes(delta[12..16].try_into().expect("four bytes"));
+        delta[12..16].copy_from_slice(&(version + 1).to_le_bytes());
+
+        // A new instance; the host sets the fields in key order, then activates it.
+        let fw = Instance::activate(&cache, CardMode::Vc1, |hub| {
+            CardField::new(Arc::clone(hub)).set("vc1".to_owned());
+            CardWorkField::new(Arc::clone(hub)).set(card_work.clone());
+            MachineState::new(Arc::clone(hub)).set(encode_base64(&delta));
+        });
+        assert!(matches!(fw.hub.engine_restore_report(), Some(RestoreReport::Fresh(_))), "{:?}", fw.hub.engine_restore_report());
+        assert_eq!(fw.card_note(), "Restored the saved VC-1 patches: 2 changed patches.");
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(fw.names(model, &patches), names, "RQ1 names in the new instance");
+    }
+
+    /// A save while notes play keeps the patch chosen last: the card is read while playing, with no
+    /// pause, so the `card-work` text holds the new selection 4 s after the program change. The VC-1
+    /// is used: the VC-2 records no selection.
+    ///
+    /// The reads add no underrun: from half a second after the program change to the save, the host
+    /// runs short of no audio, and a read is due no sooner than `SETTLE` after the change, so every
+    /// read falls in that span. The card's own load of the patch, in the first 100 ms after the
+    /// program change, runs the host short on the machine this was written on with or without the
+    /// refresher (1,500 to 2,100 frames in five runs, one of them with no refresher), so that span is
+    /// not part of the check.
+    #[test]
+    fn saved_while_playing_keeps_the_last_patch() {
+        let _serial = super::lock(&SERIAL);
+        let Some(cache) = PrivateCache::new("saved-while-playing") else { return };
+        let fw = Instance::activate(&cache, CardMode::Vc1, |_| {});
+        let playing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let player = {
+            // Overlapping notes: the next note starts before the last one ends, so one is always held.
+            let (midi, playing) = (Arc::clone(&fw.puller.midi), Arc::clone(&playing));
+            std::thread::spawn(move || {
+                let mut note = 0u8;
+                super::lock(&midi).push(vec![0x90, 48, 100]);
+                while playing.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(400));
+                    let next = (note + 1) % 12;
+                    super::lock(&midi).extend([vec![0x90, 48 + next, 100], vec![0x80, 48 + note, 0x40]]);
+                    note = next;
+                }
+                super::lock(&midi).push(vec![0x80, 48 + note, 0x40]);
+            })
+        };
+        std::thread::sleep(Duration::from_secs(3));
+        let underruns = || fw.hub.snapshot().stats.map_or(0, |s| s.underrun_frames);
+        let short = fw.puller.drop_outs();
+        eprintln!("while playing before the program change: {short} frames short at the host");
+
+        // Memory set I-3, patch 6: `CC 32` and a program change, never `CC 0`.
+        let chosen = Selected { set: 2, patch: 5 };
+        fw.puller.midi(&[0xB0, 0x20, chosen.set]);
+        fw.puller.midi(&[0xC0, chosen.patch]);
+        std::thread::sleep(Duration::from_millis(500));
+        let (short, engine_short) = (fw.puller.drop_outs(), underruns());
+        eprintln!("the card's load of the patch: {short} frames short at the host");
+        std::thread::sleep(Duration::from_millis(3_500));
+        assert!(fw.hub.saved.capture_blocked_by(Instant::now()).is_some(), "notes are held: no capture may pause the engine");
+        let text = CardWorkField::new(Arc::clone(&fw.hub)).map(String::clone);
+        let (short, engine_short) = (fw.puller.drop_outs(), underruns() - engine_short);
+        eprintln!("from 0.5 s after the program change to the save: {short} frames short at the host, {engine_short} engine underrun frames");
+        playing.store(false, Ordering::Relaxed);
+        player.join().expect("the player ends");
+
+        let line = text.lines().find_map(|l| l.strip_prefix("vc1=")).expect("a vc1 line");
+        let record = CardWork::decode(&decode_base64(line).expect("base64")).expect("a record");
+        eprintln!("saved: {}", summary(&record));
+        assert_eq!(record.selected, Some(chosen), "the saved selection is the new patch");
+        assert_eq!(engine_short, 0, "the reads while playing made the engine run short");
+        assert_eq!(short, 0, "the host ran short of audio while the card was read");
     }
 }
