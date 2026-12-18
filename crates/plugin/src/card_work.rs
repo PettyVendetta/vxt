@@ -1825,14 +1825,15 @@ mod firmware {
         assert_eq!(fw.hub.card_work.record(CardMode::Vc2), Some(record.clone()), "the VC-2 record is kept on the V-Synth");
         fw.switch(CardMode::Vc2);
         assert_eq!(fw.card_note(), "Restored the saved VC-2 patches: 2 changed patches.");
-        std::thread::sleep(Duration::from_secs(2));
-        assert_eq!(fw.names(model, &patches), names, "RQ1 names after the switch back");
-        assert_eq!(fw.temp_area(model), temp, "the temporary area after the switch back");
         // A read of the restored card holds the record, and the pin goes, with no change from the
-        // user: the read waits for the card's temporary area to come back after the restore.
+        // user and before the test asks the card for anything: the engine reads the temporary area
+        // again after the restore, and the read waits for it.
         let back = fw.record_when(CardMode::Vc2, Duration::from_mins(1), |r| !r.pinned);
         assert_eq!(indices(&back), want);
+        assert_eq!(back.edit_buffer.as_deref(), Some(&temp[..]), "the restored edit buffer");
         assert!(!fw.hub.card_work.is_pinned(CardMode::Vc2));
+        assert_eq!(fw.names(model, &patches), names, "RQ1 names after the switch back");
+        assert_eq!(fw.temp_area(model), temp, "the temporary area after the switch back");
     }
 
     /// Half a second of a sine at `hz`, as a 16-bit mono WAV file.
