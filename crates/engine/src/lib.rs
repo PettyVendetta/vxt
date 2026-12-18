@@ -10,6 +10,7 @@
 
 pub mod card_sysex;
 pub mod card_tables;
+pub mod card_work;
 pub mod controllers;
 pub mod disk;
 pub mod flow;
@@ -39,6 +40,7 @@ mod warm;
 mod worker;
 
 pub use card_sysex::{CARD_PATCHES, CardImage, PatchNames};
+pub use card_work::{CardWork, CardWorkError};
 pub use pc_card::{CardCommand, CardFileError, CardFileReply, CardFileResult, CardStatus};
 pub use engine::{CardMode, Config, Engine, EngineHandle, HdFrame, Options, PanelInput, Stats, Status, Switch};
 #[cfg(feature = "profiling")]
