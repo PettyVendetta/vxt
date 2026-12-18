@@ -87,6 +87,9 @@ struct Inner {
     records: [Option<CardWork>; 2],
     /// Whether each card is pinned, by slot.
     pinned: [bool; 2],
+    /// The last turn taken to change each card's record, by slot (see [`Inner::take_turn`]). It
+    /// only grows, across replacements of the whole store too.
+    turns: [u64; 2],
 }
 
 impl Inner {
@@ -101,12 +104,24 @@ impl Inner {
             .join("\n");
     }
 
-    /// Write the line of the card in `slot` from its record, as `name=base64`, in place of the line
-    /// it has or as a new one. Nothing happens for a card with no record.
-    fn write_line(&mut self, slot: usize) {
-        let Some(record) = &self.records[slot] else { return };
+    /// Take the next turn to change the record of the card in `slot`. A change encodes its line
+    /// outside the lock and puts it only while its turn is the last one taken (see
+    /// [`CardWorkState::put`]), so a change that began earlier never lands over a later one.
+    fn take_turn(&mut self, slot: usize) -> u64 {
+        self.turns[slot] += 1;
+        self.turns[slot]
+    }
+
+    /// Replace the store with `new`, every card's turn moved past those taken so far, so no change
+    /// that began before lands in the new store.
+    fn replace(&mut self, mut new: Self) {
+        new.turns = self.turns.map(|t| t + 1);
+        *self = new;
+    }
+
+    /// Put `text` as the line of the card in `slot`, in place of the line it has or as a new one.
+    fn set_line(&mut self, slot: usize, text: String) {
         let name = CARDS[slot].1;
-        let text = format!("{name}={}", encode_base64(&record.encode()));
         match self.lines.iter_mut().find(|l| l.card == Some(slot)) {
             Some(line) => line.text = text,
             None => self.lines.push(Line {
@@ -182,7 +197,7 @@ impl CardWorkState {
     /// Replace everything with the store the host's text gives (see [`Inner::from_host`]). Empty
     /// text clears every record and pin.
     pub fn set_from_host(&self, text: &str) {
-        *lock(&self.inner) = Inner::from_host(text);
+        lock(&self.inner).replace(Inner::from_host(text));
     }
 
     /// The host set the field at `now`. The text is kept aside for the `machine-state` set of the
@@ -205,7 +220,7 @@ impl CardWorkState {
         let set = lock(&self.host_set).take();
         match set {
             Some((text, at)) if now.saturating_duration_since(at) < LOAD_FIELDS => self.set_from_host(&text),
-            _ => *lock(&self.inner) = Inner::default(),
+            _ => lock(&self.inner).replace(Inner::default()),
         }
     }
 
@@ -243,7 +258,9 @@ impl CardWorkState {
 
     /// Keep `read` as the record of `card` and write its line. Returns `false`, changing nothing,
     /// when `card` keeps no record, when `read` is another card's, or while the card is pinned:
-    /// a pinned card's line is what the host gave, and it is not replaced.
+    /// a pinned card's line is what the host gave, and it is not replaced. The line is encoded
+    /// outside the lock, so a host save does not wait for it; a pin, or a later change of the
+    /// card, made meanwhile wins, and the read is not kept.
     pub fn keep(&self, card: CardMode, read: CardWork) -> bool {
         let Some(slot) = slot_of(card) else {
             return false;
@@ -251,13 +268,44 @@ impl CardWorkState {
         if read.model != CARDS[slot].2 {
             return false;
         }
+        let turn = {
+            let mut inner = lock(&self.inner);
+            if inner.pinned[slot] {
+                return false;
+            }
+            inner.take_turn(slot)
+        };
+        let record = CardWork { pinned: false, ..read };
+        let text = line_text(slot, &record);
         let mut inner = lock(&self.inner);
-        if inner.pinned[slot] {
+        if inner.pinned[slot] || inner.turns[slot] != turn {
             return false;
         }
-        inner.records[slot] = Some(CardWork { pinned: false, ..read });
-        inner.write_line(slot);
+        inner.records[slot] = Some(record);
+        inner.set_line(slot, text);
         true
+    }
+
+    /// Write the line of the card in `slot` from `record`, which the change of turn `turn` made
+    /// the card's record: encoded outside the lock, and put only while no later change took a
+    /// turn (that change puts its own line).
+    fn write_line(&self, slot: usize, turn: u64, record: &CardWork) {
+        let text = line_text(slot, record);
+        let mut inner = lock(&self.inner);
+        if inner.turns[slot] == turn {
+            inner.set_line(slot, text);
+        }
+    }
+
+    /// Mark the record of the card in `slot` pinned or not, and write its line again, when it has a
+    /// record marked otherwise. Called with the store locked as `inner`, which it unlocks.
+    fn mark(&self, mut inner: MutexGuard<'_, Inner>, slot: usize, pinned: bool) {
+        let Some(record) = inner.records[slot].as_mut().filter(|r| r.pinned != pinned) else { return };
+        record.pinned = pinned;
+        let record = record.clone();
+        let turn = inner.take_turn(slot);
+        drop(inner);
+        self.write_line(slot, turn, &record);
     }
 
     /// Pin `card`: [`keep`](Self::keep) changes nothing for it until [`unpin_if_held`](Self::unpin_if_held)
@@ -269,10 +317,7 @@ impl CardWorkState {
         let Some(slot) = slot_of(card) else { return };
         let mut inner = lock(&self.inner);
         inner.pinned[slot] = true;
-        if let Some(record) = inner.records[slot].as_mut().filter(|r| !r.pinned) {
-            record.pinned = true;
-            inner.write_line(slot);
-        }
+        self.mark(inner, slot, true);
     }
 
     /// Whether `card` is pinned (see [`pin`](Self::pin)) (tests only).
@@ -289,14 +334,11 @@ impl CardWorkState {
     pub fn unpin_record(&self, card: CardMode) {
         let Some(slot) = slot_of(card) else { return };
         let mut inner = lock(&self.inner);
-        let Some(marked) = inner.records[slot].as_ref().map(|r| r.pinned) else { return };
-        inner.pinned[slot] = false;
-        if marked {
-            if let Some(record) = inner.records[slot].as_mut() {
-                record.pinned = false;
-            }
-            inner.write_line(slot);
+        if inner.records[slot].is_none() {
+            return;
         }
+        inner.pinned[slot] = false;
+        self.mark(inner, slot, false);
     }
 
     /// Unpin `card` and return `true`, when it has a decoded record that `read` holds (see
@@ -317,13 +359,16 @@ impl CardWorkState {
             .is_some_and(|record| read.holds(record));
         if held {
             inner.pinned[slot] = false;
-            if let Some(record) = inner.records[slot].as_mut().filter(|r| r.pinned) {
-                record.pinned = false;
-                inner.write_line(slot);
-            }
+            self.mark(inner, slot, false);
         }
         held
     }
+}
+
+/// The line of the card in `slot` for `record`: `name=base64`. Encodes (deflate and base64), so it
+/// is made outside the store's lock.
+fn line_text(slot: usize, record: &CardWork) -> String {
+    format!("{}={}", CARDS[slot].1, encode_base64(&record.encode()))
 }
 
 /// The card read's own bookkeeping, kept by the hub apart from the preset read's, so a busy card
@@ -860,6 +905,27 @@ mod tests {
         assert!(!reopened.keep(CardMode::Vc2, record(Model::Vc2, 2, 0x88)));
         assert!(reopened.unpin_if_held(CardMode::Vc2, &kept));
         assert_eq!(reopened.text(), line("vc2", &kept), "unpinned in the saved text");
+    }
+
+    /// A line encoded outside the lock is put only while its change's turn is the last one taken:
+    /// an earlier change that finishes its encode late does not land over a later one, nor over a
+    /// store the host replaced meanwhile.
+    #[test]
+    fn a_late_line_does_not_land_over_a_later_change() {
+        let state = CardWorkState::default();
+        let early = record(Model::Vc2, 1, 0x11);
+        let turn = lock(&state.inner).take_turn(1);
+        assert!(state.keep(CardMode::Vc2, record(Model::Vc2, 2, 0x22)), "a later change");
+        state.write_line(1, turn, &early);
+        assert_eq!(state.text(), line("vc2", &record(Model::Vc2, 2, 0x22)), "the late line is dropped");
+
+        let turn = lock(&state.inner).take_turn(1);
+        state.set_from_host("");
+        state.write_line(1, turn, &early);
+        assert_eq!(state.text(), "", "nor does it land in the store the host gave");
+        let turn = lock(&state.inner).take_turn(1);
+        state.write_line(1, turn, &early);
+        assert_eq!(state.text(), line("vc2", &early), "a line of the last turn is put");
     }
 
     #[test]
