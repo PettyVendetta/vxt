@@ -37,6 +37,8 @@ mod state;
 pub mod threads;
 mod work_copy;
 mod card_work;
+#[cfg(test)]
+mod clap_bus_tests;
 pub mod window_scale;
 
 use std::marker::PhantomData;
