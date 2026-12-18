@@ -801,6 +801,12 @@ fn restore_card_refused_on_other_card() {
         let past = ct::entries(model) as u16;
         let bad = run_flow(&engine, &mut audio, FlowRequest::RestoreCard(Box::new(record(model, past))));
         assert!(matches!(bad, Err(DiskError::BadCardRecord(_))), "{model:?}: {bad:?}");
+        if model == Model::Vc2 {
+            let mut selecting = record(model, 100);
+            selecting.selected = Some(Selected { set: 0, patch: 3 });
+            let refused = run_flow(&engine, &mut audio, FlowRequest::RestoreCard(Box::new(selecting)));
+            assert!(matches!(refused, Err(DiskError::BadCardRecord(_))), "VC-2 record with a selection: {refused:?}");
+        }
         let read = read_card(&engine, &mut audio).work;
         assert!(read.entries.is_empty(), "{model:?}: a refused record changed the table");
         println!("{model:?}: refused the {other:?} record and an entry past the table");

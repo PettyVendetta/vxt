@@ -1457,6 +1457,9 @@ fn check_card_work(m: &Machine, work: &CardWork) -> Result<(), DiskError> {
             return Err(DiskError::BadCardRecord("table entry"));
         }
     }
+    if model == Model::Vc2 && work.selected.is_some() {
+        return Err(DiskError::BadCardRecord("selection (the VC-2 cannot select from MIDI)"));
+    }
     if work.edit_buffer.as_ref().is_some_and(|b| b.len() != model.image_len()) {
         return Err(DiskError::BadCardRecord("edit buffer"));
     }
@@ -1500,25 +1503,33 @@ fn write_card_entries() -> Step {
         let Some(sel) = r.work.selected.filter(|_| model == Model::Vc1) else { return Ok(vec![card_edit_buffer()]) };
         // `CC 32` is the memory set; a `CC 0` would make the card ignore the program change.
         m.board.soc.serial_rx_push(1, &[0xB0, 0x20, sel.set, 0xC0, sel.patch]);
-        r.report.selected = true;
-        let index = usize::from(sel.set) * card_sysex::CARD_PATCHES + usize::from(sel.patch);
         Ok(vec![
             Step::Sleep(SELECT_MS),
-            wait(
-                Until::Every(
-                    10,
-                    Box::new(move |_, m, _| {
-                        let xt = &m.board.xt_ram;
-                        card_tables::selected(xt, Model::Vc1) == Some(sel)
-                            && card_tables::edit_buffer_sysex(xt, Model::Vc1).as_deref() == card_tables::entry(xt, Model::Vc1, index)
-                    }),
-                ),
-                SCREEN_MS,
-                format!("patch {} of memory set {} loaded", sel.patch, sel.set),
-            ),
-            card_edit_buffer(),
+            // Soft: a card that does not load the patch is reported below, in the card's own words.
+            Step::Wait {
+                until: Until::Every(10, Box::new(move |_, m, _| selection_loaded(&m.board.xt_ram, sel))),
+                ms: SCREEN_MS,
+                what: String::new(),
+                soft: true,
+            },
+            then(|ctx, m, _| {
+                let r = ctx.card_restore.as_mut().ok_or(DiskError::Internal)?;
+                let sel = r.work.selected.ok_or(DiskError::Internal)?;
+                if !selection_loaded(&m.board.xt_ram, sel) {
+                    return Err(DiskError::CardNotLoaded);
+                }
+                r.report.selected = true;
+                Ok(vec![card_edit_buffer()])
+            }),
         ])
     })
+}
+
+/// Whether the VC-1 has `sel` selected and its edit buffer is that patch's table entry.
+fn selection_loaded(xt: &[u8], sel: card_tables::Selected) -> bool {
+    let index = usize::from(sel.set) * card_sysex::CARD_PATCHES + usize::from(sel.patch);
+    card_tables::selected(xt, Model::Vc1) == Some(sel)
+        && card_tables::edit_buffer_sysex(xt, Model::Vc1).as_deref() == card_tables::entry(xt, Model::Vc1, index)
 }
 
 /// Send the saved edit buffer, one `DT1` per block of the card's temporary area, each after the
@@ -1902,6 +1913,13 @@ impl FlowRunner {
     #[must_use]
     pub fn new() -> Self {
         Self { queue: VecDeque::new(), run: None, disk: DiskWorker::new(), screen: ScreenText::new(), trace: None, started: 0, card: None }
+    }
+
+    /// Whether a [`FlowRequest::RestoreCard`] is running: the worker holds the card's own `SysEx` back
+    /// while it does, since the flow pushes straight into MIDI IN.
+    #[must_use]
+    pub fn is_card_flow(&self) -> bool {
+        self.run.as_ref().is_some_and(|r| r.card_flow)
     }
 
     /// The card whose tables the engine verified at start ([`FlowRequest::RestoreCard`] is refused

@@ -1252,6 +1252,9 @@ fn play(
             }
         }
         guard.park(m, card, shared, &flows);
+        // A card flow pushes straight into MIDI IN, so the card's own queue and idle refresh wait
+        // until it has ended (the hold is also made on the pass it ends, before the pump).
+        let card_flow = flows.is_card_flow();
         if (flow_running || !disk.is_busy())
             && guard.may_start(m, card, &flows)
             && let Some(done) = flows.poll(m)
@@ -1271,6 +1274,9 @@ fn play(
                 results.push_back(done.result);
             }
             shared.flow_busy.store(flows.is_busy(), Ordering::Relaxed);
+        }
+        if card_flow || flows.is_card_flow() {
+            card.hold_for_flow(m.cycles);
         }
         card_slot.poll(m);
         card_slot.publish(&shared.card_status, &shared.card_results);
@@ -1614,6 +1620,14 @@ impl CardSync {
         if !self.read_names_again(now) {
             self.catalog_at = Some(now + CPU_HZ);
         }
+    }
+
+    /// A card flow is sending to MIDI IN itself: nothing of the outbox goes out until the patch
+    /// has settled after the flow's last message (which covers the gap after a `DT1`), and the idle
+    /// refresh is pushed back. Called on every pass while the flow runs and on the pass it ends.
+    fn hold_for_flow(&mut self, now: u64) {
+        self.outbox.hold_until(now + PATCH_SETTLE_CYCLES);
+        self.refresh_at = self.refresh_at.max(now + CARD_REFRESH_CYCLES);
     }
 
     /// Queue the requests for the card's stored patch names, to be waited for as at start. Returns
@@ -3604,6 +3618,27 @@ mod tests {
         assert!(!card.outbox.contains(&[0xF0, 0x41, 0xF7]));
         card.clear_controllers(&shared);
         assert!(card.keep.is_empty());
+    }
+
+    #[test]
+    fn a_card_flow_holds_the_outbox_and_the_idle_refresh() {
+        let mut card = CardSync::new(CardMode::Vc1);
+        let rq1 = card_sysex::rq1(Model::Vc1, 0, 64);
+        card.outbox.push(rq1.clone());
+        let mut now = 1_000_000;
+        card.refresh_at = now;
+        // Passes while the flow runs: nothing goes out, however long it takes.
+        for _ in 0..50 {
+            card.hold_for_flow(now);
+            assert_eq!(card.outbox.due(now), None, "a message went out during the flow");
+            assert!(card.refresh_at > now, "the idle refresh came due during the flow");
+            now += CPU_HZ / 100;
+        }
+        // The flow ended on the last pass: the first message waits out the settle time after it.
+        let last = now - CPU_HZ / 100;
+        assert_eq!(card.outbox.due(last + PATCH_SETTLE_CYCLES - 1), None);
+        assert_eq!(card.outbox.due(last + PATCH_SETTLE_CYCLES), Some(rq1));
+        assert!(PATCH_SETTLE_CYCLES >= card_sysex::SYSEX_GAP_CYCLES);
     }
 
     #[test]
