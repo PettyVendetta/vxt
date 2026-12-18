@@ -4,8 +4,14 @@
 //! Each card keeps every stored patch in one table in `xt_ram`, entry after entry. The card plays a
 //! patch from its entry when it is selected, and a `DT1` to a stored patch rewrites the entry in
 //! place, so the table is the card's patch memory: its disk files are read only at boot. Writing an
-//! entry straight into the table is equivalent to the `DT1`s that make the same entry: both read back
-//! and play the same (the firmware tests in `tests/card_tables.rs` check it).
+//! entry straight into the table leaves the card as the `DT1`s that make the same entry do: the
+//! same table, the same `RQ1` readback, and, once the entry is selected, the same temporary area and
+//! bit-identical audio (the firmware tests in `tests/card_tables.rs` check it). On the VC-2 no
+//! program change reaches the entries `SysEx` writes, so the entry is played from another slot on
+//! both machines. The same patch reached instead by `DT1`s to the temporary area gives the same
+//! temporary area on both cards, and on the VC-1 the same sound within -60 dB; on the VC-2 such
+//! `DT1`s change the output even when they write the values already there, so that route's sound is
+//! not compared there.
 //!
 //! - **VC-1.** 512 entries of 448 bytes: eight memory sets (I-1 to I-8) of 64 patches, entry
 //!   `set * 64 + patch`. An entry is the patch in the D-50 `SysEx` layout, plain bytes, as in the
@@ -61,7 +67,8 @@ const VC1_SELECTED: usize = 0x01CA_E79C;
 /// here. The table at `0x0020_C230` holds the `.p02` file bodies byte for byte and is not changed by a
 /// `DT1` (the factory copy).
 const VC2_TABLE: usize = 0x01AD_DBF8;
-/// Bytes in a VC-2 entry: a `.p02` file is a 32-byte header and an entry's worth of patch data.
+/// Bytes in a VC-2 entry, the same as the patch data after a `.p02` file's 32-byte header, though
+/// only the first [`VC2_FILE_PREFIX`] bytes of the two are equal.
 const VC2_ENTRY_LEN: usize = 5_028;
 /// VC-2 entries: files `001` to `128` of the patch folder.
 const VC2_ENTRIES: usize = 128;

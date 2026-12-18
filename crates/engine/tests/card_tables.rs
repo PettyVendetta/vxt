@@ -253,20 +253,36 @@ fn vc1_sysex_follows_the_memory_set() {
 /// The stored patch a `DT1` changes, and the same bytes written straight into the table, read back
 /// and play the same.
 ///
+/// Five fresh machines per card. A takes the `DT1`s to stored patch 5; B gets the entry A ends with
+/// through [`ct::write_entry`]. Their tables and `RQ1` readbacks must be equal. Then A and B select
+/// and play the changed patch and must sound exactly the same. C plays the unchanged patch, to show
+/// the change is heard. D selects the unchanged patch and is edited into the changed one with `DT1`s
+/// to the temporary area, a route with no table write; E gets the same `DT1`s with the values it
+/// already holds, a control for what such `DT1`s do by themselves.
+///
 /// On the VC-2, program changes reach only entries 0 to 63, and `SysEx` writes only entries 64 to
-/// 127, so the `DT1`-made entry is compared by readback, and then played from entry 5 on both
-/// machines: the machine that took the `DT1`s must play exactly what the other plays. A third
-/// machine plays the patch unchanged, to show the change is heard.
+/// 127, so A and B play the `DT1`-made entry from entry 5, written there directly on both.
+///
+/// What the temporary-area route shows differs by card. On the VC-1, E plays exactly as C (such
+/// `DT1`s change nothing by themselves) and D plays as B within -60 dB. On the VC-2, E already
+/// differs from C from the first frame: a `DT1` to the temporary area changes the output even when
+/// it writes the values already there, so D cannot be compared with B sample by sample, and only
+/// D's temporary area is compared.
 #[test]
 fn direct_write_equals_dt1() {
     const PATCH: usize = 5;
     const SOURCE: usize = 20;
+    const A: usize = 0;
+    const B: usize = 1;
+    const C: usize = 2;
+    const D: usize = 3;
+    const E: usize = 4;
     for model in [Model::Vc1, Model::Vc2] {
-        let (Some(mut a), Some(mut b), Some(mut c)) = (boot(model), boot(model), boot(model)) else { continue };
-        let (mut pa, mut pb, mut pc) = (SysexParser::default(), SysexParser::default(), SysexParser::default());
+        let Some(mut ms) = (0..5).map(|_| boot(model)).collect::<Option<Vec<Machine>>>() else { continue };
+        let mut ps: Vec<SysexParser> = (0..5).map(|_| SysexParser::default()).collect();
         let entry = ct::sysex_patch_entry(model, PATCH);
-        let fresh = table(&a, model);
-        for m in [&mut a, &mut b, &mut c] {
+        let fresh = table(&ms[A], model);
+        for m in &mut ms {
             enable_audio(m);
             // Patch 5 is loaded once before it changes, so a kept copy would show.
             midi(m, &[0xC0, PATCH as u8]);
@@ -275,50 +291,64 @@ fn direct_write_equals_dt1() {
             run(m, 0.5);
         }
         // The new patch: stored patch 20's blocks with a name of its own, read on every machine alike.
-        let source = stored_image(&mut a, &mut pa, model, SOURCE);
-        let _ = stored_image(&mut b, &mut pb, model, SOURCE);
-        let _ = stored_image(&mut c, &mut pc, model, SOURCE);
+        let mut sources: Vec<CardImage> = ms.iter_mut().zip(&mut ps).map(|(m, p)| stored_image(m, p, model, SOURCE)).collect();
+        let source = sources.swap_remove(A);
         let name = name_bytes(model, "DIRECT WRITE");
         let name_offset = model.name_address(0) as usize - stored_address(model, 0, 0) as usize;
-        for block in model.blocks() {
-            let mut data = source.bytes_at(block.offset, block.len).expect("source block").to_vec();
-            for (i, &c) in name.iter().enumerate() {
-                if let Some(slot) = (name_offset + i).checked_sub(block.offset).and_then(|k| data.get_mut(k)) {
-                    *slot = c;
+        let new_blocks: Vec<(usize, Vec<u8>)> = model
+            .blocks()
+            .iter()
+            .map(|block| {
+                let mut data = source.bytes_at(block.offset, block.len).expect("source block").to_vec();
+                for (i, &code) in name.iter().enumerate() {
+                    if let Some(slot) = (name_offset + i).checked_sub(block.offset).and_then(|k| data.get_mut(k)) {
+                        *slot = code;
+                    }
                 }
-            }
-            midi(&mut a, &cs::dt1(model, stored_address(model, PATCH, block.offset), &data));
+                (block.offset, data)
+            })
+            .collect();
+        for (offset, data) in &new_blocks {
+            midi(&mut ms[A], &cs::dt1(model, stored_address(model, PATCH, *offset), data));
         }
-        run(&mut a, 0.5);
-        run(&mut b, 0.5);
-        run(&mut c, 0.5);
-        assert_eq!(changed_entries(model, &fresh, &table(&a, model)), [entry], "{model:?}: the DT1s changed one entry");
-        let bytes = ct::entry(&a.board.xt_ram, model, entry).expect("entry").to_vec();
-        assert!(ct::write_entry(&mut b.board.xt_ram, model, entry, &bytes));
-        assert!(table(&a, model) == table(&b, model), "{model:?}: tables differ after the direct write");
-        let read_a = stored_image(&mut a, &mut pa, model, PATCH);
-        let read_b = stored_image(&mut b, &mut pb, model, PATCH);
-        let _ = stored_image(&mut c, &mut pc, model, PATCH);
-        assert_eq!(image_bytes(&read_a, model), image_bytes(&read_b, model), "{model:?}: stored patch read back differs");
-        assert_eq!(read_a.bytes_at(name_offset, name.len()), Some(&name[..]));
+        for m in &mut ms {
+            run(m, 0.5);
+        }
+        assert_eq!(changed_entries(model, &fresh, &table(&ms[A], model)), [entry], "{model:?}: the DT1s changed one entry");
+        let bytes = ct::entry(&ms[A].board.xt_ram, model, entry).expect("entry").to_vec();
+        assert!(ct::write_entry(&mut ms[B].board.xt_ram, model, entry, &bytes));
+        assert!(table(&ms[A], model) == table(&ms[B], model), "{model:?}: tables differ after the direct write");
+        let reads: Vec<CardImage> = ms.iter_mut().zip(&mut ps).map(|(m, p)| stored_image(m, p, model, PATCH)).collect();
+        assert_eq!(image_bytes(&reads[A], model), image_bytes(&reads[B], model), "{model:?}: stored patch read back differs");
+        assert_eq!(reads[A].bytes_at(name_offset, name.len()), Some(&name[..]));
+        let same_blocks: Vec<(usize, Vec<u8>)> =
+            model.blocks().iter().map(|b| (b.offset, reads[E].bytes_at(b.offset, b.len).expect("unchanged block").to_vec())).collect();
 
-        // Play the changed patch on the first two machines, and the unchanged one on the third.
         let play = match model {
             Model::Vc1 => entry,
             Model::Vc2 => {
-                for m in [&mut a, &mut b] {
+                for m in &mut ms[A..=B] {
                     assert!(ct::write_entry(&mut m.board.xt_ram, model, PATCH, &bytes));
                 }
                 PATCH
             }
         };
         let mut takes = Vec::new();
-        for (m, p) in [(&mut a, &mut pa), (&mut b, &mut pb), (&mut c, &mut pc)] {
+        for (k, (m, p)) in ms.iter_mut().zip(&mut ps).enumerate() {
             if model == Model::Vc1 {
                 midi(m, &[0xB0, 0x20, 0]);
             }
             midi(m, &[0xC0, play as u8]);
             run(m, 1.0);
+            let edit = match k {
+                D => &new_blocks[..],
+                E => &same_blocks[..],
+                _ => &[],
+            };
+            for (offset, data) in edit {
+                midi(m, &cs::dt1(model, model.address_of(*offset), data));
+            }
+            run(m, 0.5);
             let temp = image_bytes(&temp_image(m, p, model), model);
             run(m, 0.2);
             midi(m, &[0x90, 60, 100]);
@@ -327,20 +357,48 @@ fn direct_write_equals_dt1() {
             audio.extend(run_audio(m, 0.2));
             takes.push((temp, audio));
         }
-        let (temp_a, audio_a) = &takes[0];
-        let (temp_b, audio_b) = &takes[1];
-        let (temp_c, audio_c) = &takes[2];
-        assert_eq!(temp_a, temp_b, "{model:?}: temporary areas differ");
-        assert_eq!(temp_a, &image_bytes(&read_a, model), "{model:?}: the selected patch is not the written one");
-        let loud = audio_a.iter().filter(|s| s[0] != 0 || s[1] != 0).count();
+        let temp = |k: usize| &takes[k].0;
+        let audio = |k: usize| &takes[k].1[..];
+        let first_diff = |x: usize, y: usize| audio(x).iter().zip(audio(y)).position(|(s, t)| s != t);
+        let rms_diff = |x: usize, y: usize| rms(&audio(x).iter().zip(audio(y)).map(|(s, t)| [s[0] - t[0], s[1] - t[1]]).collect::<Vec<_>>());
+
+        assert_eq!(temp(A), temp(B), "{model:?}: temporary areas differ");
+        assert_eq!(temp(A), &image_bytes(&reads[A], model), "{model:?}: the selected patch is not the written one");
+        let loud = audio(A).iter().filter(|s| s[0] != 0 || s[1] != 0).count();
         assert!(loud > 0, "{model:?}: the note made no sound");
-        assert_eq!(audio_a.len(), audio_b.len(), "{model:?}: audio lengths differ");
-        let first_diff = audio_a.iter().zip(audio_b).position(|(x, y)| x != y);
-        assert_eq!(first_diff, None, "{model:?}: audio differs from frame {first_diff:?} of {}", audio_a.len());
-        assert_ne!(temp_a, temp_c, "{model:?}: the unchanged patch has the same temporary area");
-        assert_ne!(audio_a, audio_c, "{model:?}: the unchanged patch sounds the same");
-        println!("{model:?}: entry {entry} by DT1 and by direct write read back and play the same ({} frames, {loud} not silent)", audio_a.len());
+        assert!(takes.iter().all(|t| t.1.len() == audio(A).len()), "{model:?}: audio lengths differ");
+        assert_eq!(first_diff(A, B), None, "{model:?}: audio of A and B differs");
+        assert_ne!(temp(A), temp(C), "{model:?}: the unchanged patch has the same temporary area");
+        assert_ne!(first_diff(A, C), None, "{model:?}: the unchanged patch sounds the same");
+        assert_eq!(temp(D), temp(B), "{model:?}: the patch edited with DT1s has another temporary area");
+        assert_eq!(temp(E), temp(C), "{model:?}: DT1s of the values already there changed the temporary area");
+        println!(
+            "{model:?}: A and B equal over {} frames ({loud} not silent); rms B {:.0}, D-B {:.0}, C-B {:.0}, E-C {:.0}; E vs C first diff {:?}",
+            audio(A).len(),
+            rms(audio(B)),
+            rms_diff(D, B),
+            rms_diff(C, B),
+            rms_diff(E, C),
+            first_diff(E, C)
+        );
+        match model {
+            Model::Vc1 => {
+                assert_eq!(first_diff(E, C), None, "VC-1: DT1s of unchanged values changed the sound");
+                assert!(rms_diff(D, B) < rms(audio(B)) / 1000.0, "VC-1: the DT1-edited patch sounds unlike the direct write");
+            }
+            Model::Vc2 => {
+                // Pinned so the narrower claim in the module docs stays true: if this starts to fail,
+                // D can be compared with B and the docs widened.
+                assert_ne!(first_diff(E, C), None, "VC-2: DT1s of unchanged values no longer change the sound");
+            }
+        }
     }
+}
+
+/// Root mean square of a stereo take, both channels.
+fn rms(take: &[[i32; 2]]) -> f64 {
+    let sum: f64 = take.iter().map(|s| f64::from(s[0]).powi(2) + f64::from(s[1]).powi(2)).sum();
+    (sum / (2 * take.len().max(1)) as f64).sqrt()
 }
 
 #[test]
