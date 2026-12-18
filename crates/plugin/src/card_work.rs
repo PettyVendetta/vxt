@@ -688,9 +688,11 @@ impl Hub {
 
     /// Keep one last read of the card the running engine holds, for a switch to another card
     /// ([`Hub::set_card`]): the card's work is kept as of the moment it is left. The editor's
-    /// thread calls it, never the audio thread, and it takes no longer than [`PRESET_TIMEOUT`]
-    /// altogether, the wait for the refresh turn included. A busy, failed or late answer keeps
-    /// nothing, and the switch goes on. Nothing is read when the engine is the V-Synth or has no
+    /// thread calls it, never the audio thread. [`PRESET_TIMEOUT`] bounds the wait for the engine,
+    /// the wait for the refresh turn included; the comparison with the boot snapshot runs on this
+    /// thread after the engine has answered, and can add about 0.2 s when that snapshot has to be
+    /// read and decoded first (its cache missed). A busy, failed or late answer keeps nothing, and
+    /// the switch goes on. Nothing is read when the engine is the V-Synth or has no
     /// requester ready.
     pub(crate) fn keep_last_card_read(&self) {
         let Some(card) = self.engine_card().filter(|&card| slot_of(card).is_some()) else {

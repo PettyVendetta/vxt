@@ -670,8 +670,8 @@ fn serve_preset(m: &Machine, queue: &StateQueue<'_>, request: StateRequest, flow
 
 /// Answer a card request the same way: the card's tables copied now into the preset buffer
 /// ([`card_tables::copy_read`], which allocates nothing within [`card_tables::READ_BYTES`]), with the
-/// same rules for expiry and leftover buffers. `busy` is a flow or a disk not yet quiet (see [`serve`]). Without a verified card table the reply has
-/// no model and an empty buffer.
+/// same rules for expiry and leftover buffers. `busy` is a flow or a disk not yet quiet (see
+/// [`serve`]). Without a verified card table the reply has no model and an empty buffer.
 fn serve_card(m: &Machine, queue: &StateQueue<'_>, request: StateRequest, busy: bool, now: Instant) {
     serve_light(queue, request, busy, now, |mut raw| {
         let started = Instant::now();
@@ -1064,9 +1064,10 @@ impl StateRequester {
     /// [`card_tables::verify`] expects them on the machine this engine started from.
     ///
     /// # Errors
-    /// As for [`request_preset`](Self::request_preset): [`StateError::Busy`] while a flow runs and
-    /// while a light read is in flight, [`StateError::Failed`] if the engine has stopped, does not
-    /// reach a chunk boundary within `timeout`, or the cached boot snapshot cannot be read.
+    /// As for [`request_preset`](Self::request_preset): [`StateError::Busy`] while a flow runs,
+    /// until the disks are quiet, and while a light read is in flight; [`StateError::Failed`] if
+    /// the engine has stopped, does not reach a chunk boundary within `timeout`, or the cached boot
+    /// snapshot cannot be read.
     pub fn request_card(&self, timeout: Duration) -> Result<Option<CardRead>, StateError> {
         let (raw, model, snap, package, copy) = match self.light_read(timeout, RequestKind::Card)? {
             Reply::Card { raw, model, snap, package, copy } => (raw, model, snap, package, copy),
