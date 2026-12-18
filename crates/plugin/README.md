@@ -61,8 +61,9 @@ The package path is looked up in this order:
    lines and comments in the file are kept. A path containing `#` or leading/trailing spaces can't be
    stored there, so it stays in the instance only.
 
-Boot snapshots are cached in `~/Library/Application Support/VXT Emulator/cache/`. The file name is the
-SHA-256 of the ZIP and the snapshot format version, so a different package gets its own snapshot.
+Boot snapshots are cached in `~/Library/Application Support/VXT Emulator/cache/<plugin version>/`, so a
+new version starts with a fresh cache. The file name is the SHA-256 of the ZIP and the snapshot format
+version, so a different package gets its own snapshot.
 Nothing from the package is written anywhere else.
 
 ## Standalone (no DAW)
