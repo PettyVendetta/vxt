@@ -445,48 +445,59 @@ use vxt_engine::{AudioPort, CardMode, Config, Engine, EngineHandle, Status};
 /// Frames per second the engine delivers.
 const RATE: usize = 44_100;
 
-/// A cache folder of its own holding copies of the snapshots (and code caches) of the shared one, so
-/// an engine writes nothing into the shared cache. Made once per run; `None` without the variables or
-/// without the VC-2 snapshot.
-fn engine_cache() -> Option<&'static (PathBuf, PathBuf)> {
-    static CACHE: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            let env = env()?;
-            let zip = PathBuf::from(std::env::var_os("VSYNTH_XT_ZIP")?);
-            if !cache::snapshot_path_for(&env.cache, &env.hash, CardMode::Vc2).is_file() {
-                eprintln!("skipped: no VC-2 boot snapshot in {}", env.cache.display());
-                return None;
+/// A cache folder of one test's own, holding copies of the VC-2 snapshot and its code cache, so an
+/// engine writes nothing into the shared cache. The folder has a fixed name per test, cleared before
+/// the copy (a run that was killed leaves one behind) and removed when this drops.
+struct PrivateCache {
+    zip: PathBuf,
+    dir: PathBuf,
+}
+
+impl PrivateCache {
+    /// The copy for `test`, or `None` (with a skip note) without the variables or the VC-2 snapshot.
+    fn new(test: &str) -> Option<Self> {
+        let env = env()?;
+        let zip = PathBuf::from(std::env::var_os("VSYNTH_XT_ZIP")?);
+        let snapshot = cache::snapshot_path_for(&env.cache, &env.hash, CardMode::Vc2);
+        if !snapshot.is_file() {
+            eprintln!("skipped: no VC-2 boot snapshot in {}", env.cache.display());
+            return None;
+        }
+        let dir = env.cache.with_file_name(format!("card-read-cache-{test}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("private cache folder");
+        // The VC-2 snapshot, and the JIT's code cache and learned keys for it, so the engine does not
+        // compile during the run; the V-Synth snapshot is only needed to boot, which a copy never does.
+        let tag = "-vc2-";
+        for file in std::fs::read_dir(&env.cache).expect("read the cache").flatten() {
+            let name = file.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&env.hash) && name.contains(tag) && !name.ends_with(".lock") {
+                std::fs::copy(file.path(), dir.join(&name)).expect("copy a cache file");
             }
-            let dir = env.cache.with_file_name(format!("card-read-cache-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).ok()?;
-            for file in std::fs::read_dir(&env.cache).ok()?.flatten() {
-                let name = file.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with(&env.hash) && !name.ends_with(".lock") {
-                    std::fs::copy(file.path(), dir.join(&*name)).ok()?;
-                }
-            }
-            Some((zip, dir))
-        })
-        .as_ref()
+        }
+        Some(Self { zip, dir })
+    }
+}
+
+impl Drop for PrivateCache {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 /// Start a VC-2 engine on the private cache, with `restore` as its saved state, and wait for it.
-fn start_vc2(restore: Option<Vec<u8>>) -> Option<(EngineHandle, AudioPort)> {
-    let (zip, dir) = engine_cache()?;
-    let config = Config { card: CardMode::Vc2, restore, ..Config::new(zip, dir) };
+fn start_vc2(cache: &PrivateCache, restore: Option<Vec<u8>>) -> (EngineHandle, AudioPort) {
+    let config = Config { card: CardMode::Vc2, restore, ..Config::new(&cache.zip, &cache.dir) };
     let mut engine = Engine::start(config).expect("spawn");
     let status = engine.wait_ready(Duration::from_mins(15));
-    assert!(matches!(status, Status::Ready { .. }), "expected Ready, got {status:?}");
+    assert!(matches!(status, Status::Ready { from_cache: true, .. }), "expected Ready from the cache, got {status:?}");
     let audio = engine.take_audio().expect("audio port");
     let gate = Instant::now();
     while !audio.is_ready() && gate.elapsed() < Duration::from_mins(1) {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(audio.is_ready(), "audio port never became ready");
-    Some((engine, audio))
+    (engine, audio)
 }
 
 /// Pull audio at the real-time rate for `wall`, as a host does, calling `each` after every block.
@@ -517,9 +528,11 @@ fn rename_stored(engine: &EngineHandle, patch: usize, text: &str) {
 /// nothing changed lists no entry, and the VC-2 has no edit buffer or selection to read.
 #[test]
 fn card_read_sees_a_dt1_change() {
-    let Some((engine, mut audio)) = start_vc2(None) else { return };
+    let Some(cache) = PrivateCache::new("sees-a-dt1-change") else { return };
+    let (engine, mut audio) = start_vc2(&cache, None);
     let requester = engine.state_requester();
-    play_paced(&mut audio, Duration::from_secs(1), |_, _| {});
+    // The card reads only once its disks have been quiet for a while.
+    play_paced(&mut audio, Duration::from_secs(4), |_, _| {});
     let read = requester.request_card(Duration::from_secs(5)).expect("a read").expect("a VC-2 card read");
     println!("unchanged card: {} entries listed, copy {:?}", read.work.entries.len(), read.copy);
     assert_eq!(read.work.model, Model::Vc2);
@@ -550,7 +563,8 @@ fn card_read_sees_a_dt1_change() {
 /// files ran on the boot snapshot.
 #[test]
 fn card_read_after_a_restored_delta_still_works() {
-    let Some((engine, mut audio)) = start_vc2(None) else { return };
+    let Some(cache) = PrivateCache::new("restored-delta") else { return };
+    let (engine, mut audio) = start_vc2(&cache, None);
     let patch = 21;
     rename_stored(&engine, patch, "RESTORED");
     play_paced(&mut audio, Duration::from_secs(2), |_, _| {});
@@ -558,18 +572,30 @@ fn card_read_after_a_restored_delta_still_works() {
     drop(audio);
     drop(engine);
 
-    let (engine, mut audio) = start_vc2(Some(delta)).expect("restart");
+    let (engine, mut audio) = start_vc2(&cache, Some(delta));
     assert_eq!(engine.restore_report(), vxt_engine::RestoreReport::Restored);
-    play_paced(&mut audio, Duration::from_secs(1), |_, _| {});
-    let read = engine.state_requester().request_card(Duration::from_secs(5)).expect("a read").expect("a card read after a restore");
+    play_paced(&mut audio, Duration::from_secs(4), |_, _| {});
+    let requester = engine.state_requester();
+    let mut read = requester.request_card(Duration::from_secs(5));
+    for _ in 0..20 {
+        if read != Err(vxt_engine::StateError::Busy) {
+            break;
+        }
+        play_paced(&mut audio, Duration::from_millis(500), |_, _| {});
+        read = requester.request_card(Duration::from_secs(5));
+    }
+    let read = read.expect("a read").expect("a card read after a restore");
     let want = ct::sysex_patch_entry(Model::Vc2, patch) as u16;
     assert_eq!(read.work.entries.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [want]);
 }
 
-/// Frames the host went short of, over 20 s of notes at the real-time rate, with and without a light
-/// card read every 200 ms. Returns the underrun frames and the copy times of the reads.
-fn underruns_over_play(reads: bool) -> Option<(u64, Vec<Duration>)> {
-    let (engine, mut audio) = start_vc2(None)?;
+/// Underrun frames over 20 s of notes at the real-time rate, with and without a light card read every
+/// 200 ms from a thread of its own (the main thread only pulls audio, as a host does, so a read that
+/// held the engine up would show as underruns). Returns them with the reads' copy times and the
+/// number of reads that were answered `Busy`.
+fn underruns_over_play(reads: bool) -> Option<(u64, Vec<Duration>, usize)> {
+    let cache = PrivateCache::new(if reads { "underrun-with" } else { "underrun-without" })?;
+    let (engine, mut audio) = start_vc2(&cache, None);
     let requester = engine.state_requester();
     // The first seconds include the JIT compiling the notes' code paths.
     play_paced(&mut audio, Duration::from_secs(8), |audio, at| {
@@ -578,42 +604,45 @@ fn underruns_over_play(reads: bool) -> Option<(u64, Vec<Duration>)> {
         }
     });
     let before = engine.stats().underrun_frames;
-    let mut copies = Vec::new();
-    let mut next_read = Duration::from_millis(200);
-    let mut next_note = Duration::ZERO;
-    let mut note = 0u8;
-    play_paced(&mut audio, Duration::from_secs(20), |audio, at| {
-        if at >= next_note {
-            audio.send_midi(audio.consumed(), &[0x80, 48 + note % 12, 0x40]);
-            note = (note + 1) % 12;
-            audio.send_midi(audio.consumed(), &[0x90, 48 + note % 12, 100]);
-            next_note = at + Duration::from_millis(500);
-        }
-        if reads && at >= next_read {
-            next_read = at + Duration::from_millis(200);
-            match requester.request_card(Duration::from_secs(2)) {
-                Ok(Some(read)) => copies.push(read.copy),
-                other => println!("read at {at:?}: {other:?}"),
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let (copies, busy) = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let (mut copies, mut busy) = (Vec::new(), 0);
+            while reads && !done.load(std::sync::atomic::Ordering::Relaxed) {
+                match requester.request_card(Duration::from_secs(2)) {
+                    Ok(Some(read)) => copies.push(read.copy),
+                    Err(vxt_engine::StateError::Busy) => busy += 1,
+                    other => println!("read: {other:?}"),
+                }
+                std::thread::sleep(Duration::from_millis(200));
             }
-        }
+            (copies, busy)
+        });
+        let mut next_note = Duration::ZERO;
+        let mut note = 0u8;
+        play_paced(&mut audio, Duration::from_secs(20), |audio, at| {
+            if at >= next_note {
+                audio.send_midi(audio.consumed(), &[0x80, 48 + note % 12, 0x40]);
+                note = (note + 1) % 12;
+                audio.send_midi(audio.consumed(), &[0x90, 48 + note % 12, 100]);
+                next_note = at + Duration::from_millis(500);
+            }
+        });
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().expect("reader thread")
     });
-    Some((engine.stats().underrun_frames - before, copies))
+    Some((engine.stats().underrun_frames - before, copies, busy))
 }
 
-/// The light read must not make the host run short of audio: the underrun frames of a run with a read
-/// every 200 ms stay within the tolerance of a run without reads (both are wall-clock runs, so they
-/// are compared, not required to be zero).
+/// The light read must not make the host run short of audio: the run with a read every 200 ms has no
+/// more underrun frames than the run without reads (both are wall-clock runs; both are printed).
 #[test]
 fn card_read_does_not_underrun() {
-    let Some((without, _)) = underruns_over_play(false) else { return };
-    let Some((with, copies)) = underruns_over_play(true) else { return };
+    let Some((without, ..)) = underruns_over_play(false) else { return };
+    let Some((with, copies, busy)) = underruns_over_play(true) else { return };
     let worst = copies.iter().max().copied().unwrap_or_default();
     let mean = copies.iter().sum::<Duration>() / u32::try_from(copies.len().max(1)).unwrap_or(1);
-    println!("underrun frames without reads {without}, with {} reads {with}; copy mean {mean:?}, worst {worst:?}", copies.len());
-    assert!(copies.len() >= 80, "most of the 100 reads were answered: {}", copies.len());
-    assert!(with <= without + TOLERANCE_FRAMES, "reads added underruns: {with} against {without}");
+    println!("underrun frames without reads {without}, with {} reads {with} ({busy} answered Busy); copy mean {mean:?}, worst {worst:?}", copies.len());
+    assert!(!copies.is_empty(), "no read was answered: {busy} Busy");
+    assert!(with <= without, "reads added underruns: {with} against {without}");
 }
-
-/// Underrun frames the run with reads may have beyond the run without them: one host block of
-/// 512 frames, the unit of one missed pull.
-const TOLERANCE_FRAMES: u64 = 512;

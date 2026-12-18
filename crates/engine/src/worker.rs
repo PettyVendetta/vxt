@@ -172,7 +172,7 @@ pub(crate) fn run(
         };
         // The card's tables are checked against its disk files on the machine as the boot snapshot
         // holds it: a restored state's tables hold the user's changes (see `card_tables::verify`).
-        let card_tables = verified_card_tables(config, &hash, &snap, &m, report == RestoreReport::Restored);
+        let card_check = CardCheck::start(config, &hash, &snap, &m, report == RestoreReport::Restored);
         let mut peek = None;
         if report == RestoreReport::Restored {
             state::resume(&mut m, &config.options).map_err(anyhow::Error::msg)?;
@@ -222,7 +222,7 @@ pub(crate) fn run(
             snap: Arc::from(snap.as_path()),
             spare: &shared.state_buffer,
             preset_spare: &shared.preset_buffer,
-            card: card_tables,
+            card: card_check.finish(),
             threads: &shared.delta_threads,
             parked: &shared.parked_buffers,
         };
@@ -245,18 +245,51 @@ pub(crate) fn run(
     }
 }
 
-/// The card whose tables a card read may copy: the card the engine runs, when [`card_tables::verify`]
-/// holds for the machine as the boot snapshot `snap` loads it. `m` is that machine unless `restored`
-/// (a saved state was applied to it), when the snapshot is loaded once more for the check. `None`
-/// for the V-Synth OS, or when the check fails or the snapshot cannot be loaded.
-fn verified_card_tables(config: &Config, hash: &str, snap: &Path, m: &Machine, restored: bool) -> Option<crate::card_sysex::Model> {
-    let model = crate::card_sysex::Model::from_card(config.card)?;
-    let holds = if restored {
-        cache::load_snapshot(snap, hash).is_ok_and(|boot| crate::card_tables::verify(&boot, model))
-    } else {
-        crate::card_tables::verify(m, model)
-    };
-    holds.then_some(model)
+/// The check that a card's tables are where [`card_tables::verify`] expects them, on the machine as
+/// the boot snapshot holds it, and the card it gives the tables of.
+enum CardCheck {
+    /// Settled: the card whose tables a card read may copy, or `None` for the V-Synth OS or a check
+    /// that failed.
+    Done(Option<Model>),
+    /// Running on a helper thread (see [`CardCheck::start`]).
+    Running(JoinHandle<Option<Model>>),
+}
+
+impl CardCheck {
+    /// Start the check for the card the engine runs. `m` is the boot machine unless `restored`: a
+    /// restored machine's tables hold the user's changes and its disk may too, so the boot snapshot
+    /// `snap` is loaded for the check, on a helper thread that runs while the worker warms up the
+    /// JIT, and [`finish`](Self::finish) waits for it.
+    fn start(config: &Config, hash: &str, snap: &Path, m: &Machine, restored: bool) -> Self {
+        let Some(model) = Model::from_card(config.card) else { return Self::Done(None) };
+        if !restored {
+            return Self::Done(crate::card_tables::verify(m, model).then_some(model));
+        }
+        let (hash, snap) = (hash.to_owned(), snap.to_path_buf());
+        std::thread::Builder::new()
+            .name("vxt-card-check".into())
+            .spawn(move || {
+                let _utility = crate::qos::set_utility();
+                let boot = cache::load_snapshot(&snap, &hash).ok()?;
+                crate::card_tables::verify(&boot, model).then_some(model)
+            })
+            .map_or(Self::Done(None), Self::Running)
+    }
+
+    /// The card whose tables a card read may copy, once the check has ended.
+    fn finish(self) -> Option<Model> {
+        match self {
+            Self::Done(model) => model,
+            Self::Running(handle) => handle.join().ok().flatten(),
+        }
+    }
+}
+
+/// Whether the internal disk and the PC card have been idle long enough for a card read: the gate as
+/// the flows' settling waits use it (see [`crate::flow`]), noted once per chunk.
+fn disk_quiet(gate: &mut crate::disk::QuietGate, m: &Machine) -> bool {
+    gate.observe(m);
+    gate.is_quiet(m) && (m.card().is_none() || gate.is_quiet_on(m, crate::disk::Backing::Card))
 }
 
 /// The look at where the V-Synth OS of a machine just restored from `config.restore` is (see
@@ -1095,6 +1128,8 @@ fn play(
     let mut compiles = CompileWatch::new(Instant::now());
     // State requests waiting for a pre-buffer, and whether a capture paused the machine.
     let mut captures = state::Captures::default();
+    // Watches the disks for card reads (see `disk_quiet`).
+    let mut disk_gate = crate::disk::QuietGate::new(m);
 
     let mut seen_underruns = shared.underrun_frames.load(Ordering::Relaxed);
     // External input kept queued in the machine: one chunk's frames plus a margin. Host input beyond
@@ -1245,12 +1280,14 @@ fn play(
         // A capture waits until the ring holds what its pause needs, and gives way at `floor`.
         let pull = shared.host_pull.load(Ordering::Relaxed);
         let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target, fill.margin());
+        let quiet = disk_quiet(&mut disk_gate, m);
         state::serve(
             m,
             &state,
             card_slot,
             flow_or_peek_busy(flows.is_busy(), peek.as_ref()),
             shared.midi_hung.load(Ordering::Acquire),
+            quiet,
             &mut captures,
             &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
             &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
@@ -1329,12 +1366,14 @@ fn play(
                 card_slot.poll(m);
                 card_slot.publish(&shared.card_status, &shared.card_results);
                 let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target, fill.margin());
+                let quiet = disk_quiet(&mut disk_gate, m);
                 state::serve(
                     m,
                     &state,
                     card_slot,
                     flow_or_peek_busy(flows.is_busy(), peek.as_ref()),
                     shared.midi_hung.load(Ordering::Acquire),
+                    quiet,
                     &mut captures,
                     &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
                     &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
@@ -1370,12 +1409,14 @@ fn play(
             card_slot.poll(m);
             card_slot.publish(&shared.card_status, &shared.card_results);
             let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target, fill.margin());
+            let quiet = disk_quiet(&mut disk_gate, m);
             state::serve(
                 m,
                 &state,
                 card_slot,
                 flow_or_peek_busy(flows.is_busy(), peek.as_ref()),
                 shared.midi_hung.load(Ordering::Acquire),
+                quiet,
                 &mut captures,
                 &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
                 &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
