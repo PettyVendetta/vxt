@@ -329,6 +329,11 @@ pub enum DiskError {
     Unsupported(&'static str),
     /// No card is in the PC card slot.
     NoCard,
+    /// A card restore for another card than the one running, or for a card whose tables were not
+    /// verified against its disk files.
+    NotThisCard,
+    /// A card record that does not fit the card's tables (what part).
+    BadCardRecord(&'static str),
     /// A project name the OS's name keyboard cannot type (letters, digits, spaces and the
     /// keyboard's symbols, at most 16 characters).
     BadProjectName(String),
@@ -393,6 +398,8 @@ impl fmt::Display for DiskError {
             Self::NotImported(names) => write!(f, "the synth did not import {}", names.join(", ")),
             Self::Unsupported(what) => write!(f, "not supported yet: {what}"),
             Self::NoCard => f.write_str("no card is inserted in the synth's card slot"),
+            Self::NotThisCard => f.write_str("the running card OS is not the card of this record, or its patch tables were not verified"),
+            Self::BadCardRecord(what) => write!(f, "the card record's {what} does not fit the card"),
             Self::BadProjectName(name) => write!(
                 f,
                 "the synth cannot name a project {name:?}: use 1 to 16 letters, digits, spaces or the symbols !@#$%^&`()_-+=[]{{}}'"

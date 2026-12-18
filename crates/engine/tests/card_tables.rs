@@ -445,7 +445,7 @@ use vxt_engine::{AudioPort, CardMode, Config, Engine, EngineHandle, Status};
 /// Frames per second the engine delivers.
 const RATE: usize = 44_100;
 
-/// A cache folder of one test's own, holding copies of the VC-2 snapshot and its code cache, so an
+/// A cache folder of one test's own, holding copies of a card's snapshot and its code cache, so an
 /// engine writes nothing into the shared cache. The folder has a fixed name per test, cleared before
 /// the copy (a run that was killed leaves one behind) and removed when this drops.
 struct PrivateCache {
@@ -454,24 +454,25 @@ struct PrivateCache {
 }
 
 impl PrivateCache {
-    /// The copy for `test`, or `None` (with a skip note) without the variables or the VC-2 snapshot.
-    fn new(test: &str) -> Option<Self> {
+    /// The copy for `test` and `card`, or `None` (with a skip note) without the variables or the
+    /// card's snapshot.
+    fn new(test: &str, card: CardMode) -> Option<Self> {
         let env = env()?;
         let zip = PathBuf::from(std::env::var_os("VSYNTH_XT_ZIP")?);
-        let snapshot = cache::snapshot_path_for(&env.cache, &env.hash, CardMode::Vc2);
+        let snapshot = cache::snapshot_path_for(&env.cache, &env.hash, card);
         if !snapshot.is_file() {
-            eprintln!("skipped: no VC-2 boot snapshot in {}", env.cache.display());
+            eprintln!("skipped: no {card:?} boot snapshot in {}", env.cache.display());
             return None;
         }
-        let dir = env.cache.with_file_name(format!("card-read-cache-{test}"));
+        let dir = env.cache.with_file_name(format!("card-read-cache-{test}-{}", card_tag(card)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("private cache folder");
-        // The VC-2 snapshot, and the JIT's code cache and learned keys for it, so the engine does not
-        // compile during the run; the V-Synth snapshot is only needed to boot, which a copy never does.
-        let tag = "-vc2-";
+        // The card's snapshot, and the JIT's code cache and learned keys for it, so the engine does
+        // not compile during the run; the V-Synth snapshot is only needed to boot, which a copy never does.
+        let tag = format!("-{}-", card_tag(card));
         for file in std::fs::read_dir(&env.cache).expect("read the cache").flatten() {
             let name = file.file_name().to_string_lossy().into_owned();
-            if name.starts_with(&env.hash) && name.contains(tag) && !name.ends_with(".lock") {
+            if name.starts_with(&env.hash) && name.contains(&tag) && !name.ends_with(".lock") {
                 std::fs::copy(file.path(), dir.join(&name)).expect("copy a cache file");
             }
         }
@@ -485,9 +486,18 @@ impl Drop for PrivateCache {
     }
 }
 
-/// Start a VC-2 engine on the private cache, with `restore` as its saved state, and wait for it.
-fn start_vc2(cache: &PrivateCache, restore: Option<Vec<u8>>) -> (EngineHandle, AudioPort) {
-    let config = Config { card: CardMode::Vc2, restore, ..Config::new(&cache.zip, &cache.dir) };
+/// The card's tag in cache file names.
+const fn card_tag(card: CardMode) -> &'static str {
+    match card {
+        CardMode::Vc1 => "vc1",
+        CardMode::Vc2 => "vc2",
+        CardMode::VSynth => "vsynth",
+    }
+}
+
+/// Start an engine of `card` on the private cache, with `restore` as its saved state, and wait for it.
+fn start_card(cache: &PrivateCache, card: CardMode, restore: Option<Vec<u8>>) -> (EngineHandle, AudioPort) {
+    let config = Config { card, restore, ..Config::new(&cache.zip, &cache.dir) };
     let mut engine = Engine::start(config).expect("spawn");
     let status = engine.wait_ready(Duration::from_mins(15));
     assert!(matches!(status, Status::Ready { from_cache: true, .. }), "expected Ready from the cache, got {status:?}");
@@ -518,18 +528,20 @@ fn play_paced(audio: &mut AudioPort, wall: Duration, mut each: impl FnMut(&mut A
 
 /// A `DT1` that renames stored patch `patch` of the VC-2, which rewrites its table entry in place.
 fn rename_stored(engine: &EngineHandle, patch: usize, text: &str) {
-    let model = Model::Vc2;
-    let offset = model.name_address(0) as usize - stored_address(model, 0, 0) as usize;
-    let dt1 = cs::dt1(model, stored_address(model, patch, offset), &name_bytes(model, text));
-    assert!(engine.send_midi_raw(dt1));
+    rename_stored_on(engine, Model::Vc2, patch, text);
+}
+
+/// A `DT1` that renames stored patch `patch` of `model`'s card.
+fn rename_stored_on(engine: &EngineHandle, model: Model, patch: usize, text: &str) {
+    assert!(engine.send_midi_raw(cs::dt1(model, model.name_address(patch), &name_bytes(model, text))));
 }
 
 /// A `DT1` to a stored patch shows up in a light read within 3 s, as exactly that entry; a read with
 /// nothing changed lists no entry, and the VC-2 has no edit buffer or selection to read.
 #[test]
 fn card_read_sees_a_dt1_change() {
-    let Some(cache) = PrivateCache::new("sees-a-dt1-change") else { return };
-    let (engine, mut audio) = start_vc2(&cache, None);
+    let Some(cache) = PrivateCache::new("sees-a-dt1-change", CardMode::Vc2) else { return };
+    let (engine, mut audio) = start_card(&cache, CardMode::Vc2, None);
     let requester = engine.state_requester();
     // The card reads only once its disks have been quiet for a while.
     play_paced(&mut audio, Duration::from_secs(4), |_, _| {});
@@ -563,8 +575,8 @@ fn card_read_sees_a_dt1_change() {
 /// files ran on the boot snapshot.
 #[test]
 fn card_read_after_a_restored_delta_still_works() {
-    let Some(cache) = PrivateCache::new("restored-delta") else { return };
-    let (engine, mut audio) = start_vc2(&cache, None);
+    let Some(cache) = PrivateCache::new("restored-delta", CardMode::Vc2) else { return };
+    let (engine, mut audio) = start_card(&cache, CardMode::Vc2, None);
     let patch = 21;
     rename_stored(&engine, patch, "RESTORED");
     play_paced(&mut audio, Duration::from_secs(2), |_, _| {});
@@ -572,7 +584,7 @@ fn card_read_after_a_restored_delta_still_works() {
     drop(audio);
     drop(engine);
 
-    let (engine, mut audio) = start_vc2(&cache, Some(delta));
+    let (engine, mut audio) = start_card(&cache, CardMode::Vc2, Some(delta));
     assert_eq!(engine.restore_report(), vxt_engine::RestoreReport::Restored);
     play_paced(&mut audio, Duration::from_secs(4), |_, _| {});
     let requester = engine.state_requester();
@@ -594,8 +606,8 @@ fn card_read_after_a_restored_delta_still_works() {
 /// held the engine up would show as underruns). Returns them with the reads' copy times and the
 /// number of reads that were answered `Busy`.
 fn underruns_over_play(reads: bool) -> Option<(u64, Vec<Duration>, usize)> {
-    let cache = PrivateCache::new(if reads { "underrun-with" } else { "underrun-without" })?;
-    let (engine, mut audio) = start_vc2(&cache, None);
+    let cache = PrivateCache::new(if reads { "underrun-with" } else { "underrun-without" }, CardMode::Vc2)?;
+    let (engine, mut audio) = start_card(&cache, CardMode::Vc2, None);
     let requester = engine.state_requester();
     // The first seconds include the JIT compiling the notes' code paths.
     play_paced(&mut audio, Duration::from_secs(8), |audio, at| {
@@ -645,4 +657,152 @@ fn card_read_does_not_underrun() {
     println!("underrun frames without reads {without}, with {} reads {with} ({busy} answered Busy); copy mean {mean:?}, worst {worst:?}", copies.len());
     assert!(!copies.is_empty(), "no read was answered: {busy} Busy");
     assert!(with <= without, "reads added underruns: {with} against {without}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The `RestoreCard` flow
+// ---------------------------------------------------------------------------------------------
+
+use vxt_engine::disk::DiskError;
+use vxt_engine::flow::{CardRestore, FlowReply, FlowRequest, FlowResult};
+use vxt_engine::{CardRead, CardWork};
+
+/// A light card read, asked again while the engine answers `Busy` (a flow, or disks not yet quiet).
+fn read_card(engine: &EngineHandle, audio: &mut AudioPort) -> CardRead {
+    let requester = engine.state_requester();
+    for _ in 0..40 {
+        match requester.request_card(Duration::from_secs(5)) {
+            Err(vxt_engine::StateError::Busy) => play_paced(audio, Duration::from_millis(500), |_, _| {}),
+            other => return other.expect("a read").expect("a verified card"),
+        }
+    }
+    panic!("the card read stayed busy");
+}
+
+/// Run `request` as a flow and return its result, pulling audio as a host does meanwhile.
+fn run_flow(engine: &EngineHandle, audio: &mut AudioPort, request: FlowRequest) -> FlowResult {
+    assert!(engine.run_flow(request));
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(120) {
+        play_paced(audio, Duration::from_millis(500), |_, _| {});
+        if let Some(result) = engine.take_flow_result() {
+            return result;
+        }
+    }
+    panic!("the flow did not end");
+}
+
+/// The card's temporary area as the engine reads it back with [`cs::dump_requests`]: a linear image
+/// of [`Model::image_len`] bytes, the bytes between blocks left zero.
+fn temp_area(engine: &EngineHandle, audio: &mut AudioPort, model: Model) -> Vec<u8> {
+    assert!(engine.request_card_dump());
+    play_paced(audio, Duration::from_secs(3), |_, _| {});
+    let image = engine.card_image(0).expect("a card image");
+    assert!(image.is_complete(), "{model:?}: the temporary area did not come back whole");
+    let mut bytes = vec![0; model.image_len()];
+    for b in model.blocks() {
+        bytes[b.offset..b.offset + b.len].copy_from_slice(image.bytes_at(b.offset, b.len).expect("block"));
+    }
+    bytes
+}
+
+/// The names of stored patches `patches`, read with an `RQ1` each.
+fn names_of(engine: &EngineHandle, audio: &mut AudioPort, model: Model, patches: &[usize]) -> Vec<String> {
+    for &p in patches {
+        assert!(engine.send_midi_raw(cs::rq1(model, model.name_address(p), model.name_len() as u32)));
+    }
+    play_paced(audio, Duration::from_secs(2), |_, _| {});
+    let names = engine.card_patch_names(0).expect("patch names");
+    patches.iter().map(|&p| names.name(p).expect("a name").to_owned()).collect()
+}
+
+/// Three stored patches, the edit buffer and the selection of a card, saved from one engine and put
+/// back into a fresh one by `RestoreCard`: the table entries, the three names and the temporary area
+/// read back equal, and a new light read holds the record. The selected patch (3) is one of the
+/// rewritten entries, so its edit buffer is loaded from the rewritten entry before the saved edit
+/// buffer goes over it.
+///
+/// The VC-2's light read has no edit buffer, so the record is given the first engine's temporary
+/// area, read back by `RQ1`, as the plugin does from its own `SysEx` image; the VC-2 has no selection
+/// MIDI can restore, so it reports none.
+#[test]
+fn restore_card_round_trip() {
+    const PATCHES: [usize; 3] = [3, 9, 17];
+    for (model, card) in [(Model::Vc1, CardMode::Vc1), (Model::Vc2, CardMode::Vc2)] {
+        let Some(cache) = PrivateCache::new("restore-round-trip", card) else { continue };
+        let (engine, mut audio) = start_card(&cache, card, None);
+        play_paced(&mut audio, Duration::from_secs(4), |_, _| {});
+        for p in PATCHES {
+            rename_stored_on(&engine, model, p, &format!("RESTORE {p}"));
+        }
+        assert!(engine.send_midi_raw(vec![0xC0, 3]));
+        let name_offset = model.name_address(0) as usize - stored_address(model, 0, 0) as usize;
+        assert!(engine.send_midi_raw(cs::dt1(model, model.address_of(name_offset), &name_bytes(model, "EDIT BUF"))));
+        play_paced(&mut audio, Duration::from_secs(4), |_, _| {});
+
+        let mut saved = read_card(&engine, &mut audio).work;
+        let temp = temp_area(&engine, &mut audio, model);
+        match model {
+            Model::Vc1 => {
+                assert_eq!(saved.selected, Some(Selected { set: 0, patch: 3 }));
+                assert_eq!(saved.edit_buffer.as_deref(), Some(&temp[..]), "the RAM edit buffer is the card's temporary area");
+            }
+            Model::Vc2 => {
+                assert_eq!((saved.selected, &saved.edit_buffer), (None, &None));
+                saved.edit_buffer = Some(temp.clone());
+            }
+        }
+        let want: Vec<u16> = PATCHES.iter().map(|&p| ct::sysex_patch_entry(model, p) as u16).collect();
+        assert_eq!(saved.entries.iter().map(|(i, _)| *i).collect::<Vec<_>>(), want);
+        let names = names_of(&engine, &mut audio, model, &PATCHES);
+        assert!(names.iter().all(|n| n.starts_with("RESTORE")), "{model:?}: names {names:?}");
+        drop(audio);
+        drop(engine);
+
+        let (engine, mut audio) = start_card(&cache, card, None);
+        let result = run_flow(&engine, &mut audio, FlowRequest::RestoreCard(Box::new(saved.clone())));
+        let want = CardRestore { entries: 3, selected: model == Model::Vc1, edit_buffer: true };
+        assert_eq!(result, Ok(FlowReply::CardRestored(want)), "{model:?}");
+        play_paced(&mut audio, Duration::from_secs(3), |_, _| {});
+        // The worker read the names again after the flow, with no request of the test's.
+        let again = engine.card_patch_names(0).expect("patch names");
+        assert_eq!(PATCHES.iter().map(|&p| again.name(p).expect("a name").to_owned()).collect::<Vec<_>>(), names, "{model:?}: names after the flow");
+        assert_eq!(names_of(&engine, &mut audio, model, &PATCHES), names, "{model:?}: RQ1 names");
+        assert_eq!(temp_area(&engine, &mut audio, model), temp, "{model:?}: temporary area");
+        let mut after = read_card(&engine, &mut audio).work;
+        if model == Model::Vc2 {
+            after.edit_buffer = Some(temp);
+        }
+        assert!(after.holds(&saved), "{model:?}: a new read does not hold the record");
+        assert_eq!(after.entries.len(), 3);
+        assert_eq!(after.selected, saved.selected);
+        println!("{model:?}: restored {want:?}");
+    }
+}
+
+/// A record of the other card is refused, and so is one with an entry past the table, with nothing
+/// written: a light read lists no entry afterwards.
+#[test]
+fn restore_card_refused_on_other_card() {
+    for (model, card, other) in [(Model::Vc1, CardMode::Vc1, Model::Vc2), (Model::Vc2, CardMode::Vc2, Model::Vc1)] {
+        let Some(cache) = PrivateCache::new("restore-refused", card) else { continue };
+        let (engine, mut audio) = start_card(&cache, card, None);
+        play_paced(&mut audio, Duration::from_secs(4), |_, _| {});
+        let record = |model: Model, index: u16| CardWork {
+            model,
+            selected: (model == Model::Vc1).then_some(Selected { set: 0, patch: 3 }),
+            edit_buffer: Some(vec![1; model.image_len()]),
+            entries: vec![(3, vec![9; ct::entry_len(model)]), (index, vec![9; ct::entry_len(model)])],
+            pinned: false,
+        };
+        // Both entries are inside the other card's table; the second is past this card's.
+        let wrong = run_flow(&engine, &mut audio, FlowRequest::RestoreCard(Box::new(record(other, 100))));
+        assert_eq!(wrong, Err(DiskError::NotThisCard), "{model:?}");
+        let past = ct::entries(model) as u16;
+        let bad = run_flow(&engine, &mut audio, FlowRequest::RestoreCard(Box::new(record(model, past))));
+        assert!(matches!(bad, Err(DiskError::BadCardRecord(_))), "{model:?}: {bad:?}");
+        let read = read_card(&engine, &mut audio).work;
+        assert!(read.entries.is_empty(), "{model:?}: a refused record changed the table");
+        println!("{model:?}: refused the {other:?} record and an entry past the table");
+    }
 }

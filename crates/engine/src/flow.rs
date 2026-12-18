@@ -28,6 +28,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use machine::Machine;
 use machine::panel::Switch;
 
+use crate::card_sysex::{self, Model, SysexOutbox};
+use crate::card_tables;
+use crate::card_work::CardWork;
 use crate::disk::{
     self, AudioFile, Backing, DiskError, DiskReply, DiskRequest, DiskResult, DiskTarget, DiskWorker, Export, PatchSource,
     ProjectFile, ProjectUndo, SAMPLE_OVERHEAD_BYTES, StagedProject, StagedWave, WaveNumbers,
@@ -169,6 +172,28 @@ pub enum FlowRequest {
     /// not the preset's own work and are not remapped. Refused, with nothing changed, as
     /// `RestoreWork` is.
     RestorePreset { copy: Box<WorkCopy>, moved: BTreeMap<u16, u16>, boot: Vec<(u16, [u8; BODY_LEN])> },
+    /// Put a VC-1 or VC-2 card's saved work back into the running card OS
+    /// ([`FlowReply::CardRestored`]), with no screen involved: once the card's disks have been quiet
+    /// it writes every changed entry into the card's patch table in RAM, selects the saved patch
+    /// (VC-1: memory set with `CC 32`, then the program change; the VC-2 has no selection MIDI can
+    /// make, so it gets none), and sends the saved edit buffer as one `DT1` per block, each at least
+    /// [`card_sysex::SYSEX_GAP_CYCLES`] after the one before. The worker then asks the card for its
+    /// patch names again. Refused, with nothing changed, when the running OS is not the record's
+    /// card, when the card's tables were not verified (see [`card_tables::verify`]), or when the
+    /// record does not fit the card's tables. Boxed: a record holds whole table entries.
+    RestoreCard(Box<CardWork>),
+}
+
+/// What [`FlowRequest::RestoreCard`] put back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardRestore {
+    /// Table entries written.
+    pub entries: usize,
+    /// Whether the saved selection was sent. Never on the VC-2, whose selection MIDI cannot restore.
+    pub selected: bool,
+    /// Whether the card's edit buffer is the saved one: on the VC-1 read back from RAM, on the VC-2
+    /// whether the record had one to send.
+    pub edit_buffer: bool,
 }
 
 /// What [`FlowRequest::RestoreWork`] rebuilt.
@@ -241,6 +266,7 @@ pub enum FlowReply {
     /// The `.p00` file's bytes, and the wave numbers the patch plays, in order.
     PatchFile { bytes: Vec<u8>, waves: Vec<u16> },
     WorkRestored(WorkRestore),
+    CardRestored(CardRestore),
 }
 
 pub type FlowResult = Result<FlowReply, DiskError>;
@@ -294,6 +320,10 @@ struct Ctx {
     preset: Option<([u8; BODY_LEN], Vec<u16>)>,
     /// [`FlowRequest::RestoreWork`]'s work and outcome so far.
     restore: Option<Box<Restoring>>,
+    /// The card whose tables were verified (see [`FlowRunner::set_card_model`]).
+    card: Option<Model>,
+    /// [`FlowRequest::RestoreCard`]'s record and outcome so far.
+    card_restore: Option<Box<CardRestoring>>,
     /// What to do instead of stopping when a step fails: the runner backs out to PATCH PLAY,
     /// removes the staged files, and runs the steps this gives (from the failure) in place of the
     /// rest. Taken once.
@@ -1389,6 +1419,152 @@ fn restore_reply() -> Step {
 }
 
 // ---------------------------------------------------------------------------------------------
+// A card's saved work
+// ---------------------------------------------------------------------------------------------
+
+/// [`FlowRequest::RestoreCard`] under way.
+struct CardRestoring {
+    work: Box<CardWork>,
+    report: CardRestore,
+}
+
+/// How long the card's disks get to go quiet before the restore: the card OS reads its disk at start
+/// and after a card switch.
+const CARD_QUIET_MS: u64 = 30_000;
+
+/// The steps of [`FlowRequest::RestoreCard`]. Checks the record against the card before anything
+/// changes, so a refusal leaves the card as it was.
+fn restore_card(work: Box<CardWork>) -> Vec<Step> {
+    vec![then(move |ctx, m, _| {
+        let model = work.model;
+        if ctx.card != Some(model) {
+            return Err(DiskError::NotThisCard);
+        }
+        check_card_work(m, &work)?;
+        ctx.card_restore = Some(Box::new(CardRestoring { work, report: CardRestore { entries: 0, selected: false, edit_buffer: false } }));
+        let deadline = after(m, CARD_QUIET_MS);
+        Ok(vec![card_quiet(deadline, None), write_card_entries()])
+    })]
+}
+
+/// Whether `work` fits the tables of the card `m` runs: every entry in the table and of the entry
+/// length, the edit buffer of the image length, the selection a memory set and patch the VC-1 has.
+fn check_card_work(m: &Machine, work: &CardWork) -> Result<(), DiskError> {
+    let (model, xt) = (work.model, &m.board.xt_ram);
+    let entry_len = card_tables::entry_len(model);
+    for (index, body) in &work.entries {
+        if body.len() != entry_len || card_tables::entry(xt, model, usize::from(*index)).is_none() {
+            return Err(DiskError::BadCardRecord("table entry"));
+        }
+    }
+    if work.edit_buffer.as_ref().is_some_and(|b| b.len() != model.image_len()) {
+        return Err(DiskError::BadCardRecord("edit buffer"));
+    }
+    if work.selected.is_some_and(|s| usize::from(s.patch) >= card_sysex::CARD_PATCHES || usize::from(s.set) * card_sysex::CARD_PATCHES >= card_tables::entries(model)) {
+        return Err(DiskError::BadCardRecord("selection"));
+    }
+    Ok(())
+}
+
+/// Wait until the internal disk and the card have been idle for [`disk::QUIET_MS`], as the worker's
+/// card reads do (see [`disk::QuietGate`]), at most until `deadline`.
+fn card_quiet(deadline: u64, gate: Option<disk::QuietGate>) -> Step {
+    then(move |_, m, _| {
+        let mut gate = gate.unwrap_or_else(|| disk::QuietGate::new(m));
+        gate.observe(m);
+        if gate.is_quiet(m) && (m.card().is_none() || gate.is_quiet_on(m, Backing::Card)) {
+            return Ok(Vec::new());
+        }
+        if m.cycles >= deadline {
+            return Err(DiskError::Busy);
+        }
+        Ok(vec![Step::Sleep(SETTLE_POLL_MS), card_quiet(deadline, Some(gate))])
+    })
+}
+
+/// Write every entry of the record into the card's table in one step, between two chunks, then
+/// select the saved patch.
+fn write_card_entries() -> Step {
+    then(|ctx, m, _| {
+        let r = ctx.card_restore.as_mut().ok_or(DiskError::Internal)?;
+        let model = r.work.model;
+        for (index, body) in &r.work.entries {
+            if !card_tables::write_entry(&mut m.board.xt_ram, model, usize::from(*index), body) {
+                return Err(DiskError::Internal);
+            }
+        }
+        r.report.entries = r.work.entries.len();
+        // The card gets the program change even when it already has that patch selected: the entry
+        // was rewritten, and only a program change loads it into the edit buffer. The VC-2's
+        // selection is at no fixed place and its entries 64 to 127 cannot be selected, so it gets none.
+        let Some(sel) = r.work.selected.filter(|_| model == Model::Vc1) else { return Ok(vec![card_edit_buffer()]) };
+        // `CC 32` is the memory set; a `CC 0` would make the card ignore the program change.
+        m.board.soc.serial_rx_push(1, &[0xB0, 0x20, sel.set, 0xC0, sel.patch]);
+        r.report.selected = true;
+        let index = usize::from(sel.set) * card_sysex::CARD_PATCHES + usize::from(sel.patch);
+        Ok(vec![
+            Step::Sleep(SELECT_MS),
+            wait(
+                Until::Every(
+                    10,
+                    Box::new(move |_, m, _| {
+                        let xt = &m.board.xt_ram;
+                        card_tables::selected(xt, Model::Vc1) == Some(sel)
+                            && card_tables::edit_buffer_sysex(xt, Model::Vc1).as_deref() == card_tables::entry(xt, Model::Vc1, index)
+                    }),
+                ),
+                SCREEN_MS,
+                format!("patch {} of memory set {} loaded", sel.patch, sel.set),
+            ),
+            card_edit_buffer(),
+        ])
+    })
+}
+
+/// Send the saved edit buffer, one `DT1` per block of the card's temporary area, each after the
+/// previous one has been on the wire and the gap has passed. The VC-1's is left alone when it
+/// already holds the saved one, which is the case when the selected entry was saved with it.
+fn card_edit_buffer() -> Step {
+    then(|ctx, m, _| {
+        let r = ctx.card_restore.as_ref().ok_or(DiskError::Internal)?;
+        let model = r.work.model;
+        let Some(saved) = r.work.edit_buffer.clone() else { return Ok(vec![card_restored_reply()]) };
+        if card_tables::edit_buffer_sysex(&m.board.xt_ram, model).as_deref() == Some(&saved[..]) {
+            return Ok(vec![card_restored_reply()]);
+        }
+        let outbox = SysexOutbox::default();
+        let mut steps = Vec::new();
+        for block in model.blocks() {
+            let message = card_sysex::dt1(model, model.address_of(block.offset), &saved[block.offset..block.offset + block.len]);
+            let wire_ms = outbox.message_cycles(message.len()).div_ceil(CYCLES_PER_MS);
+            steps.push(then(move |_, m, _| {
+                m.board.soc.serial_rx_push(1, &message);
+                Ok(Vec::new())
+            }));
+            steps.push(Step::Sleep(wire_ms));
+        }
+        steps.push(card_restored_reply());
+        Ok(steps)
+    })
+}
+
+/// The reply of [`FlowRequest::RestoreCard`]. The VC-1's edit buffer is read back from RAM; the
+/// VC-2 keeps none at a fixed place, so there it is whether the record had one to send.
+fn card_restored_reply() -> Step {
+    then(|ctx, m, _| {
+        let mut r = ctx.card_restore.take().ok_or(DiskError::Internal)?;
+        let model = r.work.model;
+        r.report.edit_buffer = match (&r.work.edit_buffer, model) {
+            (None, _) => false,
+            (Some(saved), Model::Vc1) => card_tables::edit_buffer_sysex(&m.board.xt_ram, model).as_deref() == Some(&saved[..]),
+            (Some(_), Model::Vc2) => true,
+        };
+        ctx.reply = Some(FlowReply::CardRestored(r.report));
+        Ok(Vec::new())
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
 // A restored state on a DISK screen
 // ---------------------------------------------------------------------------------------------
 
@@ -1643,6 +1819,7 @@ fn steps(request: FlowRequest) -> Vec<Step> {
         }
         FlowRequest::RestoreWork(copy) => restore_work(copy),
         FlowRequest::RestorePreset { copy, moved, boot } => restore_preset(copy, moved, boot),
+        FlowRequest::RestoreCard(work) => restore_card(work),
     }
 }
 
@@ -1683,6 +1860,8 @@ struct Run {
     released: Vec<Switch>,
     /// The runner's own flow ([`Job::LeaveRestored`]): nobody waits for its result.
     internal: bool,
+    /// [`FlowRequest::RestoreCard`]: no screen to read, and so no way back to PATCH PLAY to take.
+    card_flow: bool,
 }
 
 /// What the runner was asked to run.
@@ -1704,6 +1883,9 @@ pub struct FlowRunner {
     /// Finished steps with their emulated end times, when tracing.
     trace: Option<Vec<String>>,
     started: u64,
+    /// The card whose tables passed [`card_tables::verify`] on the machine the engine started
+    /// from; `None` for the V-Synth OS and for a check that failed.
+    card: Option<Model>,
 }
 
 impl Default for FlowRunner {
@@ -1719,7 +1901,13 @@ const STEPS_PER_POLL: usize = 64;
 impl FlowRunner {
     #[must_use]
     pub fn new() -> Self {
-        Self { queue: VecDeque::new(), run: None, disk: DiskWorker::new(), screen: ScreenText::new(), trace: None, started: 0 }
+        Self { queue: VecDeque::new(), run: None, disk: DiskWorker::new(), screen: ScreenText::new(), trace: None, started: 0, card: None }
+    }
+
+    /// The card whose tables the engine verified at start ([`FlowRequest::RestoreCard`] is refused
+    /// for any other). The worker sets it once, from the same check the light card read uses.
+    pub fn set_card_model(&mut self, card: Option<Model>) {
+        self.card = card;
     }
 
     /// Record each finished step (for tests and diagnosis); [`FlowRunner::take_trace`] reads it.
@@ -1796,7 +1984,12 @@ impl FlowRunner {
             let _ = self.disk.poll(m);
             let (target, job) = self.queue.pop_front()?;
             let target = target.unwrap_or_else(|| disk::current_project(m).unwrap_or_else(DiskTarget::internal));
-            self.screen.attach(m);
+            // A card has no screen to read, and the recorder would stop the JIT at the V-Synth
+            // OS's drawing routines.
+            let card_flow = matches!(job, Job::Request(FlowRequest::RestoreCard(_)));
+            if !card_flow {
+                self.screen.attach(m);
+            }
             self.started = m.cycles;
             let ctx = Ctx {
                 device: Device::of(target.backing),
@@ -1818,13 +2011,15 @@ impl FlowRunner {
                 unstage: None,
                 preset: None,
                 restore: None,
+                card: self.card,
+                card_restore: None,
                 recover: None,
             };
             let (steps, internal) = match job {
                 Job::Request(request) => (steps(request), false),
                 Job::LeaveRestored(restored) => (leave_restored(restored), true),
             };
-            self.run = Some(Run { steps: steps.into(), active: Active::Start, ctx, failure: None, ignored: 0, released: Vec::new(), internal });
+            self.run = Some(Run { steps: steps.into(), active: Active::Start, ctx, failure: None, ignored: 0, released: Vec::new(), internal, card_flow });
         }
         self.screen.update(m);
         let run = self.run.as_mut()?;
@@ -1860,7 +2055,9 @@ impl FlowRunner {
                         let recover = run.ctx.recover.take();
                         let e = if recover.is_none() && run.ctx.import_started { partly_imported(e, &run.ctx, m) } else { e };
                         run.steps.clear();
-                        run.steps.push_back(Step::Home(0));
+                        if !run.card_flow {
+                            run.steps.push_back(Step::Home(0));
+                        }
                         let names = std::mem::take(&mut run.ctx.cleanup);
                         if !names.is_empty() {
                             run.steps.push_back(Step::Disk { request: DiskRequest::RemoveWaves(names), keep_error: true });

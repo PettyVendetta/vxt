@@ -15,7 +15,7 @@ use machine::dsp::{CPU_HZ, SAMPLE_RATE};
 
 use crate::controllers::CONTROLLER_SETTLE_CYCLES;
 use crate::disk::DiskWorker;
-use crate::flow::{FlowRunner, Restored};
+use crate::flow::{FlowReply, FlowRunner, Restored};
 use crate::card_sysex::{self, CardImage, Model, PatchNames, SysexOutbox, SysexParser};
 use crate::cache;
 use crate::engine::{CardMode, Config, Options, PanelInput, Status};
@@ -1144,6 +1144,7 @@ fn play(
     let mut disk = DiskWorker::new();
     // Flows through the OS's Disk screens: one at a time, never while a disk operation runs.
     let mut flows = FlowRunner::new();
+    flows.set_card_model(state.card);
     // `.p00` patches were written and their Program Change has not left the outbox yet.
     let mut patches_pending = false;
     let sleeper = crate::qos::IdleSleeper::new();
@@ -1257,6 +1258,10 @@ fn play(
         {
             if let Some(slot) = done.select {
                 card.midi_raw(m, synth_state::midi_select_patch(slot));
+            }
+            // A restored card's table entries were written under the card's own names.
+            if matches!(done.result, Ok(FlowReply::CardRestored(_))) {
+                card.read_names_again(m.cycles);
             }
             // Success or failure: a failed flow can leave samples in RAM.
             SynthSync::refresh_catalog(m, shared);
@@ -1606,14 +1611,20 @@ impl CardSync {
     /// The file load has ended (its last message was sent, or it was cancelled). The card's stored
     /// names are read again, or on the V-Synth the catalog is, one second of machine time later.
     fn finish_file_load(&mut self, now: u64) {
-        if let Some(model) = self.readback.as_ref().map(|rb| rb.model) {
-            for req in card_sysex::name_requests(model) {
-                self.outbox.push(req);
-            }
-            self.names_until = now + NAMES_CYCLES;
-        } else {
+        if !self.read_names_again(now) {
             self.catalog_at = Some(now + CPU_HZ);
         }
+    }
+
+    /// Queue the requests for the card's stored patch names, to be waited for as at start. Returns
+    /// `false` on the V-Synth, which has no readback.
+    fn read_names_again(&mut self, now: u64) -> bool {
+        let Some(model) = self.readback.as_ref().map(|rb| rb.model) else { return false };
+        for req in card_sysex::name_requests(model) {
+            self.outbox.push(req);
+        }
+        self.names_until = now + NAMES_CYCLES;
+        true
     }
 
     /// Queue the controller CC assignments (see `controllers::setup_messages`) behind any `SysEx`
