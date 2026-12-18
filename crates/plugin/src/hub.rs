@@ -38,6 +38,7 @@ use vxt_engine::{
 use crate::config;
 use crate::state::Change;
 use crate::helpers::Helpers;
+use crate::card_work::CardWorkState;
 use crate::preset::PresetState;
 use crate::state::SavedState;
 use crate::work_copy::{SampleStore, WorkCopyState};
@@ -184,13 +185,14 @@ pub(crate) struct EngineView {
     pub report: Option<RestoreReport>,
 }
 
-/// Why the engine is (re)started, for the rebuild of the work copy: only the first start after
-/// the host loads a state may rebuild (see `work_copy`).
+/// Why the engine is (re)started, for the rebuild of the work copy and the restore of a card's
+/// record: the first start after the host loads a state, and a V-Card switch, may put the saved
+/// work back (see `work_copy` and `card_work`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Start {
     /// For the host: its saved state, or the plugin's activation.
     Host,
-    /// The user switched the V-Card (the saved state is not applied).
+    /// The user switched the V-Card (the saved state is not applied; the card's own saved work is).
     Card,
     /// The user chose another package.
     Package,
@@ -254,6 +256,12 @@ pub struct Hub {
     pub(crate) work: WorkCopyState,
     /// The preset: the selected patch and its edits, read after each change. See `preset`.
     pub(crate) preset: PresetState,
+    /// The saved record of each V-Card's user patches. See `card_work`.
+    pub(crate) card_work: CardWorkState,
+    /// The card read's timing and last read. See `card_work`.
+    pub(crate) card_read: crate::card_work::CardReadState,
+    /// The restore of a card's record at a card engine's start, and its note. See `card_work`.
+    pub(crate) card_restore: crate::card_work::CardRestoreState,
     /// The engine's flow answers, and its disk answers, by sender (see [`Owner`]). Taken before
     /// the slot, never after it.
     flows: Mutex<Routed<FlowResult>>,
@@ -282,6 +290,10 @@ pub struct Hub {
     /// A step a test runs once at a named point of a host load or a reset (tests only).
     #[cfg(test)]
     point: Mutex<Option<(&'static str, TestStep)>>,
+    /// The snapshot cache the engines of this hub use instead of the application support folder's,
+    /// so a test against the firmware writes nothing there (tests only).
+    #[cfg(test)]
+    pub(crate) cache: Mutex<Option<PathBuf>>,
 }
 
 /// The panel's analog channels (see `vxt_engine::PanelInput::Analog`).
@@ -322,6 +334,9 @@ impl Hub {
             },
             work: WorkCopyState::default(),
             preset: PresetState::default(),
+            card_work: CardWorkState::default(),
+            card_read: crate::card_work::CardReadState::default(),
+            card_restore: crate::card_work::CardRestoreState::default(),
             flows: Mutex::new(Routed::default()),
             disks: Mutex::new(Routed::default()),
             parked: AtomicBool::new(false),
@@ -334,6 +349,8 @@ impl Hub {
             helpers: Helpers::default(),
             #[cfg(test)]
             point: Mutex::new(None),
+            #[cfg(test)]
+            cache: Mutex::new(None),
         }
     }
 
@@ -377,6 +394,8 @@ impl Hub {
             }
         };
         if let Some(package) = pkg {
+            // The card being left: its patch work is read once more, before its engine goes.
+            self.keep_last_card_read();
             // Another machine: captured once its engine is ready. Logged before the start: the
             // new engine runs its fresh boot, unchanged (see `SavedState::engine_changed`).
             self.saved.note_change(Change::Other);
@@ -426,7 +445,7 @@ impl Hub {
         }
         let card = self.card();
         if fresh && self.runs_package_and_card(&package, card) {
-            self.work_started(self.generation(), Start::Host);
+            self.work_started(self.generation(), card, Start::Host);
         } else if self.is_parked() {
             let engine = {
                 let mut slot = self.lock_slot();
@@ -474,7 +493,7 @@ impl Hub {
             self.saved.engine_started();
             (slot.engine.take(), pc_card, generation)
         };
-        self.work_started(generation, why);
+        self.work_started(generation, card, why);
         // The port the audio thread last retired is no longer needed; drop it here, not there.
         let retired = self.lock_handoff().retired.take();
         drop(retired);
@@ -485,7 +504,16 @@ impl Hub {
         let pending = self.saved.take_pending();
         let restore = if matches!(why, Start::Card | Start::Reset) { None } else { pending };
         let host_pull = self.host_pull.load(Ordering::Relaxed);
-        match Self::start(package, card, restore, (self.fill_frames(), host_pull), pc_card, self.load_mute.clone()) {
+        // The folder the boot snapshots are cached in; a test may give its own.
+        #[cfg(test)]
+        let cache = lock(&self.cache).clone().or_else(config::cache_dir);
+        #[cfg(not(test))]
+        let cache = config::cache_dir();
+        let started = match cache {
+            Some(cache) => Self::start(package, card, &cache, restore, (self.fill_frames(), host_pull), pc_card, self.load_mute.clone()),
+            None => Err("no application support folder for the snapshot cache".to_owned()),
+        };
+        match started {
             Ok(mut handle) => {
                 handle.set_framebuffer_enabled(self.framebuffer_wanted.load(Ordering::Relaxed));
                 handle.set_hd_enabled(self.hd_wanted.load(Ordering::Relaxed));
@@ -578,12 +606,12 @@ impl Hub {
     fn start(
         package: &Path,
         card: CardMode,
+        cache: &Path,
         restore: Option<Vec<u8>>,
         (fill, host_pull_frames): (usize, usize),
         pc_card: Option<PathBuf>,
         load_mute: LoadMute,
     ) -> Result<EngineHandle, String> {
-        let cache = config::cache_dir().ok_or("no application support folder for the snapshot cache")?;
         // `host_pull_frames`: the host's pull as last said (zero before `initialize`: no capture
         // pauses the new engine until the audio side says it).
         let options = Options { target_fill_frames: fill, host_pull_frames, ..Options::default() };
@@ -1567,6 +1595,7 @@ pub(crate) mod tests {
             machine_state: crate::state::MachineState::new(Arc::clone(hub)),
             preset: crate::preset::PresetField::new(Arc::clone(hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(hub)),
+            card_work: crate::card_work::CardWorkField::new(Arc::clone(hub)),
             settings: crate::settings::Global::default(),
         }
     }

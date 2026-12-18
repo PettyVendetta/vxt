@@ -170,6 +170,9 @@ pub(crate) fn run(
                 }
             }
         };
+        // The card's tables are checked against its disk files on the machine as the boot snapshot
+        // holds it: a restored state's tables hold the user's changes (see `card_tables::verify`).
+        let card_check = CardCheck::start(config, &hash, &snap, &m, report == RestoreReport::Restored);
         let mut peek = None;
         if report == RestoreReport::Restored {
             state::resume(&mut m, &config.options).map_err(anyhow::Error::msg)?;
@@ -219,6 +222,7 @@ pub(crate) fn run(
             snap: Arc::from(snap.as_path()),
             spare: &shared.state_buffer,
             preset_spare: &shared.preset_buffer,
+            card: card_check.finish(),
             threads: &shared.delta_threads,
             parked: &shared.parked_buffers,
         };
@@ -239,6 +243,70 @@ pub(crate) fn run(
     if let Err(e) = outcome {
         shared.set_status(Status::Failed(format!("{e:#}")));
     }
+}
+
+/// The check that a card's tables are where [`card_tables::verify`] expects them, on the machine as
+/// the boot snapshot holds it, and the card it gives the tables of.
+struct CardCheck {
+    /// The card whose tables a card read may copy, once settled: `None` for the V-Synth OS or a
+    /// check that failed.
+    model: Option<Model>,
+    /// The check's helper thread while it runs (see [`CardCheck::start`]); its answer replaces
+    /// `model`.
+    running: Option<JoinHandle<Option<Model>>>,
+}
+
+impl CardCheck {
+    /// A check settled at once.
+    const fn done(model: Option<Model>) -> Self {
+        Self { model, running: None }
+    }
+
+    /// Start the check for the card the engine runs. `m` is the boot machine unless `restored`: a
+    /// restored machine's tables hold the user's changes and its disk may too, so the boot snapshot
+    /// `snap` is loaded for the check, on a helper thread that runs while the worker warms up the
+    /// JIT, and [`finish`](Self::finish) waits for it.
+    fn start(config: &Config, hash: &str, snap: &Path, m: &Machine, restored: bool) -> Self {
+        let Some(model) = Model::from_card(config.card) else { return Self::done(None) };
+        if !restored {
+            return Self::done(crate::card_tables::verify(m, model).then_some(model));
+        }
+        let (hash, snap) = (hash.to_owned(), snap.to_path_buf());
+        std::thread::Builder::new()
+            .name("vxt-card-check".into())
+            .spawn(move || {
+                let _utility = crate::qos::set_utility();
+                let boot = cache::load_snapshot(&snap, &hash).ok()?;
+                crate::card_tables::verify(&boot, model).then_some(model)
+            })
+            .map_or(Self::done(None), |handle| Self { model: None, running: Some(handle) })
+    }
+
+    /// The card whose tables a card read may copy, once the check has ended.
+    fn finish(mut self) -> Option<Model> {
+        match self.running.take() {
+            Some(handle) => handle.join().ok().flatten(),
+            None => self.model,
+        }
+    }
+}
+
+/// A check dropped before [`CardCheck::finish`] (the worker left its start early: a failed resume
+/// or preparation, or a stop during the warm-up) waits for its thread, so no thread of the engine
+/// runs once the worker has ended, as `Hub::stop` promises the host.
+impl Drop for CardCheck {
+    fn drop(&mut self) {
+        if let Some(handle) = self.running.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Whether the internal disk and the PC card have been idle long enough for a card read: the gate as
+/// the flows' settling waits use it (see [`crate::flow`]), noted once per chunk.
+fn disk_quiet(gate: &mut crate::disk::QuietGate, m: &Machine) -> bool {
+    gate.observe(m);
+    gate.is_quiet(m) && (m.card().is_none() || gate.is_quiet_on(m, crate::disk::Backing::Card))
 }
 
 /// The look at where the V-Synth OS of a machine just restored from `config.restore` is (see
@@ -1077,6 +1145,8 @@ fn play(
     let mut compiles = CompileWatch::new(Instant::now());
     // State requests waiting for a pre-buffer, and whether a capture paused the machine.
     let mut captures = state::Captures::default();
+    // Watches the disks for card reads (see `disk_quiet`).
+    let mut disk_gate = crate::disk::QuietGate::new(m);
 
     let mut seen_underruns = shared.underrun_frames.load(Ordering::Relaxed);
     // External input kept queued in the machine: one chunk's frames plus a margin. Host input beyond
@@ -1091,6 +1161,7 @@ fn play(
     let mut disk = DiskWorker::new();
     // Flows through the OS's Disk screens: one at a time, never while a disk operation runs.
     let mut flows = FlowRunner::new();
+    flows.set_card_model(state.card);
     // `.p00` patches were written and their Program Change has not left the outbox yet.
     let mut patches_pending = false;
     let sleeper = crate::qos::IdleSleeper::new();
@@ -1198,12 +1269,21 @@ fn play(
             }
         }
         guard.park(m, card, shared, &flows);
+        // A card flow pushes straight into MIDI IN, so the card's own queue and idle refresh wait
+        // until it has ended (the hold is also made on the pass it ends, before the pump).
+        let card_flow = flows.is_card_flow();
+        flows.note_disk_gate(disk_gate);
         if (flow_running || !disk.is_busy())
             && guard.may_start(m, card, &flows)
             && let Some(done) = flows.poll(m)
         {
             if let Some(slot) = done.select {
                 card.midi_raw(m, synth_state::midi_select_patch(slot));
+            }
+            // A card flow wrote to the card past the readback: its temporary area is read again
+            // whatever the result, and its names too once it wrote table entries.
+            if done.card_flow {
+                card.card_flow_ended(m.cycles, done.card_written);
             }
             // Success or failure: a failed flow can leave samples in RAM.
             SynthSync::refresh_catalog(m, shared);
@@ -1213,6 +1293,9 @@ fn play(
                 results.push_back(done.result);
             }
             shared.flow_busy.store(flows.is_busy(), Ordering::Relaxed);
+        }
+        if card_flow || flows.is_card_flow() {
+            card.hold_for_flow(m.cycles);
         }
         card_slot.poll(m);
         card_slot.publish(&shared.card_status, &shared.card_results);
@@ -1227,12 +1310,14 @@ fn play(
         // A capture waits until the ring holds what its pause needs, and gives way at `floor`.
         let pull = shared.host_pull.load(Ordering::Relaxed);
         let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target, fill.margin());
+        let quiet = disk_quiet(&mut disk_gate, m);
         state::serve(
             m,
             &state,
             card_slot,
             flow_or_peek_busy(flows.is_busy(), peek.as_ref()),
             shared.midi_hung.load(Ordering::Acquire),
+            quiet,
             &mut captures,
             &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
             &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
@@ -1311,12 +1396,14 @@ fn play(
                 card_slot.poll(m);
                 card_slot.publish(&shared.card_status, &shared.card_results);
                 let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target, fill.margin());
+                let quiet = disk_quiet(&mut disk_gate, m);
                 state::serve(
                     m,
                     &state,
                     card_slot,
                     flow_or_peek_busy(flows.is_busy(), peek.as_ref()),
                     shared.midi_hung.load(Ordering::Acquire),
+                    quiet,
                     &mut captures,
                     &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
                     &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
@@ -1352,12 +1439,14 @@ fn play(
             card_slot.poll(m);
             card_slot.publish(&shared.card_status, &shared.card_results);
             let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target, fill.margin());
+            let quiet = disk_quiet(&mut disk_gate, m);
             state::serve(
                 m,
                 &state,
                 card_slot,
                 flow_or_peek_busy(flows.is_busy(), peek.as_ref()),
                 shared.midi_hung.load(Ordering::Acquire),
+                quiet,
                 &mut captures,
                 &mut |pause, boost| capture_ahead(&fill, ring.capacity - frames.slots(), pause, pull_for(shared, boost), boost),
                 &mut |start, boost| look.give_way(start, boost, midi, &pending, shared, ring.capacity - frames.slots()),
@@ -1511,6 +1600,11 @@ struct Readback {
     parser: SysexParser,
     image: CardImage,
     names: PatchNames,
+    /// Card flows ended so far (see [`CardSync::card_flow_ended`]).
+    flows_ended: u64,
+    /// The temporary area as received since the last card flow ended, while some of it has not
+    /// come back yet; once whole, `image` is marked settled (see [`CardImage::settle_flows`]).
+    after_flow: Option<CardImage>,
 }
 
 impl CardSync {
@@ -1520,6 +1614,8 @@ impl CardSync {
             parser: SysexParser::default(),
             image: CardImage::new(model),
             names: PatchNames::new(model),
+            flows_ended: 0,
+            after_flow: None,
         });
         // The V-Synth has no readback to wait for, so its host SysEx is paced at twice cable speed.
         let outbox = if Model::from_card(card).is_none() { SysexOutbox::vsynth() } else { SysexOutbox::default() };
@@ -1547,13 +1643,44 @@ impl CardSync {
     /// The file load has ended (its last message was sent, or it was cancelled). The card's stored
     /// names are read again, or on the V-Synth the catalog is, one second of machine time later.
     fn finish_file_load(&mut self, now: u64) {
-        if let Some(model) = self.readback.as_ref().map(|rb| rb.model) {
-            for req in card_sysex::name_requests(model) {
-                self.outbox.push(req);
-            }
-            self.names_until = now + NAMES_CYCLES;
-        } else {
+        if !self.read_names_again(now) {
             self.catalog_at = Some(now + CPU_HZ);
+        }
+    }
+
+    /// A card flow is sending to MIDI IN itself: nothing of the outbox goes out until the patch
+    /// has settled after the flow's last message (which covers the gap after a `DT1`), and the idle
+    /// refresh is pushed back. Called on every pass while the flow runs and on the pass it ends.
+    fn hold_for_flow(&mut self, now: u64) {
+        self.outbox.hold_until(now + PATCH_SETTLE_CYCLES);
+        self.refresh_at = self.refresh_at.max(now + CARD_REFRESH_CYCLES);
+    }
+
+    /// Queue the requests for the card's stored patch names, to be waited for as at start. Returns
+    /// `false` on the V-Synth, which has no readback.
+    fn read_names_again(&mut self, now: u64) -> bool {
+        let Some(model) = self.readback.as_ref().map(|rb| rb.model) else { return false };
+        for req in card_sysex::name_requests(model) {
+            self.outbox.push(req);
+        }
+        self.names_until = now + NAMES_CYCLES;
+        true
+    }
+
+    /// A card flow ([`crate::flow::FlowRequest::RestoreCard`]) ended: it pushed its `DT1`s and its program change
+    /// straight into MIDI IN, so the card image does not hold what it wrote. The temporary area is
+    /// asked for again (the restore's program change did not go through
+    /// [`CardSync::after_non_sysex`]), and the image is marked settled once all of it has come
+    /// back, so a reader can tell an image from before the flow. When the flow wrote table entries
+    /// (`wrote`), the stored names are read again too: the entries came with their own names.
+    fn card_flow_ended(&mut self, now: u64, wrote: bool) {
+        let Some(rb) = self.readback.as_mut() else { return };
+        rb.flows_ended += 1;
+        rb.after_flow = Some(CardImage::new(rb.model));
+        let model = rb.model;
+        self.request_dump(model);
+        if wrote {
+            self.read_names_again(now);
         }
     }
 
@@ -1636,6 +1763,14 @@ impl CardSync {
             for dt1 in rb.parser.push(&bytes) {
                 changed |= rb.image.apply(&dt1);
                 names_changed |= rb.names.apply(&dt1);
+                if let Some(fresh) = rb.after_flow.as_mut() {
+                    fresh.apply(&dt1);
+                }
+            }
+            if rb.after_flow.as_ref().is_some_and(CardImage::is_complete) {
+                rb.after_flow = None;
+                rb.image.settle_flows(rb.flows_ended);
+                changed = true;
             }
             if changed
                 && let Ok(mut slot) = shared.card_image.lock()
@@ -3534,6 +3669,98 @@ mod tests {
         assert!(!card.outbox.contains(&[0xF0, 0x41, 0xF7]));
         card.clear_controllers(&shared);
         assert!(card.keep.is_empty());
+    }
+
+    #[test]
+    fn a_card_flow_holds_the_outbox_and_the_idle_refresh() {
+        let mut card = CardSync::new(CardMode::Vc1);
+        let rq1 = card_sysex::rq1(Model::Vc1, 0, 64);
+        card.outbox.push(rq1.clone());
+        let mut now = 1_000_000;
+        card.refresh_at = now;
+        // Passes while the flow runs: nothing goes out, however long it takes.
+        for _ in 0..50 {
+            card.hold_for_flow(now);
+            assert_eq!(card.outbox.due(now), None, "a message went out during the flow");
+            assert!(card.refresh_at > now, "the idle refresh came due during the flow");
+            now += CPU_HZ / 100;
+        }
+        // The flow ended on the last pass: the first message waits out the settle time after it.
+        let last = now - CPU_HZ / 100;
+        assert_eq!(card.outbox.due(last + PATCH_SETTLE_CYCLES - 1), None);
+        assert_eq!(card.outbox.due(last + PATCH_SETTLE_CYCLES), Some(rq1));
+        assert!(PATCH_SETTLE_CYCLES >= card_sysex::SYSEX_GAP_CYCLES);
+    }
+
+    /// A card check dropped before it finished (the worker leaving its start early) waits for its
+    /// thread.
+    #[test]
+    fn a_dropped_card_check_joins_its_thread() {
+        let done = Arc::new(AtomicBool::new(false));
+        let check = {
+            let done = Arc::clone(&done);
+            CardCheck {
+                model: None,
+                running: Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(50));
+                    done.store(true, Ordering::Release);
+                    None
+                })),
+            }
+        };
+        drop(check);
+        assert!(done.load(Ordering::Acquire), "the drop returned before the check's thread ended");
+        let finished = CardCheck { model: None, running: Some(std::thread::spawn(|| Some(Model::Vc2))) };
+        assert_eq!(finished.finish(), Some(Model::Vc2));
+    }
+
+    /// The end of a card flow asks for the temporary area again (and the names, once it wrote
+    /// entries), and the image is marked settled only once every block has come back after it,
+    /// with a new generation even when no byte changed.
+    #[test]
+    fn a_card_flow_end_reads_the_card_again_and_settles_the_image() {
+        let shared = Shared::new(0, 4096);
+        let model = Model::Vc2;
+        let dump = card_sysex::dump_requests(model);
+        let mut card = CardSync::new(CardMode::Vc2);
+        card.card_flow_ended(1_000, false);
+        assert_eq!(card.outbox.len(), dump.len(), "a refused restore: the temporary area only");
+        assert!(dump.iter().all(|r| card.outbox.contains(r)));
+        card.card_flow_ended(2_000, true);
+        // The outbox keeps one of each request.
+        assert_eq!(card.outbox.len(), dump.len() + card_sysex::name_requests(model).len(), "and the names");
+        assert_eq!(card.names_until, 2_000 + NAMES_CYCLES);
+
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        let image = || shared.card_image.lock().expect("the image slot").clone().expect("an image");
+        let send = |m: &mut Machine, blocks: &[card_sysex::Block]| {
+            for b in blocks {
+                m.board.soc.sci_out.extend(card_sysex::dt1(model, model.address_of(b.offset), &vec![5; b.len]));
+            }
+        };
+        let (first, rest) = model.blocks().split_at(1);
+        // The image as the card's start dump left it: whole, and from before any flow.
+        let mut before = CardSync::new(CardMode::Vc2);
+        send(&mut m, model.blocks());
+        before.pump(&mut m, &shared);
+        assert!(image().is_complete());
+        assert_eq!(image().flows_settled(), 0);
+
+        // The same bytes after the flows: settled once all of them are back.
+        card.readback.as_mut().expect("a readback").image = image();
+        let generation = image().generation;
+        send(&mut m, first);
+        card.pump(&mut m, &shared);
+        assert_eq!(image().flows_settled(), 0, "part of the temporary area is not back yet");
+        assert_eq!(image().generation, generation, "nothing changed yet");
+        send(&mut m, rest);
+        card.pump(&mut m, &shared);
+        assert_eq!(image().flows_settled(), 2, "settled after the second flow");
+        assert!(image().generation > generation, "a new generation, though no byte changed");
+
+        let mut vsynth = CardSync::new(CardMode::VSynth);
+        vsynth.card_flow_ended(1_000, true);
+        assert!(vsynth.outbox.is_empty(), "the V-Synth has no card to read");
     }
 
     #[test]

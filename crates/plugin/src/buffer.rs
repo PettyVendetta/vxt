@@ -11,6 +11,9 @@ use nih_plug::prelude::*;
 use vxt_engine::{HostResampler, CONVERTER_CHUNK, ENGINE_RATE};
 
 use crate::hub::Hub;
+use crate::kind::Kind;
+use crate::Vxt;
+#[cfg(test)]
 use crate::VxtEmulator;
 
 /// Frames the converter pulls from the engine at a time (see `vxt_engine::HostResampler`), and a
@@ -257,7 +260,7 @@ pub(crate) fn pull_at_initialize(running: usize, pull: usize) -> Option<usize> {
     (running == 0).then_some(pull)
 }
 
-impl VxtEmulator {
+impl<K: Kind> Vxt<K> {
     /// Report `fill` as the latency: to the editor now, and to the host through `set`.
     pub(crate) fn report_latency(&mut self, fill: usize, set: impl FnOnce(u32)) {
         let samples = latency_samples(fill, self.sample_rate, self.resampler.as_ref());

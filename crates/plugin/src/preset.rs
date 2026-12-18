@@ -1566,9 +1566,9 @@ mod tests {
     fn a_card_switch_drops_a_pending_preset() {
         let hub = vsynth_hub();
         hub.arm_preset(preset_from_part(&part(7, 4, Vec::new())));
-        hub.work_started(hub.generation(), Start::Host);
+        hub.work_started(hub.generation(), CardMode::VSynth, Start::Host);
         assert!(hub.preset_pending(), "a host start keeps it");
-        hub.work_started(hub.generation(), Start::Card);
+        hub.work_started(hub.generation(), CardMode::Vc1, Start::Card);
         assert!(!hub.preset_pending());
         assert!(!hub.loading());
     }

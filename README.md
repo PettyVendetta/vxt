@@ -58,6 +58,24 @@ The LCD skin is the front panel, with the synth's own screen, for when you'd rat
 
 ![The LCD skin](docs/media/lcd-panel.png)
 
+## Audio input
+
+VC-2 patches and the V-Synth's ExtIn need audio coming in.
+
+The instrument, VXT Emulator, has a stereo sidechain input.
+
+The second plugin, VXT Emulator FX, starts on the VC-2. In most hosts it goes on the audio track whose sound it processes, and you play it from a MIDI track.
+
+The FX replaces the track's own sound, so use a send to keep the dry signal.
+
+Where to find the setting in each host:
+
+- **Ableton Live:** the instrument's sidechain is set in the device's routing. For the FX, route a MIDI track's output to the FX device.
+- **Logic Pro:** the instrument's sidechain is the Side Chain menu in the plug-in header. The FX is under AU MIDI-controlled Effects in a software instrument track's instrument slot; pick the audio track in its Side Chain menu.
+- **Bitwig:** the instrument's sidechain is in the device's inspector. The FX's notes come from a Note Receiver on the FX's track, set in the device's note input.
+- **Cubase:** activate the instrument's side-chain bus. Route MIDI to the FX.
+- **Reaper:** route a track to channels 3/4 of the instrument's track. Send MIDI to the FX track.
+
 ## Samples, presets and projects
 
 SETUP → SOUNDS loads your own samples, saves and loads presets and projects, and handles the PC card:
