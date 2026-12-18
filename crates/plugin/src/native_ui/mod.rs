@@ -1345,6 +1345,7 @@ pub(crate) mod tests {
             machine_state: crate::state::MachineState::new(std::sync::Arc::clone(&hub)),
             preset: crate::preset::PresetField::new(std::sync::Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(std::sync::Arc::clone(&hub)),
+            card_work: crate::card_work::CardWorkField::new(std::sync::Arc::clone(&hub)),
             settings: crate::settings::Global::default(),
         };
         let mut state = crate::editor::State::new(std::sync::Arc::clone(&hub), std::sync::Arc::new(params));

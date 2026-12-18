@@ -36,6 +36,7 @@ mod state;
 pub mod threads;
 mod update;
 mod work_copy;
+mod card_work;
 pub mod window_scale;
 
 use std::num::NonZeroU32;
@@ -215,6 +216,9 @@ pub struct VxtParams {
     /// empty for none). See `work_copy`.
     #[persist = "work-copy"]
     pub work_copy: work_copy::WorkCopyField,
+    /// One saved record per V-Card (VC-1, VC-2), as `name=base64` lines. See `card_work`.
+    #[persist = "card-work"]
+    pub card_work: card_work::CardWorkField,
     /// The global settings this instance started from, and where the user's changes to them go.
     /// Not part of the plugin state.
     pub settings: settings::Global,
@@ -278,6 +282,7 @@ impl VxtEmulator {
                 machine_state: state::MachineState::new(Arc::clone(&hub)),
                 preset: preset::PresetField::new(Arc::clone(&hub)),
                 work_copy: work_copy::WorkCopyField::new(Arc::clone(&hub)),
+                card_work: card_work::CardWorkField::new(Arc::clone(&hub)),
                 settings: global,
             }),
             hub,

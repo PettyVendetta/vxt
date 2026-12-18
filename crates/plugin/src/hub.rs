@@ -38,6 +38,7 @@ use vxt_engine::{
 use crate::config;
 use crate::state::Change;
 use crate::helpers::Helpers;
+use crate::card_work::CardWorkState;
 use crate::preset::PresetState;
 use crate::state::SavedState;
 use crate::work_copy::{SampleStore, WorkCopyState};
@@ -254,6 +255,8 @@ pub struct Hub {
     pub(crate) work: WorkCopyState,
     /// The preset: the selected patch and its edits, read after each change. See `preset`.
     pub(crate) preset: PresetState,
+    /// The saved record of each V-Card's user patches. See `card_work`.
+    pub(crate) card_work: CardWorkState,
     /// The engine's flow answers, and its disk answers, by sender (see [`Owner`]). Taken before
     /// the slot, never after it.
     flows: Mutex<Routed<FlowResult>>,
@@ -322,6 +325,7 @@ impl Hub {
             },
             work: WorkCopyState::default(),
             preset: PresetState::default(),
+            card_work: CardWorkState::default(),
             flows: Mutex::new(Routed::default()),
             disks: Mutex::new(Routed::default()),
             parked: AtomicBool::new(false),
@@ -1567,6 +1571,7 @@ pub(crate) mod tests {
             machine_state: crate::state::MachineState::new(Arc::clone(hub)),
             preset: crate::preset::PresetField::new(Arc::clone(hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(hub)),
+            card_work: crate::card_work::CardWorkField::new(Arc::clone(hub)),
             settings: crate::settings::Global::default(),
         }
     }

@@ -1757,6 +1757,7 @@ mod tests {
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
             preset: crate::preset::PresetField::new(Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
+            card_work: crate::card_work::CardWorkField::new(Arc::clone(&hub)),
             settings: crate::settings::Global::default(),
         };
         State::new(hub, Arc::new(params))
@@ -1891,6 +1892,7 @@ mod tests {
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
             preset: crate::preset::PresetField::new(Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
+            card_work: crate::card_work::CardWorkField::new(Arc::clone(&hub)),
             settings: crate::settings::Global::default(),
         });
         let inner = ReportsState(Arc::clone(&params.editor_state));
@@ -2180,6 +2182,7 @@ mod tests {
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
             preset: crate::preset::PresetField::new(Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
+            card_work: crate::card_work::CardWorkField::new(Arc::clone(&hub)),
             settings: crate::settings::Global::default(),
         };
         let s = State::new(hub, Arc::new(params));
