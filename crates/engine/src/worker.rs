@@ -247,23 +247,29 @@ pub(crate) fn run(
 
 /// The check that a card's tables are where [`card_tables::verify`] expects them, on the machine as
 /// the boot snapshot holds it, and the card it gives the tables of.
-enum CardCheck {
-    /// Settled: the card whose tables a card read may copy, or `None` for the V-Synth OS or a check
-    /// that failed.
-    Done(Option<Model>),
-    /// Running on a helper thread (see [`CardCheck::start`]).
-    Running(JoinHandle<Option<Model>>),
+struct CardCheck {
+    /// The card whose tables a card read may copy, once settled: `None` for the V-Synth OS or a
+    /// check that failed.
+    model: Option<Model>,
+    /// The check's helper thread while it runs (see [`CardCheck::start`]); its answer replaces
+    /// `model`.
+    running: Option<JoinHandle<Option<Model>>>,
 }
 
 impl CardCheck {
+    /// A check settled at once.
+    const fn done(model: Option<Model>) -> Self {
+        Self { model, running: None }
+    }
+
     /// Start the check for the card the engine runs. `m` is the boot machine unless `restored`: a
     /// restored machine's tables hold the user's changes and its disk may too, so the boot snapshot
     /// `snap` is loaded for the check, on a helper thread that runs while the worker warms up the
     /// JIT, and [`finish`](Self::finish) waits for it.
     fn start(config: &Config, hash: &str, snap: &Path, m: &Machine, restored: bool) -> Self {
-        let Some(model) = Model::from_card(config.card) else { return Self::Done(None) };
+        let Some(model) = Model::from_card(config.card) else { return Self::done(None) };
         if !restored {
-            return Self::Done(crate::card_tables::verify(m, model).then_some(model));
+            return Self::done(crate::card_tables::verify(m, model).then_some(model));
         }
         let (hash, snap) = (hash.to_owned(), snap.to_path_buf());
         std::thread::Builder::new()
@@ -273,14 +279,25 @@ impl CardCheck {
                 let boot = cache::load_snapshot(&snap, &hash).ok()?;
                 crate::card_tables::verify(&boot, model).then_some(model)
             })
-            .map_or(Self::Done(None), Self::Running)
+            .map_or(Self::done(None), |handle| Self { model: None, running: Some(handle) })
     }
 
     /// The card whose tables a card read may copy, once the check has ended.
-    fn finish(self) -> Option<Model> {
-        match self {
-            Self::Done(model) => model,
-            Self::Running(handle) => handle.join().ok().flatten(),
+    fn finish(mut self) -> Option<Model> {
+        match self.running.take() {
+            Some(handle) => handle.join().ok().flatten(),
+            None => self.model,
+        }
+    }
+}
+
+/// A check dropped before [`CardCheck::finish`] (the worker left its start early: a failed resume
+/// or preparation, or a stop during the warm-up) waits for its thread, so no thread of the engine
+/// runs once the worker has ended, as `Hub::stop` promises the host.
+impl Drop for CardCheck {
+    fn drop(&mut self) {
+        if let Some(handle) = self.running.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -3672,6 +3689,28 @@ mod tests {
         assert_eq!(card.outbox.due(last + PATCH_SETTLE_CYCLES - 1), None);
         assert_eq!(card.outbox.due(last + PATCH_SETTLE_CYCLES), Some(rq1));
         assert!(PATCH_SETTLE_CYCLES >= card_sysex::SYSEX_GAP_CYCLES);
+    }
+
+    /// A card check dropped before it finished (the worker leaving its start early) waits for its
+    /// thread.
+    #[test]
+    fn a_dropped_card_check_joins_its_thread() {
+        let done = Arc::new(AtomicBool::new(false));
+        let check = {
+            let done = Arc::clone(&done);
+            CardCheck {
+                model: None,
+                running: Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(50));
+                    done.store(true, Ordering::Release);
+                    None
+                })),
+            }
+        };
+        drop(check);
+        assert!(done.load(Ordering::Acquire), "the drop returned before the check's thread ended");
+        let finished = CardCheck { model: None, running: Some(std::thread::spawn(|| Some(Model::Vc2))) };
+        assert_eq!(finished.finish(), Some(Model::Vc2));
     }
 
     /// The end of a card flow asks for the temporary area again (and the names, once it wrote
