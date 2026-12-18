@@ -8,6 +8,20 @@ The VC-1 (D-50) and VC-2 (vocoder) cards that come with the XT OS work too.
 
 ## Download
 
+There are two ways to install: with the Zerosize Audio manager, or by hand from a release zip.
+
+### With the Zerosize Audio manager
+
+[Zerosize Audio](https://github.com/zerosize-audio/manager) is an app that installs and updates the zerosize-audio plugins, this one included. It runs on macOS (Apple silicon and Intel), Windows and Linux.
+
+1. Download the manager's zip for your system from its [latest release](https://github.com/zerosize-audio/manager/releases/latest) and unpack it.
+2. Start it. On macOS, move `Zerosize Audio.app` to Applications first. The app isn't notarized, so if macOS won't open it, click **Open Anyway** in System Settings > Privacy & Security. On Windows, if SmartScreen appears, click **More info** > **Run anyway**.
+3. Find **VXT Emulator** in the list and click install.
+
+The manager puts the plugins in your user plugin folders and installs new versions when you click update. To install for all users, change **INSTALL FOR** in its SETTINGS. You still need Roland's OS ZIP, see [Get the OS](#get-the-os).
+
+### By hand
+
 Grab the zip for your system from [Releases](../../releases):
 
 | System | File | Put the plugins in |
