@@ -172,6 +172,9 @@ impl PersistentField<'_, String> for MachineState {
         // again meanwhile (see `Hub::settle_empty_repeat`). A new load drops one waiting.
         let mut turn = self.hub.work.load_turn();
         *turn = None;
+        // A project without a `card-work` field brings no card records: those of the project
+        // before are dropped, before any engine start of this load decides a card's restore.
+        self.hub.card_work.settle_host_load(Instant::now());
         // Whatever the load starts, it is worth a capture without the wait an engine behind set.
         self.hub.saved.forget_behind();
         let decoded = decode_base64(&text);

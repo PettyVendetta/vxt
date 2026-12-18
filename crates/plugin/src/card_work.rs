@@ -43,6 +43,7 @@ use vxt_engine::{CardMode, CardRead, CardWork, RestoreReport, StateError};
 use crate::hub::{EngineView, Hub, Owner, Start};
 use crate::preset::PRESET_TIMEOUT;
 use crate::state::{BUSY_RETRY, FAILED_RETRY, decode_base64, encode_base64};
+use crate::work_copy::LOAD_FIELDS;
 
 /// The cards that keep a record: the card, the name of its line in the field text, and the model
 /// its record must be. The index into this table is the slot the store keeps the card's state in.
@@ -161,6 +162,9 @@ fn decode_record(value: &str, model: Model) -> Option<CardWork> {
 #[derive(Default)]
 pub struct CardWorkState {
     inner: Mutex<Inner>,
+    /// When the host last set the field, for the host load that follows (see
+    /// [`CardWorkState::settle_host_load`]).
+    set_at: Mutex<Option<Instant>>,
 }
 
 impl CardWorkState {
@@ -172,9 +176,23 @@ impl CardWorkState {
     }
 
     /// Replace everything with the store the host's text gives (see [`Inner::from_host`]). Empty
-    /// text clears every record and pin.
+    /// text clears every record and pin. Noted as set for the host load it belongs to.
     pub fn set_from_host(&self, text: &str) {
         *lock(&self.inner) = Inner::from_host(text);
+        *lock(&self.set_at) = Some(Instant::now());
+    }
+
+    /// A host load's `machine-state` is being set at `now`. The host sets a state's fields in key
+    /// order, in one call, so a project that has a `card-work` field set it just before (within
+    /// [`LOAD_FIELDS`]). When it did not, the project has none, and the store is cleared (records,
+    /// pins and lines it does not own): the records of the project before must not be restored
+    /// into this one. Called before the load starts its engine, so the restore decision of that
+    /// start sees the cleared store. The note is taken either way: each load is decided once.
+    pub(crate) fn settle_host_load(&self, now: Instant) {
+        let set = lock(&self.set_at).take();
+        if set.is_none_or(|at| now.saturating_duration_since(at) >= LOAD_FIELDS) {
+            *lock(&self.inner) = Inner::default();
+        }
     }
 
     /// The decoded record of `card`, if it has one. `None` for the V-Synth, which keeps none.
@@ -381,13 +399,15 @@ impl Hub {
             *phase = RestorePhase::Idle;
             return;
         }
-        // The decision pins the record, in the saved text too: a restore that fails, stops part
-        // way or never ends leaves it pinned in the project.
-        self.card_work.pin(card);
+        // The record as it is now: a host load since the start may have cleared it.
         let Some(record) = self.card_work.record(card) else {
             *phase = RestorePhase::Idle;
             return;
         };
+        // The decision pins the record, in the saved text too: a restore that fails, stops part
+        // way or never ends leaves it pinned in the project.
+        self.card_work.pin(card);
+        let record = CardWork { pinned: true, ..record };
         *phase = RestorePhase::Running { generation, card };
         drop(phase);
         if self.send_card_restore(generation, record).is_none() {
@@ -1213,6 +1233,53 @@ mod tests {
         hub.saved.note_change(Change::Edit);
         hub.tend_card_work(Instant::now() + SETTLE);
         assert_eq!(hub.restore_note_with(Some(RestoreReport::Restored)), None, "no record, no note");
+        hub.stop();
+    }
+
+    /// The host loads a state with `fields` set as it would set them: `card-work` (when given)
+    /// sorts before `machine-state`, so it comes first. The machine state differs from the running
+    /// one, so the engine restarts for the host.
+    fn host_load(hub: &Arc<Hub>, card_work: Option<&str>) {
+        if let Some(text) = card_work {
+            CardWorkField::new(Arc::clone(hub)).set(text.to_owned());
+        }
+        crate::state::MachineState::new(Arc::clone(hub)).set(encode_base64(&[7u8; 32]));
+    }
+
+    /// A host load of a project without a `card-work` field leaves no card records, pins or other
+    /// lines of the project before, and its engine start arms no restore.
+    #[test]
+    fn a_host_load_without_card_work_clears_the_records() {
+        let pinned = CardWork { pinned: true, ..vc2_work() };
+        let hub = project_hub(CardMode::Vc2, &format!("{}\nzz=1", line("vc2", &pinned)));
+        assert!(hub.card_restore_pending(), "the project before armed its restore");
+        // The project before was set longer ago than one load's fields take.
+        std::thread::sleep(LOAD_FIELDS);
+        let generation = hub.generation();
+        host_load(&hub, None);
+        assert!(hub.generation() > generation, "the load restarted the engine");
+        assert_eq!(hub.card_work.record(CardMode::Vc2), None);
+        assert_eq!(hub.card_work.text(), "", "the other lines go too");
+        assert!(!hub.card_work.is_pinned(CardMode::Vc2));
+        assert!(!hub.card_restore_pending(), "nothing to restore");
+        hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, RestoreReport::NotRequested));
+        assert!(sent(&hub).is_empty());
+        hub.stop();
+    }
+
+    /// The same load with a `card-work` field keeps the project's records, and its start arms the
+    /// restore of the running card's.
+    #[test]
+    fn a_host_load_with_card_work_keeps_it() {
+        let hub = project_hub(CardMode::Vc2, &line("vc2", &record(Model::Vc2, 1, 0x01)));
+        std::thread::sleep(LOAD_FIELDS);
+        let text = line("vc2", &vc2_work());
+        host_load(&hub, Some(&text));
+        assert_eq!(hub.card_work.record(CardMode::Vc2), Some(vc2_work()));
+        assert_eq!(hub.card_work.text(), text);
+        assert!(hub.card_restore_pending());
+        hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, RestoreReport::Fresh("another package".into())));
+        assert_eq!(sent(&hub), [CardWork { pinned: true, ..vc2_work() }]);
         hub.stop();
     }
 }
