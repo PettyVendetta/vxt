@@ -1191,8 +1191,9 @@ impl Hub {
         capture: impl FnOnce() -> Result<(Vec<u8>, StateTiming, Option<vxt_engine::PatchPart>), StateError>,
     ) -> Refresh {
         // The machine before the rebuild is decided, or before it finished, is no state to keep
-        // (see `keep_capture`): asked again, like a busy engine, once it is.
-        if self.rebuild_pending() || self.preset_pending() {
+        // (see `keep_capture`): asked again, like a busy engine, once it is. The same for a card
+        // before its restore has answered.
+        if self.rebuild_pending() || self.preset_pending() || self.card_restore_pending() {
             return Refresh::Busy;
         }
         match capture() {
@@ -1256,7 +1257,8 @@ impl Hub {
 
     /// Whether a capture (or a preset read) requested at the work copy's `epoch` from the engine of
     /// `generation` is still the one to keep: the same epoch and engine, not replaced by a reset,
-    /// no host load's start pending, and no rebuild pending. See [`Hub::keep_capture`].
+    /// no host load's start pending, no rebuild pending and no card restore pending (see
+    /// [`Hub::card_restore_pending`]). See [`Hub::keep_capture`].
     pub(crate) fn capture_current(&self, epoch: u64, generation: u64) -> bool {
         self.work.epoch() == epoch
             && self.generation() == generation
@@ -1264,6 +1266,7 @@ impl Hub {
             && !self.host_load_starting()
             && !self.rebuild_pending()
             && !self.preset_pending()
+            && !self.card_restore_pending()
     }
 
     /// Write the MIDI clock guard's lines the worker kept into perf.log, with their wall times

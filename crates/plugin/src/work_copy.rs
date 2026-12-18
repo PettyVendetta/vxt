@@ -817,7 +817,9 @@ impl Hub {
     /// `Hub::keep_capture`): the host's delta stays the saved one and the next start's, so a start
     /// after the engine went mid-rebuild, or a reopen, is fresh again and rebuilds. It ends with
     /// the decision, the rebuild's answer ([`Hub::finish_rebuild`]), a rebuild that could not be
-    /// sent, and any start but the host's (a card, a package, a reset).
+    /// sent, and any start that does not rebuild: a switch to a V-Card, a package, a reset. A
+    /// switch back to the V-Synth with a copy to rebuild starts it again (see
+    /// [`Hub::work_started`]).
     pub(crate) fn rebuild_pending(&self) -> bool {
         matches!(lock(&self.work.rebuild).phase, Phase::Loaded | Phase::Started(_) | Phase::Running { .. }) && self.work.pinned()
     }
