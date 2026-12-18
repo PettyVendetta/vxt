@@ -334,6 +334,8 @@ struct Ctx {
     /// [`FlowRequest::RestoreCard`] began writing the card's table (see
     /// [`FlowFinished::card_written`]).
     card_written: bool,
+    /// The worker's disk gate as of this poll (see [`FlowRunner::note_disk_gate`]).
+    disk_gate: Option<disk::QuietGate>,
     /// What to do instead of stopping when a step fails: the runner backs out to PATCH PLAY,
     /// removes the staged files, and runs the steps this gives (from the failure) in place of the
     /// rest. Taken once.
@@ -1480,10 +1482,13 @@ fn check_card_work(m: &Machine, work: &CardWork) -> Result<(), DiskError> {
 }
 
 /// Wait until the internal disk and the card have been idle for [`disk::QUIET_MS`], as the worker's
-/// card reads do (see [`disk::QuietGate`]), at most until `deadline`.
+/// card reads do (see [`disk::QuietGate`]), at most until `deadline`. The worker's own gate is used
+/// when the runner has it ([`FlowRunner::note_disk_gate`]), so the idle time before the restore
+/// counts; otherwise the gate the step carries, or a new one. Either way the gate looks at the
+/// disks now, so nothing is written while the OS is writing.
 fn card_quiet(deadline: u64, gate: Option<disk::QuietGate>) -> Step {
-    then(move |_, m, _| {
-        let mut gate = gate.unwrap_or_else(|| disk::QuietGate::new(m));
+    then(move |ctx, m, _| {
+        let mut gate = ctx.disk_gate.or(gate).unwrap_or_else(|| disk::QuietGate::new(m));
         gate.observe(m);
         if gate.is_quiet(m) && (m.card().is_none() || gate.is_quiet_on(m, Backing::Card)) {
             return Ok(Vec::new());
@@ -1908,6 +1913,9 @@ pub struct FlowRunner {
     /// The card whose tables passed [`card_tables::verify`] on the machine the engine started
     /// from; `None` for the V-Synth OS and for a check that failed.
     card: Option<Model>,
+    /// The worker's long-lived disk gate, as it last saw the disks (see
+    /// [`FlowRunner::note_disk_gate`]).
+    disk_gate: Option<disk::QuietGate>,
 }
 
 impl Default for FlowRunner {
@@ -1923,7 +1931,27 @@ const STEPS_PER_POLL: usize = 64;
 impl FlowRunner {
     #[must_use]
     pub fn new() -> Self {
-        Self { queue: VecDeque::new(), run: None, disk: DiskWorker::new(), screen: ScreenText::new(), trace: None, started: 0, card: None }
+        Self {
+            queue: VecDeque::new(),
+            run: None,
+            disk: DiskWorker::new(),
+            screen: ScreenText::new(),
+            trace: None,
+            started: 0,
+            card: None,
+            disk_gate: None,
+        }
+    }
+
+    /// The worker's disk gate, the one its card reads wait on, observed every chunk: a card
+    /// restore waits on it, so a disk that has long been idle adds nothing to the restore (a gate
+    /// of the flow's own would count the disk busy for [`disk::QUIET_MS`] from its start). Call
+    /// before each [`poll`](Self::poll).
+    pub fn note_disk_gate(&mut self, gate: disk::QuietGate) {
+        self.disk_gate = Some(gate);
+        if let Some(run) = self.run.as_mut() {
+            run.ctx.disk_gate = Some(gate);
+        }
     }
 
     /// Whether a [`FlowRequest::RestoreCard`] is running: the worker holds the card's own `SysEx` back
@@ -2043,6 +2071,7 @@ impl FlowRunner {
                 card: self.card,
                 card_restore: None,
                 card_written: false,
+                disk_gate: self.disk_gate,
                 recover: None,
             };
             let (steps, internal) = match job {

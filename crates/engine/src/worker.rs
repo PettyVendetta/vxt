@@ -1272,6 +1272,7 @@ fn play(
         // A card flow pushes straight into MIDI IN, so the card's own queue and idle refresh wait
         // until it has ended (the hold is also made on the pass it ends, before the pump).
         let card_flow = flows.is_card_flow();
+        flows.note_disk_gate(disk_gate);
         if (flow_running || !disk.is_busy())
             && guard.may_start(m, card, &flows)
             && let Some(done) = flows.poll(m)
