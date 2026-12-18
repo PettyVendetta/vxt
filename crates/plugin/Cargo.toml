@@ -12,7 +12,7 @@ publish = false
 # two packages that link the same native library in one resolution). Build it from this folder.
 [workspace]
 members = [".", "xtask"]
-exclude = ["vendor/baseview", "vendor/egui-baseview", "vendor/nih_plug_egui"]
+exclude = ["vendor/baseview", "vendor/egui-baseview", "vendor/nih_plug", "vendor/nih_plug_egui"]
 resolver = "3"
 
 [lib]
@@ -93,6 +93,10 @@ egui-baseview = { path = "vendor/egui-baseview" }
 # size per skin (see `editor::set_skin_mode`). Otherwise the same crate at the same nih-plug rev.
 [patch."https://github.com/robbert-vdh/nih-plug"]
 nih_plug_egui = { path = "vendor/nih_plug_egui" }
+# nih_plug with the wrappers' auxiliary bus loops bounded by the buses the host passed: a host that
+# passed fewer inputs than the layout's main + sidechain read past its bus array and crashed
+# (see vendor/nih_plug/README.md).
+nih_plug = { path = "vendor/nih_plug" }
 
 # This crate is its own workspace, so the root profile does not apply here. Whole-program LTO with
 # one codegen unit lets the JIT runtime, the machine and the engine inline across crates: about 9%
