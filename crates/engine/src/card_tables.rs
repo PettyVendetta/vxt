@@ -154,9 +154,14 @@ pub const fn sysex_patch_entry(model: Model, patch: usize) -> usize {
 
 /// Whether the boot machine `m` holds the card's table where this module expects it: the table must
 /// match the factory patch files on the machine's internal disk. On the VC-1 every entry equals its
-/// bytes in the set files. On the VC-2 the start of every entry equals the start of its `.p02` body,
-/// and entries whose bodies are equal are equal. Only valid on a machine whose patches are the
-/// factory ones, as at boot.
+/// bytes in the set files, and the selection and the edit buffer are where this module reads them:
+/// the selection is an entry of the table and the edit buffer holds that entry. On the VC-2 the
+/// start of every entry equals the start of its `.p02` body, and entries whose bodies are equal are
+/// equal.
+///
+/// Load-time only: valid on a machine whose patches are the factory ones and whose edit buffer
+/// holds the selected patch unchanged, as at boot. The engine checks its boot snapshot once at
+/// each start; a machine the user has played or edited may fail it.
 #[must_use]
 pub fn verify(m: &Machine, model: Model) -> bool {
     let Some(nand) = m.board.nand.as_ref() else { return false };
@@ -172,7 +177,8 @@ pub fn verify(m: &Machine, model: Model) -> bool {
 }
 
 fn verify_vc1(xt_ram: &[u8], volume: &fat16::Volume<'_>) -> bool {
-    (0..VC1_SETS).all(|set| {
+    vc1_selection_loaded(xt_ram)
+        && (0..VC1_SETS).all(|set| {
         let Ok(file) = volume.read(&format!("VC1_I{}.P10", set + 1)) else { return false };
         let Some(patches) = file.get(VC1_FILE_HEADER..VC1_FILE_HEADER + CARD_PATCHES * VC1_ENTRY_LEN) else {
             return false;
@@ -183,6 +189,16 @@ fn verify_vc1(xt_ram: &[u8], volume: &fat16::Volume<'_>) -> bool {
             .iter()
             .enumerate()
             .all(|(patch, bytes)| entry(xt_ram, Model::Vc1, set * CARD_PATCHES + patch) == Some(&bytes[..]))
+    })
+}
+
+/// Whether the VC-1's selection is an entry of its table and its edit buffer holds that entry's
+/// bytes, as at boot, when the card plays the patch it has selected: the places a card read takes
+/// the two from are checked as the table's place is.
+fn vc1_selection_loaded(xt_ram: &[u8]) -> bool {
+    selected(xt_ram, Model::Vc1).is_some_and(|sel| {
+        let index = usize::from(sel.set) * CARD_PATCHES + usize::from(sel.patch);
+        edit_buffer_sysex(xt_ram, Model::Vc1).is_some_and(|edit| entry(xt_ram, Model::Vc1, index) == Some(&edit[..]))
     })
 }
 
@@ -369,6 +385,27 @@ mod tests {
         assert_eq!(selected(&ram, Model::Vc1), None);
         assert_eq!(selected(&ram, Model::Vc2), None);
         assert_eq!(edit_buffer_sysex(&ram, Model::Vc2), None);
+    }
+
+    /// The VC-1 check of the selection and the edit buffer: the selection must be an entry, and
+    /// the edit buffer must hold it.
+    #[test]
+    fn vc1_selection_check() {
+        let mut ram = vec![0u8; table_range(Model::Vc1).end];
+        for (i, byte) in ram[table_range(Model::Vc1)].iter_mut().enumerate() {
+            *byte = (i / VC1_ENTRY_LEN % 128) as u8;
+        }
+        let select = |ram: &mut Vec<u8>, raw: u16| ram[VC1_SELECTED..VC1_SELECTED + 2].copy_from_slice(&raw.to_le_bytes());
+        let entry_65 = entry(&ram, Model::Vc1, 65).expect("entry").to_vec();
+        ram[VC1_EDIT_BUFFER..VC1_EDIT_BUFFER + VC1_ENTRY_LEN].copy_from_slice(&entry_65);
+        select(&mut ram, 66);
+        assert!(vc1_selection_loaded(&ram), "set I-2, patch 2, loaded");
+        select(&mut ram, 67);
+        assert!(!vc1_selection_loaded(&ram), "the edit buffer is another entry");
+        select(&mut ram, 0);
+        assert!(!vc1_selection_loaded(&ram), "no selection");
+        select(&mut ram, 513);
+        assert!(!vc1_selection_loaded(&ram), "past the table");
     }
 
     #[test]
