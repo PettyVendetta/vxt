@@ -40,9 +40,7 @@ use vxt_engine::disk::DiskError;
 #[cfg(not(test))]
 use vxt_engine::flow::FlowRequest;
 use vxt_engine::flow::{FlowReply, FlowResult};
-#[cfg(test)]
-use vxt_engine::CardImage;
-use vxt_engine::{CardMode, CardRead, CardWork, RestoreReport, StateError};
+use vxt_engine::{CardImage, CardMode, CardRead, CardWork, RestoreReport, StateError};
 
 use crate::hub::{EngineView, Hub, Owner, Start};
 use crate::preset::PRESET_TIMEOUT;
@@ -641,8 +639,8 @@ impl Hub {
     }
 
     /// `work`, with its edit buffer filled from the card's image when the read had none (the VC-2
-    /// has none to read): the image must be the card's own and complete, and its linear bytes
-    /// whole. Otherwise the edit buffer stays as the read had it.
+    /// has none to read): the image must be the card's own and complete (see [`linear_image`]).
+    /// Otherwise the edit buffer stays as the read had it.
     fn with_edit_buffer(&self, card: CardMode, mut work: CardWork) -> CardWork {
         if work.edit_buffer.is_some() {
             return work;
@@ -651,11 +649,21 @@ impl Hub {
         let image = lock(&self.card_read.image).clone();
         #[cfg(not(test))]
         let image = self.card_image(0);
-        work.edit_buffer = image
-            .filter(|image| image.card() == card && image.is_complete())
-            .and_then(|image| image.bytes_at(0, work.model.image_len()).map(<[u8]>::to_vec));
+        work.edit_buffer = image.filter(|image| image.card() == card).and_then(|image| linear_image(&image, work.model));
         work
     }
+}
+
+/// The card's temporary area as the record keeps its edit buffer: a linear image of
+/// [`Model::image_len`] bytes, each block's bytes from `image` and the bytes between blocks zero.
+/// The VC-2's blocks leave gaps that no `DT1` fills, so the image never holds those bytes; a restore
+/// sends the blocks only. `None` until every block has arrived.
+fn linear_image(image: &CardImage, model: Model) -> Option<Vec<u8>> {
+    let mut bytes = vec![0; model.image_len()];
+    for block in model.blocks() {
+        bytes[block.offset..block.offset + block.len].copy_from_slice(image.bytes_at(block.offset, block.len)?);
+    }
+    Some(bytes)
 }
 
 /// The `card-work` persisted field: the saved text of [`CardWorkState`].
@@ -1001,7 +1009,11 @@ mod tests {
         hub.saved.note_change(Change::Edit);
         hub.tend_card_work(Instant::now() + SETTLE);
         let kept = hub.card_work.record(CardMode::Vc2).expect("a record");
-        assert_eq!(kept.edit_buffer, Some(vec![0x66; model.image_len()]));
+        let mut want = vec![0; model.image_len()];
+        for block in model.blocks() {
+            want[block.offset..block.offset + block.len].fill(0x66);
+        }
+        assert_eq!(kept.edit_buffer, Some(want), "the blocks' bytes, the gaps between them zero");
 
         *lock(&hub.card_read.image) = Some(image(model, 0x77, 10));
         assert_eq!(hub.with_edit_buffer(CardMode::Vc2, record(model, 1, 0x55)).edit_buffer, None, "incomplete");
@@ -1009,6 +1021,24 @@ mod tests {
         assert_eq!(hub.with_edit_buffer(CardMode::Vc2, record(model, 1, 0x55)).edit_buffer, None, "another card's");
         *lock(&hub.card_read.image) = None;
         assert_eq!(hub.with_edit_buffer(CardMode::Vc2, record(model, 1, 0x55)).edit_buffer, None, "no image");
+    }
+
+    /// The VC-2's temporary area has gaps between its blocks, which no `DT1` fills: the edit buffer
+    /// taken from its image is every block's bytes, the gaps zero, as the card's dump fills it.
+    #[test]
+    fn edit_buffer_from_an_image_with_gaps_between_blocks() {
+        let hub = card_hub(CardMode::Vc2);
+        let model = Model::Vc2;
+        let mut image = CardImage::new(model);
+        let mut want = vec![0; model.image_len()];
+        for (block, fill) in model.blocks().iter().zip(0x10u8..) {
+            image.apply(&Dt1 { model, addr: model.address_of(block.offset), data: vec![fill; block.len] });
+            want[block.offset..block.offset + block.len].fill(fill);
+        }
+        assert!(image.is_complete());
+        *lock(&hub.card_read.image) = Some(image);
+        assert_eq!(hub.with_edit_buffer(CardMode::Vc2, record(model, 1, 0x55)).edit_buffer, Some(want));
+        hub.stop();
     }
 
     /// The card read's retry waits belong to the engine that answered: a failed read on one card
