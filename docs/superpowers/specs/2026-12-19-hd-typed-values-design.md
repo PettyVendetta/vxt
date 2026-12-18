@@ -2,64 +2,67 @@
 
 ## Intent
 
-A player should be able to set any number in the HD skin exactly by typing it, instead of dragging or
-scrolling until it lands. Double-click a control that shows a number, type, press Enter.
+A player should be able to set any value in the HD skin exactly by typing it, instead of dragging or
+scrolling until it lands. Double-click a value, type, press Enter.
+
+Editing must work the same way as in Bluebox (zerosize-audio/bluebox, `Cx::entry` and
+`table::parse`), which has the same UI. Where this document and Bluebox differ, Bluebox wins, except
+for the one addition marked below.
 
 ## Goals
 
-- Double-click opens typing on every HD control that shows a number or a note name:
-  - value rings (E1–E8 on HOME; OSC, FILTER, AMP, FX, MATRIX pages; the VC card pages), `kit::value_ring`
-    and `kit::value_ring_with`, including the card rings bound through `card::ring`;
-  - the amp envelope numbers, `page_amp::drag_value`;
+- Double-click opens typing on every HD control that shows a value:
+  - value rings (E1–E8 on HOME; OSC, FILTER, AMP, FX, MATRIX pages; the VC card pages), including
+    rings that show words or note names, `kit::value_ring` and `kit::value_ring_with`, and the card
+    rings bound through `card::ring`;
+  - the amp envelope numbers, `page_amp::drag_value` (`big_value`, `readout`);
   - the AMOUNT slider, `kit::amount_slider`;
-  - the BPM readouts in the main status line (`native_ui/mod.rs`) and the VC-2 status line;
-  - the VC-2 ALGO stepper, `card/vc2::status_stepper`;
+  - the status line's ZONE, BPM and OCT (`native_ui/mod.rs`), and the VC-2 status line's ALGO and BPM;
   - the patch number on HOME (001–512) and the wave number on OSC.
-- Alt-click (Option-click on macOS) resets to the default, as in Reaper. It replaces today's
-  double-click reset on rings, envelope numbers and AMOUNT.
+- Alt-click (Option-click on macOS) resets, as in Reaper and Bluebox. It replaces today's
+  double-click reset.
+  - A patch parameter returns to the value it has in the loaded patch: the state the editor adopted
+    when that patch (or card program) loaded.
+  - BPM returns to 120.0, AMOUNT to its default, OCT to +0. ZONE, ALGO, the patch number and the wave
+    number have no reset.
 
 ## Non-goals
 
 - The XT skin: panel knobs, VALUE dial and LCD keep working as they do.
-- Rings that show words (`Show::Words`, e.g. OFF/ON, wave names): no typing. A double-click does
-  nothing there; drag, scroll and Alt-click still work.
 - The sound browser's INTO box: it is already an egui number field you can type into.
 
-## Anti-goals
+## How it works (as in Bluebox)
 
-- Nothing may cover a neighbouring control: no pop-ups.
-- The HD look must not change while not typing.
-
-## Approaches
-
-- **Edit in place (chosen).** The value text turns into a text field at the same spot, in the same font,
-  with the current value selected. One shared helper serves every control.
-- Small pop-up field above the control. Uniform and a little simpler, but covers neighbours in dense
-  rows (MATRIX, amp envelope) and reads as an add-on. Not chosen.
-- egui's `DragValue` everywhere. Least code, but replaces the custom rings and their feel. Ruled out.
-
-## How it works (decided)
-
-- **Where the field sits.** Inside the ring on Large and Small rings; over the number written beside a
-  Mini ring on MATRIX; over the number itself for BPM, ALGO, patch and wave.
-- **What you type is what the control shows.** Signed values with or without `+`, 1-based numbers as
-  shown, note names (`C#2`), percent with or without `%`, BPM with one decimal. The raw value is never
-  shown.
-- **Reading the text.** Trim spaces and ignore case. A value whose shown text matches exactly wins.
-  Otherwise, if the text is a number, take the value whose shown number is nearest. Rings shown by a
-  function (`Show::Text`, e.g. `+1.2` or the VC-1 bias notes) follow the same rule.
-- **Range.** A number past either end sets that end.
-- **Finishing.** Enter or clicking away sets the value. Escape cancels. Text that matches nothing
-  leaves the value unchanged.
-- **While typing.** Drag and scroll on that control are off; the field takes the keys the way the
-  picker filter and patch search fields already do.
+- **The field.** A small framed text box centred on the value, at least 76 points wide and 30 tall, in
+  the mono font, on top of everything, with the value's text selected. One field is open at a time:
+  opening another closes the first.
+- **Enter** reads the text. If it picks a value, the value is set and the field closes. If it picks
+  nothing, the text turns red and the field stays open until the text changes.
+- **Escape, or a click elsewhere,** closes the field and leaves the value as it was.
+- **Reading the text.** Spaces are collapsed, case is ignored and a trailing `%` is dropped. Then:
+  1. text that reads exactly as one of the control's labels picks that value;
+  2. a number picks the value whose label is that number (`+5`, `-12`, `40`), else the value whose
+     label ends in it (`5` finds `WAVE 5`, `3` finds `Z03`); a number past the ends picks the nearest
+     such value;
+  3. otherwise text that begins exactly one label picks it (`tri` picks TRI); text that begins
+     several labels, or none, picks nothing.
+- **Addition for decimals (not in Bluebox, which has none).** Labels with a decimal point (BPM
+  `128.5`) compare as decimals in rule 2; Bluebox rounds the typed number to a whole one, which is
+  the same for whole-number labels.
+- **While typing,** drag and scroll on that control are off, and a double-click on a control whose
+  single click opens a list leaves the list closed.
 - **Writes.** A typed value goes out exactly as a drag to the same value would: same messages, same
   undo and RANDOM rules.
 
-## Left to the builder (my calls, open to correction)
+## Approaches
 
-- Alt-click on BPM resets to 120.0. ALGO, patch and wave have no default, so Alt-click does nothing on
-  them.
-- Note names are accepted as shown (sharps). Flats are not.
-- The field's exact styling (underline, cursor colour) follows the HD theme.
+- **Bluebox's field (chosen):** the same field and rules as Bluebox, for one way of editing across the
+  plugins.
+- An unframed field exactly the size of the value, closing on bad text and setting on click-away. This
+  was the first design here; it was dropped to match Bluebox.
+- egui's `DragValue` everywhere. Least code, but replaces the custom rings and their feel. Ruled out.
+
+## Left to the builder
+
+- The field's colours follow the HD theme (`theme`), with Bluebox's red for text that picks nothing.
 - No logging: the plugin's release builds log nothing.
