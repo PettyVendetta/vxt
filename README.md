@@ -16,8 +16,6 @@ Grab the zip for your system from [Releases](../../releases):
 | Windows, 64-bit | `VXT-Emulator-…-Windows.zip` | `C:\Program Files\Common Files\VST3` and `C:\Program Files\Common Files\CLAP` |
 | Linux, x86-64 | `VXT-Emulator-…-Linux.zip` | `~/.vst3` and `~/.clap` |
 
-You can also install the plugin from the [manager](https://github.com/zerosize-audio/manager).
-
 The macOS zip also has an Audio Unit (`VXT Emulator.component`) for Logic Pro and GarageBand.
 
 The macOS build isn't notarized. If your DAW refuses to load it, clear the download flag once:
@@ -52,13 +50,15 @@ VC-2 patches and the V-Synth's ExtIn need audio coming in.
 
 The instrument, VXT Emulator, has a stereo sidechain input.
 
-The second plugin, VXT Emulator FX, goes on an audio track and takes its audio from that track. You play it from MIDI. It starts on the VC-2.
+The second plugin, VXT Emulator FX, starts on the VC-2. In most hosts it goes on the audio track whose sound it processes, and you play it from a MIDI track.
+
+The FX replaces the track's own sound, so use a send to keep the dry signal.
 
 Where to find the setting in each host:
 
 - **Ableton Live:** the instrument's sidechain is set in the device's routing. For the FX, route a MIDI track's output to the FX device.
-- **Logic Pro:** the instrument's sidechain is the menu in the plug-in header. The FX is a MIDI-controlled effect.
-- **Bitwig:** the instrument's sidechain is in the device's inspector. The FX takes its notes from another track.
+- **Logic Pro:** the instrument's sidechain is the Side Chain menu in the plug-in header. The FX is under AU MIDI-controlled Effects in a software instrument track's instrument slot; pick the audio track in its Side Chain menu.
+- **Bitwig:** the instrument's sidechain is in the device's inspector. The FX's notes come from a Note Receiver on the FX's track, set in the device's note input.
 - **Cubase:** activate the instrument's side-chain bus. Route MIDI to the FX.
 - **Reaper:** route a track to channels 3/4 of the instrument's track. Send MIDI to the FX track.
 
