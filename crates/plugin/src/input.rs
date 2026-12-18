@@ -31,7 +31,8 @@ pub fn fill_input(
     let mut peak = 0.0f32;
     for (i, frame) in dest.iter_mut().enumerate() {
         let g = gain();
-        let mut sum = [0.0f32; 2];
+        // Starts at -0.0, the additive identity, so a main-only -0.0 sample stays -0.0.
+        let mut sum = [-0.0f32; 2];
         for (l, r) in [main, side].into_iter().flatten() {
             if let (Some(l), Some(r)) = (l.get(i), r.get(i)) {
                 sum[0] += l;
@@ -94,12 +95,44 @@ mod tests {
     fn a_sidechain_without_two_channels_is_ignored() {
         let mut main = [vec![0.1, 0.2], vec![0.3, 0.4]];
         let (expected, _) = run(Some(&mut main), None, 2, 1.0);
+        assert_eq!(expected, [[0.1, 0.3], [0.2, 0.4]]);
         let mut mono = [vec![0.7, 0.7]];
         let (dest, _) = run(Some(&mut main), Some(&mut mono), 2, 1.0);
         assert_eq!(dest, expected);
         let mut three = [vec![0.7, 0.7], vec![0.7, 0.7], vec![0.7, 0.7]];
         let (dest, _) = run(Some(&mut main), Some(&mut three), 2, 1.0);
         assert_eq!(dest, expected);
+    }
+
+    #[test]
+    fn main_only_negative_zero_stays_negative_zero() {
+        let mut main = [vec![-0.0], vec![-0.0]];
+        let (dest, _) = run(Some(&mut main), None, 1, 1.0);
+        assert_eq!(dest[0].map(f32::to_bits), [(-0.0f32).to_bits(); 2]);
+    }
+
+    #[test]
+    fn a_shorter_source_contributes_only_its_own_length() {
+        let mut main = [vec![0.5], vec![0.5]];
+        let mut side = [vec![0.25, 0.25, 0.25], vec![0.25, 0.25, 0.25]];
+        let (dest, _) = run(Some(&mut main), Some(&mut side), 3, 2.0);
+        assert_eq!(dest, [[1.5; 2], [0.5; 2], [0.5; 2]]);
+        let mut short = [vec![0.5], vec![0.5]];
+        let (dest, _) = run(Some(&mut short), None, 3, 2.0);
+        assert_eq!(dest, [[1.0; 2], [0.0; 2], [0.0; 2]]);
+    }
+
+    #[test]
+    fn gain_is_called_once_per_frame_when_sources_are_present() {
+        let mut main = [vec![0.1; 4], vec![0.1; 4]];
+        let mut dest = [[0.0; 2]; 4];
+        let mut calls = 0;
+        let main_refs: Vec<&mut [f32]> = main.iter_mut().map(|c| c.as_mut_slice()).collect();
+        fill_input(&mut dest, Some(&main_refs), None, || {
+            calls += 1;
+            1.0
+        });
+        assert_eq!(calls, dest.len());
     }
 
     #[test]
