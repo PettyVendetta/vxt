@@ -15,7 +15,7 @@ use machine::dsp::{CPU_HZ, SAMPLE_RATE};
 
 use crate::controllers::CONTROLLER_SETTLE_CYCLES;
 use crate::disk::DiskWorker;
-use crate::flow::{FlowReply, FlowRunner, Restored};
+use crate::flow::{FlowRunner, Restored};
 use crate::card_sysex::{self, CardImage, Model, PatchNames, SysexOutbox, SysexParser};
 use crate::cache;
 use crate::engine::{CardMode, Config, Options, PanelInput, Status};
@@ -1262,9 +1262,10 @@ fn play(
             if let Some(slot) = done.select {
                 card.midi_raw(m, synth_state::midi_select_patch(slot));
             }
-            // A restored card's table entries were written under the card's own names.
-            if matches!(done.result, Ok(FlowReply::CardRestored(_))) {
-                card.read_names_again(m.cycles);
+            // A card flow wrote to the card past the readback: its temporary area is read again
+            // whatever the result, and its names too once it wrote table entries.
+            if done.card_flow {
+                card.card_flow_ended(m.cycles, done.card_written);
             }
             // Success or failure: a failed flow can leave samples in RAM.
             SynthSync::refresh_catalog(m, shared);
@@ -1581,6 +1582,11 @@ struct Readback {
     parser: SysexParser,
     image: CardImage,
     names: PatchNames,
+    /// Card flows ended so far (see [`CardSync::card_flow_ended`]).
+    flows_ended: u64,
+    /// The temporary area as received since the last card flow ended, while some of it has not
+    /// come back yet; once whole, `image` is marked settled (see [`CardImage::settle_flows`]).
+    after_flow: Option<CardImage>,
 }
 
 impl CardSync {
@@ -1590,6 +1596,8 @@ impl CardSync {
             parser: SysexParser::default(),
             image: CardImage::new(model),
             names: PatchNames::new(model),
+            flows_ended: 0,
+            after_flow: None,
         });
         // The V-Synth has no readback to wait for, so its host SysEx is paced at twice cable speed.
         let outbox = if Model::from_card(card).is_none() { SysexOutbox::vsynth() } else { SysexOutbox::default() };
@@ -1639,6 +1647,23 @@ impl CardSync {
         }
         self.names_until = now + NAMES_CYCLES;
         true
+    }
+
+    /// A card flow ([`crate::flow::FlowRequest::RestoreCard`]) ended: it pushed its `DT1`s and its program change
+    /// straight into MIDI IN, so the card image does not hold what it wrote. The temporary area is
+    /// asked for again (the restore's program change did not go through
+    /// [`CardSync::after_non_sysex`]), and the image is marked settled once all of it has come
+    /// back, so a reader can tell an image from before the flow. When the flow wrote table entries
+    /// (`wrote`), the stored names are read again too: the entries came with their own names.
+    fn card_flow_ended(&mut self, now: u64, wrote: bool) {
+        let Some(rb) = self.readback.as_mut() else { return };
+        rb.flows_ended += 1;
+        rb.after_flow = Some(CardImage::new(rb.model));
+        let model = rb.model;
+        self.request_dump(model);
+        if wrote {
+            self.read_names_again(now);
+        }
     }
 
     /// Queue the controller CC assignments (see `controllers::setup_messages`) behind any `SysEx`
@@ -1720,6 +1745,14 @@ impl CardSync {
             for dt1 in rb.parser.push(&bytes) {
                 changed |= rb.image.apply(&dt1);
                 names_changed |= rb.names.apply(&dt1);
+                if let Some(fresh) = rb.after_flow.as_mut() {
+                    fresh.apply(&dt1);
+                }
+            }
+            if rb.after_flow.as_ref().is_some_and(CardImage::is_complete) {
+                rb.after_flow = None;
+                rb.image.settle_flows(rb.flows_ended);
+                changed = true;
             }
             if changed
                 && let Ok(mut slot) = shared.card_image.lock()
@@ -3639,6 +3672,55 @@ mod tests {
         assert_eq!(card.outbox.due(last + PATCH_SETTLE_CYCLES - 1), None);
         assert_eq!(card.outbox.due(last + PATCH_SETTLE_CYCLES), Some(rq1));
         assert!(PATCH_SETTLE_CYCLES >= card_sysex::SYSEX_GAP_CYCLES);
+    }
+
+    /// The end of a card flow asks for the temporary area again (and the names, once it wrote
+    /// entries), and the image is marked settled only once every block has come back after it,
+    /// with a new generation even when no byte changed.
+    #[test]
+    fn a_card_flow_end_reads_the_card_again_and_settles_the_image() {
+        let shared = Shared::new(0, 4096);
+        let model = Model::Vc2;
+        let dump = card_sysex::dump_requests(model);
+        let mut card = CardSync::new(CardMode::Vc2);
+        card.card_flow_ended(1_000, false);
+        assert_eq!(card.outbox.len(), dump.len(), "a refused restore: the temporary area only");
+        assert!(dump.iter().all(|r| card.outbox.contains(r)));
+        card.card_flow_ended(2_000, true);
+        // The outbox keeps one of each request.
+        assert_eq!(card.outbox.len(), dump.len() + card_sysex::name_requests(model).len(), "and the names");
+        assert_eq!(card.names_until, 2_000 + NAMES_CYCLES);
+
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        let image = || shared.card_image.lock().expect("the image slot").clone().expect("an image");
+        let send = |m: &mut Machine, blocks: &[card_sysex::Block]| {
+            for b in blocks {
+                m.board.soc.sci_out.extend(card_sysex::dt1(model, model.address_of(b.offset), &vec![5; b.len]));
+            }
+        };
+        let (first, rest) = model.blocks().split_at(1);
+        // The image as the card's start dump left it: whole, and from before any flow.
+        let mut before = CardSync::new(CardMode::Vc2);
+        send(&mut m, model.blocks());
+        before.pump(&mut m, &shared);
+        assert!(image().is_complete());
+        assert_eq!(image().flows_settled(), 0);
+
+        // The same bytes after the flows: settled once all of them are back.
+        card.readback.as_mut().expect("a readback").image = image();
+        let generation = image().generation;
+        send(&mut m, first);
+        card.pump(&mut m, &shared);
+        assert_eq!(image().flows_settled(), 0, "part of the temporary area is not back yet");
+        assert_eq!(image().generation, generation, "nothing changed yet");
+        send(&mut m, rest);
+        card.pump(&mut m, &shared);
+        assert_eq!(image().flows_settled(), 2, "settled after the second flow");
+        assert!(image().generation > generation, "a new generation, though no byte changed");
+
+        let mut vsynth = CardSync::new(CardMode::VSynth);
+        vsynth.card_flow_ended(1_000, true);
+        assert!(vsynth.outbox.is_empty(), "the V-Synth has no card to read");
     }
 
     #[test]

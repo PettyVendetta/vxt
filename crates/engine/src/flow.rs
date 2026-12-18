@@ -282,6 +282,13 @@ pub struct FlowFinished {
     /// The runner's own flow ([`FlowRunner::submit_leave_restored`]): its `result` is for nobody
     /// and is not published.
     pub internal: bool,
+    /// A [`FlowRequest::RestoreCard`]: it wrote to the card past the worker's readback, so the
+    /// worker reads the card's temporary area again, whatever the result.
+    pub card_flow: bool,
+    /// The card flow got as far as writing table entries (and may have gone on to select a patch
+    /// and send the edit buffer), even if it then failed: the card's stored names are read again
+    /// too.
+    pub card_written: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -324,6 +331,9 @@ struct Ctx {
     card: Option<Model>,
     /// [`FlowRequest::RestoreCard`]'s record and outcome so far.
     card_restore: Option<Box<CardRestoring>>,
+    /// [`FlowRequest::RestoreCard`] began writing the card's table (see
+    /// [`FlowFinished::card_written`]).
+    card_written: bool,
     /// What to do instead of stopping when a step fails: the runner backs out to PATCH PLAY,
     /// removes the staged files, and runs the steps this gives (from the failure) in place of the
     /// rest. Taken once.
@@ -1489,6 +1499,7 @@ fn card_quiet(deadline: u64, gate: Option<disk::QuietGate>) -> Step {
 /// select the saved patch.
 fn write_card_entries() -> Step {
     then(|ctx, m, _| {
+        ctx.card_written = true;
         let r = ctx.card_restore.as_mut().ok_or(DiskError::Internal)?;
         let model = r.work.model;
         for (index, body) in &r.work.entries {
@@ -2031,6 +2042,7 @@ impl FlowRunner {
                 restore: None,
                 card: self.card,
                 card_restore: None,
+                card_written: false,
                 recover: None,
             };
             let (steps, internal) = match job {
@@ -2113,7 +2125,14 @@ impl FlowRunner {
             None => run.ctx.reply.ok_or(DiskError::Internal),
         };
         let select = if result.is_ok() { run.ctx.select } else { None };
-        Some(FlowFinished { result, select, ignored_input: run.ignored, internal: run.internal })
+        Some(FlowFinished {
+            result,
+            select,
+            ignored_input: run.ignored,
+            internal: run.internal,
+            card_flow: run.card_flow,
+            card_written: run.ctx.card_written,
+        })
     }
 }
 

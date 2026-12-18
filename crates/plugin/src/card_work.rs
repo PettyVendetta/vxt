@@ -28,7 +28,10 @@
 //! sends `FlowRequest::RestoreCard`, which the engine runs under the load mute. Whatever the answer,
 //! the record stays pinned until a later read holds it, so a restore that did not finish never lets
 //! a fresh card's read replace the saved work. Until the restore has answered, no read is taken of
-//! the card. The editor's SETUP shows what happened ([`Hub::restore_note`]).
+//! the card. After it, the card is read without waiting for a change from the user; a card whose edit
+//! buffer comes from its image (the VC-2) is read once the engine has read the temporary area
+//! again, so no read with the fresh card's edit buffer is kept, and a restore that finished unpins
+//! at that read. The editor's SETUP shows what happened ([`Hub::restore_note`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -36,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use nih_plug::params::persist::PersistentField;
 use vxt_engine::card_sysex::Model;
+use vxt_engine::card_tables;
 use vxt_engine::disk::DiskError;
 use vxt_engine::flow::{FlowReply, FlowRequest, FlowResult};
 use vxt_engine::{CardImage, CardMode, CardRead, CardWork, RestoreReport, StateError};
@@ -307,6 +311,9 @@ pub(crate) struct CardReadState {
     /// read as soon as its change is due.
     last_busy: Mutex<Option<(u64, Instant)>>,
     last_failed: Mutex<Option<(u64, Instant)>>,
+    /// The generation of the engine whose card restore has answered, while that card's image may
+    /// still hold the temporary area from before the restore (see [`Hub::image_predates_restore`]).
+    restored: Mutex<Option<u64>>,
     /// The engine's answer to every read, instead of a ready engine (tests only).
     #[cfg(test)]
     pub(crate) stand_in: Mutex<Option<Result<Option<CardRead>, StateError>>>,
@@ -461,8 +468,9 @@ impl Hub {
     }
 
     /// The restore's answer: whatever it is, the record stays pinned until a later read holds it
-    /// (see [`Hub::tend_card_work`]), and the card is read at the next tick to find out. Notes what
-    /// happened.
+    /// (see [`Hub::tend_card_work`]), and the card is read to find out: at the next tick, or, for a
+    /// card whose edit buffer comes from its image, once the image holds the temporary area the
+    /// restore left (see [`Hub::image_predates_restore`]). Notes what happened.
     pub(crate) fn finish_card_restore(&self, result: FlowResult) {
         let (generation, card) = {
             let mut phase = lock(&self.card_restore.phase);
@@ -470,6 +478,9 @@ impl Hub {
             *phase = RestorePhase::Idle;
             (generation, card)
         };
+        // The restore wrote the temporary area past the card's image: until the dump after it has
+        // come back, the image's edit buffer is the fresh card's.
+        *lock(&self.card_read.restored) = Some(generation);
         self.card_read.confirm.store(true, Ordering::Relaxed);
         let name = card_name(card);
         let note = match result {
@@ -533,6 +544,15 @@ impl Hub {
         if self.rebuild_pending() || self.host_load_starting() || self.card_restore_pending() {
             return;
         }
+        // A card whose edit buffer comes from its image (the VC-2) is not read after its restore
+        // until the image holds the temporary area the restore left: a read before would find the
+        // record's edit buffer missing, keep the pin, and nothing would read the card again. The
+        // change stays due and the confirmation stays set, so the read follows the image.
+        if Model::from_card(card).is_some_and(|model| !card_tables::edit_buffer_in_ram(model))
+            && self.image_predates_restore(generation, self.current_image().as_ref())
+        {
+            return;
+        }
         // The refresh turn: a capture and a read never ask the engine at once.
         let _turn = self.saved.hold_turn();
         let taken = if due { self.saved.begin_card_read() } else { 0 };
@@ -543,7 +563,7 @@ impl Hub {
         };
         match answer {
             Ok(Some(read)) => {
-                let work = self.with_edit_buffer(card, read.work);
+                let work = self.with_edit_buffer(card, generation, read.work);
                 if self.engine_card() != Some(card) || !self.capture_current(epoch, generation) {
                     // Put back, so the read is due again; confirmed by the next read.
                     state.confirm.store(true, Ordering::Relaxed);
@@ -619,7 +639,7 @@ impl Hub {
         let Some((Ok(Some(read)), generation)) = self.ask_card(left) else {
             return;
         };
-        let work = self.with_edit_buffer(card, read.work);
+        let work = self.with_edit_buffer(card, generation, read.work);
         if self.engine_card() == Some(card) && self.capture_current(epoch, generation) {
             self.card_work.unpin_if_held(card, &work);
             let _ = self.card_work.keep(card, work);
@@ -638,19 +658,48 @@ impl Hub {
         Some((requester.request_card(timeout), generation))
     }
 
-    /// `work`, with its edit buffer filled from the card's image when the read had none (the VC-2
-    /// has none to read): the image must be the card's own and complete (see [`linear_image`]).
-    /// Otherwise the edit buffer stays as the read had it.
-    fn with_edit_buffer(&self, card: CardMode, mut work: CardWork) -> CardWork {
+    /// `work`, read from the engine of `generation`, with its edit buffer filled from the card's
+    /// image when the read had none (the VC-2 has none to read): the image must be the card's own,
+    /// complete (see [`linear_image`]) and not from before the card's restore (see
+    /// [`Hub::image_predates_restore`]). Otherwise the edit buffer stays as the read had it.
+    fn with_edit_buffer(&self, card: CardMode, generation: u64, mut work: CardWork) -> CardWork {
         if work.edit_buffer.is_some() {
             return work;
         }
-        #[cfg(test)]
-        let image = lock(&self.card_read.image).clone().or_else(|| self.card_image(0));
-        #[cfg(not(test))]
-        let image = self.card_image(0);
+        let image = self.current_image();
+        if self.image_predates_restore(generation, image.as_ref()) {
+            return work;
+        }
         work.edit_buffer = image.filter(|image| image.card() == card).and_then(|image| linear_image(&image, work.model));
         work
+    }
+
+    /// The running card's image of its temporary area (a test's stand-in when it set one).
+    fn current_image(&self) -> Option<CardImage> {
+        #[cfg(test)]
+        if let Some(image) = lock(&self.card_read.image).clone() {
+            return Some(image);
+        }
+        self.card_image(0)
+    }
+
+    /// Whether `image`, the image of the engine of `generation`, may still hold the card's
+    /// temporary area from before the card's restore. The restore writes the temporary area
+    /// straight into the card's MIDI IN, which the image does not see; the engine then asks for
+    /// the temporary area again and marks the image settled once it is back whole
+    /// ([`CardImage::flows_settled`]). An engine runs at most one restore (see
+    /// [`Hub::card_started`]), so any settled count will do; once the image has one, nothing is
+    /// waited for again on that engine.
+    fn image_predates_restore(&self, generation: u64, image: Option<&CardImage>) -> bool {
+        let mut restored = lock(&self.card_read.restored);
+        if *restored != Some(generation) {
+            return false;
+        }
+        if image.is_some_and(|image| image.flows_settled() > 0) {
+            *restored = None;
+            return false;
+        }
+        true
     }
 }
 
@@ -1016,11 +1065,11 @@ mod tests {
         assert_eq!(kept.edit_buffer, Some(want), "the blocks' bytes, the gaps between them zero");
 
         *lock(&hub.card_read.image) = Some(image(model, 0x77, 10));
-        assert_eq!(hub.with_edit_buffer(CardMode::Vc2, record(model, 1, 0x55)).edit_buffer, None, "incomplete");
+        assert_eq!(hub.with_edit_buffer(CardMode::Vc2, hub.generation(), record(model, 1, 0x55)).edit_buffer, None, "incomplete");
         *lock(&hub.card_read.image) = Some(image(Model::Vc1, 0x77, Model::Vc1.image_len()));
-        assert_eq!(hub.with_edit_buffer(CardMode::Vc2, record(model, 1, 0x55)).edit_buffer, None, "another card's");
+        assert_eq!(hub.with_edit_buffer(CardMode::Vc2, hub.generation(), record(model, 1, 0x55)).edit_buffer, None, "another card's");
         *lock(&hub.card_read.image) = None;
-        assert_eq!(hub.with_edit_buffer(CardMode::Vc2, record(model, 1, 0x55)).edit_buffer, None, "no image");
+        assert_eq!(hub.with_edit_buffer(CardMode::Vc2, hub.generation(), record(model, 1, 0x55)).edit_buffer, None, "no image");
     }
 
     /// The VC-2's temporary area has gaps between its blocks, which no `DT1` fills: the edit buffer
@@ -1037,7 +1086,7 @@ mod tests {
         }
         assert!(image.is_complete());
         *lock(&hub.card_read.image) = Some(image);
-        assert_eq!(hub.with_edit_buffer(CardMode::Vc2, record(model, 1, 0x55)).edit_buffer, Some(want));
+        assert_eq!(hub.with_edit_buffer(CardMode::Vc2, hub.generation(), record(model, 1, 0x55)).edit_buffer, Some(want));
         hub.stop();
     }
 
@@ -1126,6 +1175,14 @@ mod tests {
         Ok(FlowReply::CardRestored(CardRestore { entries, selected: true, edit_buffer: true }))
     }
 
+    /// The card's image as the engine has it once the temporary area came back after the
+    /// restore.
+    fn image_read_again(hub: &Hub, model: Model) {
+        let mut image = image(model, 0x5A, model.image_len());
+        image.settle_flows(1);
+        *lock(&hub.card_read.image) = Some(image);
+    }
+
     /// The VC-2's saved work: one changed patch.
     fn vc2_work() -> CardWork {
         record(Model::Vc2, 4, 0x21)
@@ -1163,13 +1220,15 @@ mod tests {
             Some("Restored the saved VC-2 patches: 1 changed patch.")
         );
         assert!(hub.card_work.is_pinned(CardMode::Vc2), "pinned until a read holds the record");
+        image_read_again(&hub, Model::Vc2);
         let mut machine = saved.clone();
         machine.entries.push((9, vec![0x10; entry_len(Model::Vc2)]));
         answer(&hub, card_read(machine.clone()));
         hub.tend_card_work(Instant::now());
         assert_eq!(asked(&hub), 1, "the answer has the restored card read at the next tick");
         assert!(!hub.card_work.is_pinned(CardMode::Vc2), "the machine holds the record");
-        assert_eq!(hub.card_work.record(CardMode::Vc2), Some(machine), "and the read is kept");
+        let kept = hub.card_work.record(CardMode::Vc2).expect("a record");
+        assert_eq!(kept.entries, machine.entries, "and the read is kept");
         hub.stop();
 
         for (to, what) in [(CardMode::Vc1, "a card with no record"), (CardMode::VSynth, "the V-Synth")] {
@@ -1179,6 +1238,49 @@ mod tests {
             assert!(!hub.card_restore_pending(), "{what}");
             hub.stop();
         }
+    }
+
+    /// A VC-2 restored by a switch back unpins its record with no change from the user: the card
+    /// is not read until its image holds the temporary area the restore left (the dump after the
+    /// restore has come back whole), so no read with the fresh card's edit buffer is kept, and the
+    /// read then holds the record.
+    #[test]
+    fn a_vc2_switch_back_unpins_once_the_image_is_read_again() {
+        let model = Model::Vc2;
+        let settled_image = |fill| {
+            let mut image = image(model, fill, model.image_len());
+            image.settle_flows(1);
+            image
+        };
+        let buffer = linear_image(&settled_image(0x66), model).expect("a whole image");
+        let saved = CardWork { edit_buffer: Some(buffer.clone()), ..vc2_work() };
+        let hub = project_hub(CardMode::VSynth, &line("vc2", &saved));
+        hub.set_card(CardMode::Vc2);
+        hub.tend_card_restore_from(ready(&hub, CardMode::Vc2, RestoreReport::NotRequested));
+        assert_eq!(sent(&hub).len(), 1, "restored");
+        // The fresh card's image, from before the restore, and the restored table.
+        *lock(&hub.card_read.image) = Some(image(model, 0x11, model.image_len()));
+        let mut machine = CardWork { edit_buffer: None, ..saved.clone() };
+        machine.entries.push((9, vec![0x10; entry_len(model)]));
+        answer(&hub, card_read(machine.clone()));
+        answered(&hub, restored(1));
+
+        hub.tend_card_work(Instant::now());
+        hub.tend_card_work(Instant::now() + SETTLE);
+        assert_eq!(asked(&hub), 0, "not read while the image is from before the restore");
+        assert_eq!(hub.with_edit_buffer(CardMode::Vc2, hub.generation(), machine.clone()).edit_buffer, None, "nor is its edit buffer taken");
+        assert!(hub.card_work.is_pinned(CardMode::Vc2));
+
+        *lock(&hub.card_read.image) = Some(settled_image(0x66));
+        hub.tend_card_work(Instant::now());
+        assert_eq!(asked(&hub), 1, "read once the image is read again");
+        assert!(!hub.card_work.is_pinned(CardMode::Vc2), "the read holds the record");
+        let kept = CardWork { edit_buffer: Some(buffer), ..machine };
+        assert_eq!(hub.card_work.record(CardMode::Vc2), Some(kept), "and is kept");
+        hub.tend_card_work(Instant::now());
+        hub.tend_card_work(Instant::now());
+        assert_eq!(asked(&hub), 2, "confirmed once, then no more reads");
+        hub.stop();
     }
 
     /// A start for the host that did not use its delta (it did not restore, or there was none)
@@ -1250,6 +1352,7 @@ mod tests {
             hub.restore_note_with(Some(RestoreReport::NotRequested)).is_some_and(|n| n.ends_with("; they are kept.")),
             "a note says the restore did not finish"
         );
+        image_read_again(&hub, Model::Vc2);
         hub.saved.note_change(Change::Edit);
         hub.tend_card_work(Instant::now() + SETTLE);
         assert_eq!(asked(&hub), 1, "read after the answer");
@@ -1725,8 +1828,8 @@ mod firmware {
         std::thread::sleep(Duration::from_secs(2));
         assert_eq!(fw.names(model, &patches), names, "RQ1 names after the switch back");
         assert_eq!(fw.temp_area(model), temp, "the temporary area after the switch back");
-        // A read of the restored card holds the record, and the pin goes.
-        fw.hub.saved.note_change(crate::state::Change::Edit);
+        // A read of the restored card holds the record, and the pin goes, with no change from the
+        // user: the read waits for the card's temporary area to come back after the restore.
         let back = fw.record_when(CardMode::Vc2, Duration::from_mins(1), |r| !r.pinned);
         assert_eq!(indices(&back), want);
         assert!(!fw.hub.card_work.is_pinned(CardMode::Vc2));

@@ -214,6 +214,13 @@ fn verify_vc2(xt_ram: &[u8], volume: &fat16::Volume<'_>) -> bool {
     true
 }
 
+/// Whether the card keeps its edit buffer at a fixed place in RAM, so that a card read holds it
+/// (see [`edit_buffer_sysex`]): the VC-1 does, the VC-2 does not.
+#[must_use]
+pub const fn edit_buffer_in_ram(model: Model) -> bool {
+    matches!(model, Model::Vc1)
+}
+
 /// The card's temporary area in its `SysEx` linear layout (as [`crate::CardImage`] holds it), read
 /// from RAM: 448 bytes on the VC-1. `None` on the VC-2, which keeps no such copy at a fixed place.
 #[must_use]
