@@ -19,6 +19,7 @@ mod controller;
 mod gain;
 mod helpers;
 mod hub;
+mod kind;
 mod midi;
 mod mute;
 pub mod panels;
@@ -39,7 +40,7 @@ mod work_copy;
 mod card_work;
 pub mod window_scale;
 
-use std::num::NonZeroU32;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -49,6 +50,7 @@ use vxt_engine::controllers::Controller;
 use vxt_engine::{AudioPort, CardMode, HostResampler, InputResampler, ENGINE_RATE};
 
 use crate::hub::Hub;
+use crate::kind::{Effect, Instrument, Kind};
 use crate::mute::OutputMute;
 use crate::skin::layout::SkinMode;
 
@@ -114,9 +116,11 @@ pub fn pin_persisted_editor_size(params: &VxtParams) {
 /// tempo.
 const FREE_RUN_CLOCK: bool = true;
 
-/// The plugin. The engine runs in a [`Hub`] shared with the editor; it is started in `initialize`
+/// The plugin, as the instrument ([`VxtEmulator`]) or the audio effect ([`VxtEmulatorFx`]), which differ
+/// only in what `K` says (see [`kind`]). The engine runs in a [`Hub`] shared with the editor; it is started in `initialize`
 /// and stopped when the plugin is dropped.
-pub struct VxtEmulator {
+pub struct Vxt<K: Kind> {
+    kind: PhantomData<K>,
     params: Arc<VxtParams>,
     hub: Arc<Hub>,
     /// The live engine port. Owned by the audio thread; replaced through the hub's handoff.
@@ -240,13 +244,13 @@ fn quiet_logging() {
 
 /// A new instance starts from the global settings (see `settings`); a project the host restores
 /// then overrides them with its own.
-impl Default for VxtEmulator {
+impl<K: Kind> Default for Vxt<K> {
     fn default() -> Self {
         Self::with_settings(settings::Global::load(settings::global_dir()))
     }
 }
 
-impl VxtEmulator {
+impl<K: Kind> Vxt<K> {
     /// A new instance whose persisted settings start from `global`'s.
     #[allow(clippy::cast_possible_truncation, reason = "the engine rate, 44.1 kHz, is exact in f32")]
     fn with_settings(global: settings::Global) -> Self {
@@ -254,7 +258,8 @@ impl VxtEmulator {
         let start = *global.start();
         INSTANCES.fetch_add(1, Ordering::AcqRel);
         let hub = Arc::new(Hub::new());
-        Self {
+        hub.prefer_card(K::START_CARD);
+        let plugin = Self {
             params: Arc::new(VxtParams {
                 input_gain: gain::input_param(),
                 output_gain: gain::output_param(),
@@ -285,6 +290,7 @@ impl VxtEmulator {
                 card_work: card_work::CardWorkField::new(Arc::clone(&hub)),
                 settings: global,
             }),
+            kind: PhantomData,
             hub,
             audio: None,
             relay: midi::Relay::new(),
@@ -306,7 +312,15 @@ impl VxtEmulator {
             max_block: 0,
             block_since_init: false,
             mute: OutputMute::new(ENGINE_RATE as f32),
+        };
+        // Written to the field's text directly: `set` would also reset the hub's load turn. A saved
+        // project's `card` replaces it, and a project saved from the effect then stores its card.
+        if K::START_CARD != CardMode::VSynth {
+            if let Ok(mut text) = plugin.params.card.lock() {
+                K::START_CARD.name().clone_into(&mut text);
+            }
         }
+        plugin
     }
 
     /// A new engine port is switched in here, between blocks. This never waits: if the hub is
@@ -357,17 +371,23 @@ impl VxtEmulator {
         i
     }
 
+    /// The V-Card to start on: the `card` field's when it names one, else the kind's. An empty field
+    /// is checked first because `CardMode::from_name` reads empty text as the V-Synth.
+    fn start_card(&self) -> CardMode {
+        self.params
+            .card
+            .lock()
+            .ok()
+            .filter(|name| !name.trim().is_empty())
+            .and_then(|name| CardMode::from_name(&name))
+            .unwrap_or(K::START_CARD)
+    }
+
     /// The package path from the persisted state, or the environment or config file.
     fn start_engine(&self) {
         let skin = persisted_skin(&self.params);
         self.hub.set_hd_wanted(skin == SkinMode::Hd);
-        let card = self
-            .params
-            .card
-            .lock()
-            .ok()
-            .and_then(|name| CardMode::from_name(&name))
-            .unwrap_or_default();
+        let card = self.start_card();
         let persisted = self.params.package_path.lock().map(|p| p.clone()).unwrap_or_default();
         match config::resolve_package(&persisted) {
             Some(package) => self.hub.ensure_package_and_card(&package, card),
@@ -387,7 +407,7 @@ static INSTANCES: AtomicUsize = AtomicUsize::new(0);
 /// Joins every thread the instance started (see `helpers` and `Hub::stop`) before it returns, and
 /// the process-wide ones with the last instance: the host may unload the library right after, and a
 /// thread left running would then crash it.
-impl Drop for VxtEmulator {
+impl<K: Kind> Drop for Vxt<K> {
     fn drop(&mut self) {
         self.hub.stop();
         if INSTANCES.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -396,7 +416,7 @@ impl Drop for VxtEmulator {
     }
 }
 
-impl VxtEmulator {
+impl<K: Kind> Vxt<K> {
     /// One `process()` call for perf.log: its phases are `[exchange, midi]` (from `t0`), the rest of
     /// it is the render. Profiling builds only.
     #[cfg(feature = "profiling")]
@@ -417,25 +437,14 @@ impl VxtEmulator {
     }
 }
 
-impl Plugin for VxtEmulator {
-    const NAME: &'static str = "VXT Emulator";
+impl<K: Kind> Plugin for Vxt<K> {
+    const NAME: &'static str = K::NAME;
     const VENDOR: &'static str = "VXT Emulator contributors";
     const URL: &'static str = "";
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
-    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
-        AudioIOLayout {
-            main_input_channels: NonZeroU32::new(2),
-            main_output_channels: NonZeroU32::new(2),
-            ..AudioIOLayout::const_default()
-        },
-        AudioIOLayout {
-            main_input_channels: None,
-            main_output_channels: NonZeroU32::new(2),
-            ..AudioIOLayout::const_default()
-        },
-    ];
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = K::AUDIO_IO_LAYOUTS;
 
     const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
 
@@ -699,22 +708,26 @@ impl Plugin for VxtEmulator {
     }
 }
 
-impl ClapPlugin for VxtEmulator {
-    const CLAP_ID: &'static str = "dev.vxt.emulator";
+impl<K: Kind> ClapPlugin for Vxt<K> {
+    const CLAP_ID: &'static str = K::CLAP_ID;
     const CLAP_DESCRIPTION: Option<&'static str> =
         Some("Runs the user's own V-Synth XT OS package in an emulator. No Roland firmware or data is included.");
     const CLAP_MANUAL_URL: Option<&'static str> = None;
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
-    const CLAP_FEATURES: &'static [ClapFeature] =
-        &[ClapFeature::Instrument, ClapFeature::Synthesizer, ClapFeature::Stereo];
+    const CLAP_FEATURES: &'static [ClapFeature] = K::CLAP_FEATURES;
 }
 
-impl Vst3Plugin for VxtEmulator {
-    const VST3_CLASS_ID: [u8; 16] = *b"VXTEmulatorXT001";
-    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[Vst3SubCategory::Instrument, Vst3SubCategory::Synth];
+impl<K: Kind> Vst3Plugin for Vxt<K> {
+    const VST3_CLASS_ID: [u8; 16] = K::VST3_CLASS_ID;
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = K::VST3_SUBCATEGORIES;
 }
 
-nih_export_clap!(VxtEmulator);
+/// The instrument.
+pub type VxtEmulator = Vxt<Instrument>;
+/// The audio effect: the same emulator on an audio track, starting on the VC-2.
+pub type VxtEmulatorFx = Vxt<Effect>;
+
+nih_export_clap!(VxtEmulator, VxtEmulatorFx);
 /// The VST3 entry points. vst3-sys's `vtable!` macro, which `nih_export_vst3!` expands, ends an expression
 /// with a semicolon. A lint attribute on the macro call itself is ignored, so the module carries it. Rust
 /// 1.97 reports it under the first lint, later versions under the second, which 1.97 does not know.
@@ -725,8 +738,8 @@ nih_export_clap!(VxtEmulator);
     reason = "the trailing semicolon is in vst3-sys's vtable! macro, not in this crate"
 )]
 mod vst3_entry {
-    use super::VxtEmulator;
-    nih_plug::nih_export_vst3!(VxtEmulator);
+    use super::{VxtEmulator, VxtEmulatorFx};
+    nih_plug::nih_export_vst3!(VxtEmulator, VxtEmulatorFx);
 }
 #[cfg(target_os = "macos")]
 clap_wrapper::export_auv2!();
@@ -865,6 +878,27 @@ mod tests {
         assert!(took < crate::hub::tests::STOP_BOUND, "the drop took {took:?}");
         #[cfg(feature = "profiling")]
         let _ = std::fs::remove_file(log);
+    }
+
+    /// A fresh instance of each kind starts on its own card, and a saved card wins.
+    #[test]
+    fn a_fresh_fx_instance_starts_on_the_vc2() {
+        let dir = settings::tests::TempDir::new("fx-start");
+        let fx = VxtEmulatorFx::with_settings(settings::Global::load(Some(dir.0.clone())));
+        assert_eq!(fx.start_card(), CardMode::Vc2);
+        assert_eq!(fx.params.card.lock().expect("not poisoned").as_str(), "vc2");
+        assert_eq!(fx.hub.card(), CardMode::Vc2);
+        let inst = VxtEmulator::with_settings(settings::Global::load(Some(dir.0.clone())));
+        assert_eq!(inst.start_card(), CardMode::VSynth);
+        assert_eq!(inst.params.card.lock().expect("not poisoned").as_str(), "");
+    }
+
+    #[test]
+    fn a_saved_card_wins_over_the_fx_start_card() {
+        let dir = settings::tests::TempDir::new("fx-saved");
+        let fx = VxtEmulatorFx::with_settings(settings::Global::load(Some(dir.0.clone())));
+        fx.params.card.set("vsynth".to_owned()); // as a host load does
+        assert_eq!(fx.start_card(), CardMode::VSynth);
     }
 
     const GLOBALS: &str =
