@@ -110,6 +110,15 @@ fn au_info_plist(version: &str, packed: u32) -> String {
          \t\t\t<key>type</key>\n\t\t\t<string>aumu</string>\n\
          \t\t\t<key>version</key>\n\t\t\t<integer>{packed}</integer>\n\
          \t\t\t<key>tags</key>\n\t\t\t<array>\n\t\t\t\t<string>Synthesizer</string>\n\t\t\t</array>\n\
+         \t\t</dict>\n\t\t<dict>\n\
+         \t\t\t<key>description</key>\n\t\t\t<string>{NAME} FX</string>\n\
+         \t\t\t<key>factoryFunction</key>\n\t\t\t<string>GetPluginFactoryAUV2_1</string>\n\
+         \t\t\t<key>manufacturer</key>\n\t\t\t<string>VXTe</string>\n\
+         \t\t\t<key>name</key>\n\t\t\t<string>VXT: {NAME} FX</string>\n\
+         \t\t\t<key>subtype</key>\n\t\t\t<string>Vsxf</string>\n\
+         \t\t\t<key>type</key>\n\t\t\t<string>aumf</string>\n\
+         \t\t\t<key>version</key>\n\t\t\t<integer>{packed}</integer>\n\
+         \t\t\t<key>tags</key>\n\t\t\t<array>\n\t\t\t\t<string>Effects</string>\n\t\t\t</array>\n\
          \t\t</dict>\n\t</array>\n",
     );
     p.push_str("</dict>\n</plist>\n");
@@ -180,6 +189,22 @@ mod tests {
         ] {
             assert!(p.contains(s), "missing {s}");
         }
+    }
+
+    #[test]
+    fn au_plist_has_the_effect_component() {
+        let p = au_info_plist("0.1.3", 259);
+        for s in [
+            "<string>aumf</string>",
+            "<string>Vsxf</string>",
+            "<string>GetPluginFactoryAUV2_1</string>",
+            "<string>VXT: VXT Emulator FX</string>",
+            "<string>Effects</string>",
+        ] {
+            assert!(p.contains(s), "missing {s}");
+        }
+        assert_eq!(p.matches("<string>aumu</string>").count(), 1);
+        assert_eq!(p.matches("<string>Vsxt</string>").count(), 1);
     }
 
     #[test]

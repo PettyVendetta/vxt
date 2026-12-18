@@ -129,6 +129,19 @@ jobs:
             echo "x86_64 auval did not report AU VALIDATION SUCCEEDED"
             exit 1
           fi
+          # The FX plugin is a second component in the same bundle.
+          log_fx="$RUNNER_TEMP/auval-fx.log"
+          auval -v aumf Vsxf VXTe 2>&1 | tee "$log_fx"
+          if ! grep -q 'AU VALIDATION SUCCEEDED' "$log_fx"; then
+            echo "auval (FX) did not report AU VALIDATION SUCCEEDED"
+            exit 1
+          fi
+          log_fx_x86="$RUNNER_TEMP/auval-fx-x86_64.log"
+          arch -x86_64 auval -v aumf Vsxf VXTe 2>&1 | tee "$log_fx_x86"
+          if ! grep -q 'AU VALIDATION SUCCEEDED' "$log_fx_x86"; then
+            echo "x86_64 auval (FX) did not report AU VALIDATION SUCCEEDED"
+            exit 1
+          fi
 
       - name: Bundle
         if: runner.os != 'macOS'
