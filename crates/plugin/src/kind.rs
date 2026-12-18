@@ -5,7 +5,7 @@
 
 use std::num::NonZeroU32;
 
-use nih_plug::prelude::{AudioIOLayout, ClapFeature, Vst3SubCategory};
+use nih_plug::prelude::{AudioIOLayout, ClapFeature, PortNames, Vst3SubCategory, new_nonzero_u32};
 use vxt_engine::CardMode;
 
 /// What sets one exported plugin apart from the other.
@@ -36,7 +36,16 @@ impl Kind for Instrument {
         &[ClapFeature::Instrument, ClapFeature::Synthesizer, ClapFeature::Stereo];
     const VST3_CLASS_ID: [u8; 16] = *b"VXTEmulatorXT001";
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[Vst3SubCategory::Instrument, Vst3SubCategory::Synth];
+    // The sidechain layout keeps a main input: nih-plug's VST3 wrapper matches layouts by bus
+    // count and mis-indexes one with auxiliary inputs but no main input.
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(2),
+            main_output_channels: NonZeroU32::new(2),
+            aux_input_ports: &[new_nonzero_u32(2)],
+            names: PortNames { aux_inputs: &["Sidechain"], ..PortNames::const_default() },
+            ..AudioIOLayout::const_default()
+        },
         AudioIOLayout {
             main_input_channels: NonZeroU32::new(2),
             main_output_channels: NonZeroU32::new(2),
@@ -83,6 +92,16 @@ mod tests {
         );
         assert_eq!(Instrument::VST3_SUBCATEGORIES, &[Vst3SubCategory::Instrument, Vst3SubCategory::Synth]);
         assert_eq!(Instrument::START_CARD, CardMode::VSynth);
+        let layouts = Instrument::AUDIO_IO_LAYOUTS;
+        assert_eq!(layouts.len(), 3);
+        assert_eq!(layouts[0].main_input_channels, NonZeroU32::new(2));
+        assert_eq!(layouts[0].aux_input_ports, &[new_nonzero_u32(2)]);
+        assert_eq!(layouts[0].names.aux_inputs, &["Sidechain"]);
+        assert_eq!(layouts[1].main_input_channels, NonZeroU32::new(2));
+        assert!(layouts[1].aux_input_ports.is_empty());
+        assert_eq!(layouts[2].main_input_channels, None);
+        assert!(layouts[2].aux_input_ports.is_empty());
+        assert!(layouts.iter().all(|l| l.main_output_channels == NonZeroU32::new(2)));
     }
 
     #[test]

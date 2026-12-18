@@ -19,6 +19,7 @@ mod controller;
 mod gain;
 mod helpers;
 mod hub;
+mod input;
 mod kind;
 mod midi;
 mod mute;
@@ -116,9 +117,9 @@ pub fn pin_persisted_editor_size(params: &VxtParams) {
 /// tempo.
 const FREE_RUN_CLOCK: bool = true;
 
-/// The plugin, as the instrument ([`VxtEmulator`]) or the audio effect ([`VxtEmulatorFx`]), which differ
-/// only in what `K` says (see [`kind`]). The engine runs in a [`Hub`] shared with the editor; it is started in `initialize`
-/// and stopped when the plugin is dropped.
+/// The plugin, as the instrument ([`VxtEmulator`]) or the audio effect ([`VxtEmulatorFx`]), which
+/// differ only in what `K` says (see [`kind`]). The engine runs in a [`Hub`] shared with the
+/// editor; it is started in `initialize` and stopped when the plugin is dropped.
 pub struct Vxt<K: Kind> {
     kind: PhantomData<K>,
     params: Arc<VxtParams>,
@@ -138,6 +139,8 @@ pub struct Vxt<K: Kind> {
     in_resampler: Option<InputResampler>,
     scratch: Vec<[f32; 2]>,
     in_scratch: Vec<[f32; 2]>,
+    /// Whether the host's layout has a main input; without one the buffer holds no input to read.
+    has_main_input: bool,
     /// The engine output's running DC level, for the refresher's sound check (see `state`).
     output_level: state::OutputLevel,
     sample_rate: f64,
@@ -304,6 +307,8 @@ impl<K: Kind> Vxt<K> {
             in_resampler: None,
             scratch: Vec::new(),
             in_scratch: Vec::new(),
+            // As before `initialize`: the host's first layout has a main input.
+            has_main_input: true,
             // At the host's rate from `initialize` on.
             output_level: state::OutputLevel::new(48_000.0),
             sample_rate: ENGINE_RATE,
@@ -492,10 +497,11 @@ impl<K: Kind> Plugin for Vxt<K> {
     )]
     fn initialize(
         &mut self,
-        _audio_io_layout: &AudioIOLayout,
+        audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
         context: &mut impl InitContext<Self>,
     ) -> bool {
+        self.has_main_input = audio_io_layout.main_input_channels.is_some();
         self.sample_rate = f64::from(buffer_config.sample_rate);
         self.mute.set_sample_rate(buffer_config.sample_rate);
         let max_block = buffer_config.max_buffer_size as usize;
@@ -556,7 +562,7 @@ impl<K: Kind> Plugin for Vxt<K> {
     fn process(
         &mut self,
         buffer: &mut Buffer,
-        _aux: &mut AuxiliaryBuffers,
+        aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let t0 = std::time::Instant::now();
@@ -627,39 +633,29 @@ impl<K: Kind> Plugin for Vxt<K> {
 
         #[cfg(feature = "profiling")]
         let t_midi = t0.elapsed();
-        // External stereo audio input: capture host input BEFORE overwriting `buffer` with output,
-        // so V-Synth `ExtIn` and `VC-2 Vocal Designer` receive real-time DAW audio.
+        // External stereo audio input: the host's main input plus the sidechain, captured BEFORE
+        // `buffer` is overwritten with output, so V-Synth `ExtIn` and `VC-2 Vocal Designer` receive
+        // real-time DAW audio. Without a main input the buffer holds only the output to be written,
+        // so it is not read as input.
         let samples = buffer.samples();
         let n = samples.min(self.scratch.len());
         let ready = self.audio.as_ref().is_some_and(AudioPort::is_ready);
-        if ready
-            && let Some(a) = self.audio.as_mut()
-            && let [in_l, in_r] = buffer.as_slice()
-        {
+        let main = self.has_main_input.then(|| buffer.as_slice_immutable());
+        let side = aux.inputs.first().map(Buffer::as_slice_immutable);
+        // The smoother advances every block, so the level stays in step with the host's automation
+        // while the engine is not taking input.
+        let peak = input::fill_input(&mut self.in_scratch[..n], main, side, || {
+            gain::to_gain(self.params.input_gain.smoothed.next())
+        });
+        if let (true, Some(peak), Some(a)) = (ready, peak, self.audio.as_mut()) {
             // The loudest level fed, for a capture's pre-buffer: input in use holds it back (see
             // `SavedState::boost_hold`). A NaN counts as in use.
-            let mut peak = 0.0f32;
-            for i in 0..n {
-                let g = gain::to_gain(self.params.input_gain.smoothed.next());
-                self.in_scratch[i] = [in_l[i] * g, in_r[i] * g];
-                for level in self.in_scratch[i].map(f32::abs) {
-                    if level.is_nan() || level > peak {
-                        peak = level;
-                    }
-                }
-            }
             self.hub.saved.note_input(peak);
             match self.in_resampler.as_mut() {
                 Some(r) => r.push(a, &self.in_scratch[..n]),
                 None => {
                     a.push_input_frames(&self.in_scratch[..n]);
                 }
-            }
-        } else {
-            // The smoother advances every block, so the level stays in step with the host's
-            // automation while the engine is not taking input.
-            for _ in 0..n {
-                self.params.input_gain.smoothed.next();
             }
         }
         // Audio output: silence until the engine reports ready.
