@@ -238,7 +238,8 @@ pub(crate) fn all() -> Vec<Param> {
     SINGLES.to_vec()
 }
 
-/// The single-byte parameters of the VC-2 tables (the arrays are added by [`all`]).
+/// The single-byte parameters of the VC-2 tables. [`all`] returns exactly these: the array
+/// parameters are not in it.
 #[cfg(test)]
 const SINGLES: &[Param] = &[
     ALGORITHM, MFX_SW, CHO_SW, REV_SW, MFX_TYPE, MFX_LEVEL, MFX_CHO_SEND, MFX_REV_SEND,

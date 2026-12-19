@@ -104,10 +104,10 @@ impl Canvas {
         let _ = kit::spaced_label(&self.painter, pos, Align2::LEFT_CENTER, text, size * K, spacing * K, color);
     }
 
-    /// The rect that [`Canvas::text`] draws `text` in at the same grid position and size.
-    fn text_rect(&self, x: f32, base: f32, size: f32, text: &str) -> Rect {
+    /// The rect that [`Canvas::text`] draws `text` in at the same grid position, size and spacing.
+    fn text_rect(&self, x: f32, base: f32, size: f32, spacing: f32, text: &str) -> Rect {
         let pos = self.at(x, base - 0.36 * size);
-        kit::numeral_rect(&self.painter, pos, Align2::LEFT_CENTER, text, size * K)
+        kit::spaced_rect(&self.painter, pos, Align2::LEFT_CENTER, text, size * K, spacing * K)
     }
 
     /// `text` cut short with an ellipsis so that it, spaced as [`Canvas::text`] spaces it, fits
@@ -328,7 +328,7 @@ fn source_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, action
     let (short, words) = label_text(matrix_labels::source(source));
     let hit = Rect::from_min_max(cv.at(SOURCE_X - 6.0, row.yc - 22.0), cv.at(SOURCE_X + SOURCE_LABEL_W, row.yc + 22.0));
     let resp = ui.interact(hit, ui.id().with(("mx_source", row.slot)), Sense::click());
-    let at = cv.text_rect(SOURCE_X, row.yc - 3.0, 19.0, short);
+    let at = cv.text_rect(SOURCE_X, row.yc - 3.0, 19.0, 2.0, short);
     let last = i32::try_from(matrix_labels::SOURCES.len() - 1).unwrap_or(0);
     let read = |t: &str| typed::read(t, 0, last, &|v: i32| matrix_labels::SOURCES[v as usize].short.to_owned());
     let entry = typed::name_entry(ui, &resp, at, short, &read, true);
@@ -360,7 +360,8 @@ fn sense_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, actions
     let ring = Rect::from_center_size(cv.at(cx, row.yc), Vec2::splat(RingSize::Mini.diameter()));
     let value_pos = cv.at(cx + VALUE_DX, row.yc);
     let entry_at = value_rect(&cv.painter, value_pos, 17.0, &sens_text(i32::from(sens)));
-    let spec = RingSpec { label: "", value: i32::from(sens), min: -SENS_MAX, max: SENS_MAX, default: 0, signed: true, entry_at: Some(entry_at) };
+    let default = loaded_sense(state, row.slot, d);
+    let spec = RingSpec { label: "", value: i32::from(sens), min: -SENS_MAX, max: SENS_MAX, default, signed: true, entry_at: Some(entry_at) };
     let salt = format!("mx_sense{d}_{}", row.slot);
     let changed = kit::value_ring(ui, &salt, ring, RingSize::Mini, &spec);
     if let Some(v) = changed {
@@ -371,6 +372,12 @@ fn sense_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, actions
         let color = if row.off || shown == 0 { theme::INK_MUTED } else { theme::INK };
         cv.painter.text(value_pos, Align2::LEFT_CENTER, sens_text(shown), font_mono(&cv.painter, 17.0 * K), color);
     }
+}
+
+/// The sense of destination `d` in row `slot` as the loaded patch has it: the Alt-click default of its ring.
+fn loaded_sense(state: &NativeUiState, slot: usize, d: usize) -> i32 {
+    let m = state.stored().matrix[slot];
+    i32::from(if d == 0 { m.sens1 } else { m.sens2 })
 }
 
 /// Write destination `d`'s sense of `slot`. It is the same whether the row's source is OFF or not: an
@@ -390,7 +397,7 @@ fn dest_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, actions:
     let x = DEST_RING_X[d] + DEST_LABEL_DX;
     let hit = Rect::from_min_max(cv.at(x - 6.0, row.yc - 22.0), cv.at(x + DEST_LABEL_W, row.yc + 22.0));
     let resp = ui.interact(hit, ui.id().with(("mx_dest", row.slot, d)), Sense::click());
-    let at = cv.text_rect(x, row.yc - 3.0, 17.0, short);
+    let at = cv.text_rect(x, row.yc - 3.0, 17.0, 1.0, short);
     let last = i32::try_from(matrix_labels::DESTS.len() - 1).unwrap_or(0);
     let read = |t: &str| typed::read(t, 0, last, &|v: i32| matrix_labels::DESTS[v as usize].short.to_owned());
     let entry = typed::name_entry(ui, &resp, at, short, &read, true);
@@ -586,6 +593,19 @@ mod tests {
         assert_eq!(sections[0].heading, None);
         assert_eq!(sections[0].items, vec![(0, "OFF".to_owned())]);
         assert_eq!(sections[1].heading, Some("MIDI CC"));
+    }
+
+    /// A sense ring's Alt-click default is the loaded patch's sense of that destination, not 0.
+    #[test]
+    fn a_sense_ring_resets_to_the_loaded_patch_sense() {
+        let mut st = NativeUiState::default();
+        let mut loaded = vxt_engine::synth_state::SynthState::default();
+        loaded.matrix[2].sens1 = -17;
+        loaded.matrix[2].sens2 = 33;
+        st.sync_from_engine(Some(loaded), false);
+        st.local.matrix[2].sens1 = 5;
+        assert_eq!(loaded_sense(&st, 2, 0), -17);
+        assert_eq!(loaded_sense(&st, 2, 1), 33);
     }
 
     #[test]

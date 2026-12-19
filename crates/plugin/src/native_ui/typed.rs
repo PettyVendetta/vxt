@@ -198,6 +198,22 @@ fn list_opens(ui: &egui::Ui, resp: &egui::Response, key: egui::Id) -> bool {
     waited < LIST_EXPIRY && !is_open(ui.ctx(), key)
 }
 
+/// `field` moved, without resizing, the least it takes to lie inside `bounds`.
+fn move_inside(field: Rect, bounds: Rect) -> Rect {
+    let shift = |lo: f32, hi: f32, bound_lo: f32, bound_hi: f32| {
+        if lo < bound_lo {
+            bound_lo - lo
+        } else if hi > bound_hi {
+            bound_hi - hi
+        } else {
+            0.0
+        }
+    };
+    let dx = shift(field.left(), field.right(), bounds.left(), bounds.right());
+    let dy = shift(field.top(), field.bottom(), bounds.top(), bounds.bottom());
+    field.translate(vec2(dx, dy))
+}
+
 /// Draws the shared field over `at` while it is open for `key`, and returns the value Enter read.
 /// `open` is the text to open with (the value as displayed) on the double-click frame. Bad text
 /// stays open and red; Escape or a click elsewhere closes it without a value.
@@ -223,6 +239,9 @@ pub(crate) fn entry(
     let mut e = state.filter(|e| e.key == key)?;
 
     let field = Rect::from_center_size(at.center(), vec2(at.width().max(76.0), 30.0));
+    let screen = ui.ctx().screen_rect();
+    let clip = ui.clip_rect();
+    let field = move_inside(field, if screen.area() > clip.area() { screen } else { clip });
     #[cfg(test)]
     ui.ctx().data_mut(|m| m.insert_temp(egui::Id::new(FIELD_RECT), field));
     let layer = egui::LayerId::new(egui::Order::Foreground, key.with(ENTRY));
@@ -510,6 +529,20 @@ mod tests {
 
     fn plain_read(t: &str) -> Option<i32> {
         read(t, 0, 127, &plain)
+    }
+
+    /// A field opened over a value near the top edge is moved down to lie on the screen, not cut off.
+    #[test]
+    fn a_field_opened_at_the_top_edge_lies_on_screen() {
+        let mut s = Screen::new();
+        let k = field_key();
+        let top = Rect::from_min_size(Pos2::new(200.0, 8.0), vec2(60.0, 8.0));
+        s.run(vec![], Modifiers::NONE, |ui| {
+            entry(ui, k, Some("64".to_owned()), top, &plain_read);
+        });
+        let field = field_rect(&s.ctx).expect("the field is drawn");
+        assert!(field.top() >= 0.0, "the field is cut off at the top: {field:?}");
+        assert!(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0)).contains_rect(field));
     }
 
     #[test]

@@ -610,8 +610,10 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
     let name_resp = ui.interact(name_r, ui.id().with(("osc_name", osc2)), Sense::click());
     let painter = ui.painter().clone();
     let (shown, size) = kit::fit_name(&painter, &name, name_r.width(), 30.0, 18.0);
-    let name_at = kit::numeral_rect(&painter, Pos2::new(name_r.left(), top + NAME_Y), Align2::LEFT_CENTER, &shown, size);
-    let number_at = kit::numeral_rect(&painter, Pos2::new(name_r.left(), top + CAPTION_Y), Align2::LEFT_CENTER, &caption, 7.5);
+    // The name is measured in the bold UI font it is drawn in; the caption's number is measured with its
+    // letter spacing, and the caption's field centres on that number alone, not on the hint after it.
+    let name_at = kit::text_rect(&painter, Pos2::new(name_r.left(), top + NAME_Y), Align2::LEFT_CENTER, &shown, font_ui_bold(&painter, size));
+    let number_at = kit::spaced_rect(&painter, Pos2::new(name_r.left(), top + CAPTION_Y), Align2::LEFT_CENTER, &number, 7.5, 1.2);
     let caption_resp = ui.interact(number_at, ui.id().with(("osc_caption", osc2)), Sense::click());
 
     // Typed values: the analog wave by name (`SAW`) or number (`WAVE 05`), the PCM wave by name or
@@ -766,11 +768,31 @@ fn lfo_cluster(ui: &mut egui::Ui, slot: Rect, state: &mut NativeUiState, actions
         step = 1;
     }
     let wave_name = LFO_WAVES.get(usize::from(lfo.wave)).copied().unwrap_or("TRI");
-    let _ = kit::spaced_label(ui.painter(), mid.center(), Align2::CENTER_CENTER, &format!("LFO {wave_name}"), 7.5, 1.0, theme::INK_SEC);
+    // `LFO` then the wave name, drawn as one label centred in `mid`; the name is the typed part.
+    let painter = ui.painter().clone();
+    let label = kit::spaced_rect(&painter, mid.center(), Align2::CENTER_CENTER, &format!("LFO {wave_name}"), 7.5, 1.0);
+    let name_x = label.left() + kit::spaced_rect(&painter, label.left_center(), Align2::LEFT_CENTER, "LFO ", 7.5, 1.0).width() + 1.0;
+    let name_at = kit::spaced_rect(&painter, Pos2::new(name_x, mid.center().y), Align2::LEFT_CENTER, wave_name, 7.5, 1.0);
+    let name_resp = ui.interact(name_at, ui.id().with(("osc_lfo_name", osc2)), Sense::click());
+    let read = |t: &str| typed::read(t, 0, LFO_WAVES.len() as i32 - 1, &|v: i32| LFO_WAVES[v as usize].to_owned());
+    let entry = typed::name_entry(ui, &name_resp, name_at, wave_name, &read, false);
+    let stored_zone = &state.stored().zones[usize::from(state.active_zone)];
+    let stored_wave = if osc2 { stored_zone.osc2 } else { stored_zone.osc1 }.lfo.wave;
+    let mut next_wave = None;
+    if let Some(v) = entry.value {
+        next_wave = Some(v as u8);
+    } else if typed::alt_clicked(ui, &name_resp) {
+        next_wave = Some(stored_wave);
+    }
     if step != 0 {
-        let next_wave = (i32::from(lfo.wave) + step).rem_euclid(LFO_WAVES.len() as i32) as u8;
-        let bytes = lfo_wave_write(state, osc2, next_wave);
+        next_wave = Some((i32::from(lfo.wave) + step).rem_euclid(LFO_WAVES.len() as i32) as u8);
+    }
+    if let Some(wave) = next_wave.filter(|&w| w != lfo.wave) {
+        let bytes = lfo_wave_write(state, osc2, wave);
         state.emit(actions, bytes);
+    }
+    if !entry.editing {
+        let _ = kit::spaced_label(&painter, Pos2::new(label.left(), mid.center().y), Align2::LEFT_CENTER, &format!("LFO {wave_name}"), 7.5, 1.0, theme::INK_SEC);
     }
 
     let sync_r = Rect::from_min_size(Pos2::new(slot.left(), slot.top() + 26.0), Vec2::new(slot.width() - 6.0, 18.0));

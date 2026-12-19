@@ -566,7 +566,7 @@ fn sense_kind(dest: u8) -> Kind {
 fn cosm_kind(s: &SynthState, z: u8, cosm2: bool, pidx: u8) -> Option<Kind> {
     let c = cosm(s, z, cosm2);
     let t = c.cosm_type;
-    let &(_, label, lo, hi) = page_filter::cosm_param_specs(t).iter().find(|spec| spec.0 == usize::from(pidx))?;
+    let &(_, label, lo, hi, _) = page_filter::cosm_param_specs(t).iter().find(|spec| spec.0 == usize::from(pidx))?;
     if label.starts_with("PARAM ") {
         return None;
     }

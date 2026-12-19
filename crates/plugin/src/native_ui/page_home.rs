@@ -19,6 +19,7 @@ use vxt_engine::synth_state::{
 };
 
 use super::kit::{self, RingSize, RingSpec};
+use super::page_filter::{TB_RESONANCE_DEFAULT, cosm_default};
 use super::random_run::{Progress, RunKind};
 use super::theme::{self, font_mono, font_ui_bold};
 use super::{CosmSel, NativeAction, NativeUiState, OscSel, Page, page_amp, typed};
@@ -57,22 +58,21 @@ pub(crate) struct EncoderView {
     pub signed: bool,
 }
 
-/// Primary 2 macro parameter slots `(idx, label, min, max)` for a given COSM type.
-pub(crate) fn cosm_primary_pair(cosm_type: u8) -> [(usize, &'static str, i32, i32); 2] {
+/// Primary 2 macro parameter slots `(idx, label, min, max, default)` for a given COSM type.
+pub(crate) fn cosm_primary_pair(cosm_type: u8) -> [(usize, &'static str, i32, i32, i32); 2] {
     match cosm_type {
         // TVF (10): Param 5 (idx 4) = Cutoff, Param 2 (idx 1) = Resonance
-        // TVF (10) / Dynamic TVF (11): cutoff and resonance
-        10 | 11 => [(4, "CUTOFF", 0, 127), (1, "RESO", 0, 127)],
-        // TB Filter (16)
-        16 => [(0, "CUTOFF", 0, 127), (1, "RESO", 0, 127)],
+        // TVF (10) / Dynamic TVF (11) / TB Filter (16): cutoff and resonance
+        10 | 11 => [(4, "CUTOFF", 0, 127, 64), (1, "RESO", 0, 127, 0)],
+        16 => [(0, "CUTOFF", 0, 127, 64), (1, "RESO", 0, 127, TB_RESONANCE_DEFAULT)],
         // Dual Filter (9)
-        9 => [(1, "FILTER 1", 0, 127), (5, "FILTER 2", 0, 127)],
+        9 => [(1, "FILTER 1", 0, 127, 64), (5, "FILTER 2", 0, 127, 64)],
         // Overdrive / Dist (1)
-        1 => [(0, "DRIVE", 0, 127), (1, "TONE", 0, 127)],
+        1 => [(0, "DRIVE", 0, 127, 40), (1, "TONE", 0, 127, 64)],
         // Compressor (12) / Limiter (13)
-        12 | 13 => [(0, "ATTACK", 0, 127), (1, "SUSTAIN", 0, 127)],
+        12 | 13 => [(0, "ATTACK", 0, 127, 20), (1, "SUSTAIN", 0, 127, 64)],
         // Comb / Resonator / SBF / Lo-Fi / Freq Shifter / Amp / Speaker / WaveShape
-        _ => [(0, "PARAM 1", 0, 127), (1, "PARAM 2", 0, 127)],
+        _ => [(0, "PARAM 1", 0, 127, 64), (1, "PARAM 2", 0, 127, 64)],
     }
 }
 
@@ -127,14 +127,14 @@ pub(crate) fn view(state: &NativeUiState, enc: Encoder) -> EncoderView {
         Encoder::Cosm { cosm2, slot } => {
             let cosm = if cosm2 { z.cosm2 } else { z.cosm1 };
             let loaded_cosm = if cosm2 { loaded.cosm2 } else { loaded.cosm1 };
-            let (pidx, label, min, max) = cosm_primary_pair(cosm.cosm_type)[slot];
+            let (pidx, label, min, max, spec_default) = cosm_primary_pair(cosm.cosm_type)[slot];
             EncoderView {
                 group: cosm_group(cosm2),
                 label,
                 value: i32::from(cosm.params[pidx]),
                 min,
                 max,
-                default: i32::from(loaded_cosm.params[pidx]),
+                default: cosm_default(&loaded_cosm, &cosm, pidx, spec_default),
                 signed: min < 0,
             }
         }
@@ -622,6 +622,25 @@ mod tests {
         assert_eq!(writing(Some(&p(0.9, None))), Some(Writing::Fx));
         assert_eq!(writing(Some(&p(1.0, None))), None, "nothing is written once every message is sent");
         assert_eq!(writing(Some(&p(0.0, None))), None, "nothing is written before the first message");
+    }
+
+    /// A COSM encoder after its type was changed: its Alt-click default is the new type's own default,
+    /// not the loaded value of the old type's parameter.
+    #[test]
+    fn a_cosm_encoder_defaults_to_the_new_types_default_after_a_type_change() {
+        use vxt_engine::synth_state::SynthState;
+        let mut st = NativeUiState::default();
+        let mut loaded = SynthState::default();
+        loaded.zones[0].cosm1.cosm_type = 10; // TVF: its slot 0 is MODE
+        loaded.zones[0].cosm1.params[0] = 77;
+        loaded.zones[0].cosm1.params[4] = 77; // TVF slot 0 is CUTOFF (idx 4)
+        st.sync_from_engine(Some(loaded), false);
+        st.local.zones[0].cosm1.cosm_type = 1; // OD/DS: DRIVE, default 40
+        let v = view(&st, ENCODERS[4]);
+        assert_eq!(v.label, "DRIVE");
+        assert_eq!(v.default, 40);
+        st.local.zones[0].cosm1.cosm_type = 10; // back to the loaded type: its own loaded value
+        assert_eq!(view(&st, ENCODERS[4]).default, 77);
     }
 
     #[test]

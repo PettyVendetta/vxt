@@ -242,6 +242,22 @@ pub(crate) fn numeral_rect(painter: &Painter, pos: Pos2, align: Align2, text: &s
     align.anchor_size(pos, galley.size())
 }
 
+/// The rect `text` takes drawn in `font` at `pos` with `align`: the rect a typed field centres on.
+#[must_use]
+pub fn text_rect(painter: &Painter, pos: Pos2, align: Align2, text: &str, font: FontId) -> Rect {
+    let galley = painter.layout_no_wrap(text.to_owned(), font, Color32::WHITE);
+    align.anchor_size(pos, galley.size())
+}
+
+/// The rect [`spaced_label`] takes drawn with `text` at `pos` and `align`, letter spacing included.
+#[must_use]
+pub fn spaced_rect(painter: &Painter, pos: Pos2, align: Align2, text: &str, size: f32, spacing: f32) -> Rect {
+    let font = font_mono(painter, size);
+    let width = spaced_width(painter, &font, text, spacing);
+    let height = painter.layout_no_wrap(text.to_owned(), font, Color32::WHITE).size().y;
+    align.anchor_size(pos, nih_plug_egui::egui::vec2(width, height))
+}
+
 /// Tiny uppercase label with letter spacing, drawn per character (egui has no tracking).
 /// `spacing` is the extra gap in points between characters. Returns the drawn width.
 #[must_use]

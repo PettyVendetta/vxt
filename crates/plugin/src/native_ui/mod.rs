@@ -184,6 +184,22 @@ pub struct Level {
     pub text: String,
 }
 
+/// The loaded patch's state, the value an Alt-click returns a control to.
+#[derive(Clone, Debug, PartialEq)]
+enum Reference {
+    /// Follows the engine: a patch selection, an engine-reported patch change, a reset and the sync that
+    /// settles a patch all make the state the sync adopts the reference. `None` until one is adopted.
+    Following(Option<SynthState>),
+    /// Set by the first local edit, which ends the following. `None` if no state was ever adopted.
+    Frozen(Option<SynthState>),
+}
+
+impl Default for Reference {
+    fn default() -> Self {
+        Self::Frozen(None)
+    }
+}
+
 /// Persistent editor-side state for the native HD synth UI.
 pub struct NativeUiState {
     /// Page shown in the body.
@@ -196,12 +212,8 @@ pub struct NativeUiState {
     pub active_zone: u8,
     /// Local optimistic copy of the live synth state.
     pub local: SynthState,
-    /// The state the loaded patch came with: while `following`, every state the sync adopts. `None` until
-    /// one is.
-    reference: Option<SynthState>,
-    /// Whether the reference follows the engine. Set by a patch selection, an engine-reported patch change,
-    /// a reset and the first sync; cleared by the first local edit (see [`NativeUiState::emit`]).
-    following: bool,
+    /// The state the loaded patch came with, and whether it still follows the engine.
+    reference: Reference,
     /// Whether `local` has been seeded from the engine at least once.
     pub has_state: bool,
     /// Last `SynthState::generation` accepted from the engine.
@@ -243,8 +255,7 @@ impl Default for NativeUiState {
             cosm_sel: CosmSel::One,
             active_zone: 0,
             local: SynthState::default(),
-            reference: None,
-            following: false,
+            reference: Reference::default(),
             has_state: false,
             engine_generation: 0,
             last_local_edit: None,
@@ -293,8 +304,7 @@ impl NativeUiState {
 
     /// Clear cached state when a new engine starts (e.g. package or card switch).
     pub fn reset(&mut self) {
-        self.reference = None;
-        self.following = true;
+        self.reference = Reference::Following(None);
         self.has_state = false;
         self.engine_generation = 0;
         self.last_local_edit = None;
@@ -327,7 +337,9 @@ impl NativeUiState {
             self.engine_generation = st.generation;
             return;
         }
-        // The selected patch has loaded, or its wait has expired.
+        // The awaited patch has arrived, or its wait has expired. An edit made while it loaded ended the
+        // following, so the arrival takes the reference back.
+        let arrived = self.loading_patch.is_some_and(|(patch, _)| patch == st.patch_num);
         self.loading_patch = None;
         if self.is_random_running() {
             // While a run writes, the engine's readbacks are kept for its settling check only.
@@ -337,14 +349,17 @@ impl NativeUiState {
         }
         let patch_changed = !self.has_state || st.patch_num != self.local.patch_num;
         let settled = !pointer_down && self.last_local_edit.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(350));
+        if patch_changed || arrived {
+            self.follow();
+        }
+        if let Reference::Following(reference) = &mut self.reference
+            && (patch_changed || settled || arrived)
+            && reference.as_ref() != Some(&st)
+        {
+            *reference = Some(st.clone());
+        }
         if patch_changed || settled {
             self.engine_generation = st.generation;
-            if patch_changed {
-                self.following = true;
-            }
-            if self.following && self.reference.as_ref() != Some(&st) {
-                self.reference = Some(st.clone());
-            }
             self.local = st;
             self.has_state = true;
             // The engine's value may now differ from the last SysEx sent: an identical edit must go
@@ -356,13 +371,31 @@ impl NativeUiState {
     /// The state of the loaded patch: the value an Alt-click returns a control to. Before a patch is
     /// adopted it is `local`.
     pub(crate) fn stored(&self) -> &SynthState {
-        self.reference.as_ref().unwrap_or(&self.local)
+        match &self.reference {
+            Reference::Following(Some(st)) | Reference::Frozen(Some(st)) => st,
+            Reference::Following(None) | Reference::Frozen(None) => &self.local,
+        }
+    }
+
+    /// Resume following the engine: the reference keeps its state until the next adopted one replaces it.
+    fn follow(&mut self) {
+        let state = match std::mem::take(&mut self.reference) {
+            Reference::Following(state) | Reference::Frozen(state) => state,
+        };
+        self.reference = Reference::Following(state);
+    }
+
+    /// End the following: the reference stays the state it has until the next patch.
+    fn freeze(&mut self) {
+        if let Reference::Following(state) = std::mem::take(&mut self.reference) {
+            self.reference = Reference::Frozen(state);
+        }
     }
 
     /// Record a local optimistic change and emit its Roland `SysEx` / MIDI message.
     pub(crate) fn emit(&mut self, actions: &mut Vec<NativeAction>, bytes: Vec<u8>) {
         self.last_local_edit = Some(Instant::now());
-        self.following = false;
+        self.freeze();
         if bytes != self.last_sent_midi {
             self.last_sent_midi.clone_from(&bytes);
             actions.push(NativeAction::MidiRaw(bytes));
@@ -388,7 +421,7 @@ impl NativeUiState {
         // The undo snapshot and any run belong to the patch that is leaving.
         self.random.forget();
         self.local.patch_num = p;
-        self.following = true;
+        self.follow();
         if let Some(entry) = catalog.and_then(|c| c.patches.get(usize::from(p))) {
             entry.name.clone_into(&mut self.local.patch_name);
         }
@@ -594,7 +627,7 @@ fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, ac
     let val_w = kit::text_width(&painter, &val_font, &tempo_txt);
     let tempo_r = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(val_x + val_w + 2.0, rect.bottom()));
     let tempo_resp = ui.interact(tempo_r, ui.id().with("status_tempo"), Sense::click_and_drag());
-    let tempo_key = typing_key(ui, "status_tempo");
+    let tempo_key = status_typing_key(ui, "status_tempo");
     if typed::alt_clicked(ui, &tempo_resp) {
         set_tempo(state, actions, 1200);
     } else if !typed::is_open(ui.ctx(), tempo_key) {
@@ -794,7 +827,7 @@ fn level_rings(ui: &mut egui::Ui, right: f32, cy: f32, levels: &[Level; 2], acti
     for (((g, salt, label), level), w) in keys.into_iter().zip(levels).zip(LEVEL_CELL_W) {
         let cell = Rect::from_min_size(Pos2::new(x, cy - LEVEL_CELL_H / 2.0), Vec2::new(w, LEVEL_CELL_H));
         let resp = ui.interact(cell, ui.id().with(salt), Sense::click_and_drag());
-        let key = typing_key(ui, salt);
+        let key = status_typing_key(ui, salt);
         let mut edits = Vec::new();
         if !typed::is_open(ui.ctx(), key) {
             gain::interact(ui, &resp, g, level.normalized, level.default, &mut edits);
@@ -871,8 +904,8 @@ pub(crate) struct Stepper {
     pub alt_clicked: bool,
 }
 
-/// The key of the typed-value field of the control `id`, the same for every frame of it.
-pub(crate) fn typing_key(ui: &egui::Ui, id: &str) -> egui::Id {
+/// The key of the typed-value field of the status or stepper control `id`, the same for every frame of it.
+pub(crate) fn status_typing_key(ui: &egui::Ui, id: &str) -> egui::Id {
     ui.id().with((id, "typed"))
 }
 
@@ -884,7 +917,7 @@ pub(crate) fn tenths_text(x10: i32) -> String {
 /// Runs the typed-value field of the stepper `id` over its value. It opens on the double-click frame
 /// showing `shown`, and returns the value Enter read.
 pub(crate) fn stepper_entry(ui: &mut egui::Ui, id: &str, s: &Stepper, shown: &str, range: (i32, i32), label: &dyn Fn(i32) -> String) -> Option<i32> {
-    let key = typing_key(ui, id);
+    let key = status_typing_key(ui, id);
     let open = s.double_clicked.then(|| shown.to_owned());
     let read = |t: &str| typed::read(t, range.0, range.1, label);
     typed::entry(ui, key, open, s.value, &read)
@@ -908,7 +941,7 @@ pub(crate) fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, capt
     let value_resp = ui.interact(value_r, ui.id().with((id, "value")), Sense::click());
     let alt_clicked = typed::alt_clicked(ui, &value_resp);
     let double_clicked = value_resp.double_clicked() && !alt_clicked;
-    let open = typed::is_open(ui.ctx(), typing_key(ui, id));
+    let open = typed::is_open(ui.ctx(), status_typing_key(ui, id));
 
     kit::draw_chevron(&painter, dec_r.center(), 3.5, -1, if dec.hovered() { theme::INK } else { theme::INK_SEC });
     kit::draw_chevron(&painter, inc_r.center(), 3.5, 1, if inc.hovered() { theme::INK } else { theme::INK_SEC });
@@ -1083,6 +1116,25 @@ pub(crate) mod tests {
 
         st.sync_from_engine(Some(patch(4, 3, 60)), false);
         assert_eq!(st.stored(), &patch(4, 3, 60));
+    }
+
+    /// An edit made while a selected patch loads ends the following, but the patch's arrival still
+    /// takes its state as the reference.
+    #[test]
+    fn an_edit_during_a_patch_load_takes_the_arriving_patch_as_reference() {
+        let patch = |patch_num: u16, generation: u64, level: u8| {
+            let mut st = SynthState { patch_num, generation, ..SynthState::default() };
+            st.zones[0].tva_level = level;
+            st
+        };
+        let mut st = NativeUiState::default();
+        st.sync_from_engine(Some(patch(3, 1, 100)), false);
+        let now = Instant::now();
+        let mut actions = Vec::new();
+        st.select_patch_at(&mut actions, 4, None, now);
+        st.emit(&mut actions, vec![0xF0, 0xF7]);
+        st.sync_from_engine_at(Some(patch(4, 2, 60)), false, now);
+        assert_eq!(st.stored(), &patch(4, 2, 60));
     }
 
     /// The engine changes a value after the user set it (a hardware knob). Setting it to the same
@@ -1879,6 +1931,92 @@ pub(crate) mod tests {
         let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, vec![enter()], Modifiers::NONE);
         let zone = usize::from(st.active_zone);
         assert_eq!(st.local.zones[zone].osc1.wave_num, 5, "wave 5 is typed in");
+        assert!(!sent.is_empty(), "the typed wave is sent");
+    }
+
+    /// The caption's typed field centres on the `WAVE nn` number, not on the hint after it.
+    #[test]
+    fn the_caption_field_centres_on_the_wave_number() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_osc::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let caption = root.with(("osc_caption", false));
+        let at = centre(&s, caption);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(typing_at(&s, caption), "the field is open");
+        let field = typed::field_rect(&s.ctx).expect("the field is drawn");
+        assert!((field.center().x - at.x).abs() < 1.0, "the field centres on WAVE nn: {field:?} against {at:?}");
+        let hit = s.ctx.read_response(caption).expect("the caption is laid out").rect;
+        assert!(hit.width() < 60.0, "the caption's hit target is the WAVE nn text, not the hint after it: {hit:?}");
+    }
+
+    /// FILTER's CUTOFF and RESO numbers type in by double-click; Alt-click returns the cutoff to the loaded value.
+    #[test]
+    fn typing_the_filter_cutoff_sets_it_and_alt_click_returns_it() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Filter, OscSel::One, CosmSel::One);
+        st.local.zones[0].cosm1.cosm_type = 10; // TVF: cutoff is param 4
+        st.local.zones[0].cosm1.params[4] = 64;
+        // The loaded patch is the reference, as the engine's first state makes it.
+        st.reset();
+        st.sync_from_engine(Some(st.local.clone()), false);
+        let mut s = Screen::new();
+        let page: PageDraw = page_filter::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let number = root.with(("filter_num", false, 4usize));
+        let at = centre(&s, number);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(sent.is_empty(), "the double-click sends nothing: {sent:?}");
+        assert!(typing_at(&s, number), "the double-click opens the field on the cutoff");
+        page_frame(&mut s, &mut st, &catalog, page, vec![text("100")], Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, vec![enter()], Modifiers::NONE);
+        assert_eq!(st.local.zones[0].cosm1.params[4], 100, "cutoff 100 is typed in");
+        assert!(!sent.is_empty(), "the typed cutoff is sent");
+        wait(&mut s, &mut st, &catalog, page, 8);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::ALT), Modifiers::ALT);
+        assert_eq!(st.local.zones[0].cosm1.params[4], 64, "Alt-click returns the cutoff to the loaded value");
+    }
+
+    /// FILTER's COSM type name types in by double-click and Enter sets the type.
+    #[test]
+    fn typing_a_cosm_type_name_selects_it() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Filter, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_filter::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let name = root.with(("filter_name", false));
+        let at = centre(&s, name);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(typing_at(&s, name), "the double-click opens the field on the type name");
+        page_frame(&mut s, &mut st, &catalog, page, vec![text("Overdrive / Dist")], Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, vec![enter()], Modifiers::NONE);
+        assert_eq!(st.local.zones[0].cosm1.cosm_type, 1, "the type named is set");
+        assert!(!sent.is_empty(), "the typed type is sent");
+    }
+
+    /// The LFO wave name types in like the other names: a double-click opens the field, Enter sets the wave.
+    #[test]
+    fn typing_an_lfo_wave_name_selects_it() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_osc::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let name = root.with(("osc_lfo_name", false));
+        let at = centre(&s, name);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(sent.is_empty(), "the double-click sends nothing: {sent:?}");
+        assert!(typing_at(&s, name), "the double-click opens the field on the LFO wave name");
+        page_frame(&mut s, &mut st, &catalog, page, vec![text("rnd")], Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, vec![enter()], Modifiers::NONE);
+        assert_eq!(st.local.zones[usize::from(st.active_zone)].osc1.lfo.wave, 6, "RND is typed in");
         assert!(!sent.is_empty(), "the typed wave is sent");
     }
 

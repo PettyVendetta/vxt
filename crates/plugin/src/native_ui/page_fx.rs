@@ -155,7 +155,7 @@ fn column(state: &NativeUiState, fx: Fx) -> Column {
                 ("CHO SEND", Field::ChoSend, i32::from(s.mfx_cho_send), i32::from(r.mfx_cho_send)),
                 ("REV SEND", Field::RevSend, i32::from(s.mfx_rev_send), i32::from(r.mfx_rev_send)),
             ],
-            params: (0..6).map(|i| (PARAM_LABELS[i], i32::from(s.mfx_params[i]), i32::from(r.mfx_params[i]))).collect(),
+            params: (0..6).map(|i| (PARAM_LABELS[i], i32::from(s.mfx_params[i]), param_default(s.mfx_type == r.mfx_type, r.mfx_params[i]))).collect(),
         },
         Fx::Chorus => Column {
             caption: "CHORUS",
@@ -165,7 +165,7 @@ fn column(state: &NativeUiState, fx: Fx) -> Column {
             level: i32::from(s.cho_level),
             level_default: i32::from(r.cho_level),
             sends: vec![("REV SEND", Field::RevSend, i32::from(s.cho_rev_send), i32::from(r.cho_rev_send))],
-            params: (0..4).map(|i| (PARAM_LABELS[i], i32::from(s.cho_params[i]), i32::from(r.cho_params[i]))).collect(),
+            params: (0..4).map(|i| (PARAM_LABELS[i], i32::from(s.cho_params[i]), param_default(s.cho_type == r.cho_type, r.cho_params[i]))).collect(),
         },
         Fx::Reverb => Column {
             caption: "REVERB",
@@ -178,10 +178,17 @@ fn column(state: &NativeUiState, fx: Fx) -> Column {
             params: REVERB_PARAM_LABELS
                 .iter()
                 .enumerate()
-                .map(|(i, &l)| (l, i32::from(s.rev_params[i]), i32::from(r.rev_params[i])))
+                .map(|(i, &l)| (l, i32::from(s.rev_params[i]), param_default(s.rev_type == r.rev_type, r.rev_params[i])))
                 .collect(),
         },
     }
+}
+
+/// The Alt-click default of a type parameter: the loaded patch's value while the effect still has its
+/// loaded type (`same_type`), else 64, the default every such ring had before the typed values. The
+/// loaded value of another type's parameter is not a default for this one.
+fn param_default(same_type: bool, loaded: i16) -> i32 {
+    if same_type { i32::from(loaded) } else { 64 }
 }
 
 const PARAM_LABELS: [&str; 6] = ["PARAM 1", "PARAM 2", "PARAM 3", "PARAM 4", "PARAM 5", "PARAM 6"];
@@ -347,5 +354,35 @@ mod tests {
     fn reverb_has_no_sends() {
         let mut st = NativeUiState::default();
         assert!(write_fx(&mut st, Fx::Reverb, Field::RevSend, 10).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod default_tests {
+    use super::*;
+
+    /// After an effect's type changed, its parameter rings reset to 64 rather than to the loaded value
+    /// of the old type's parameter; the loaded type's own rings still reset to the loaded value.
+    #[test]
+    fn a_type_parameter_after_a_type_change_resets_to_64() {
+        let mut st = NativeUiState::default();
+        let loaded = vxt_engine::synth_state::SynthState {
+            mfx_type: 2,
+            mfx_params: [90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            cho_type: 1,
+            cho_params: [30, 0, 0, 0, 0, 0, 0, 0],
+            rev_type: 3,
+            rev_params: [15, 0, 0, 0, 0, 0, 0, 0],
+            ..vxt_engine::synth_state::SynthState::default()
+        };
+        st.sync_from_engine(Some(loaded), false);
+        st.local.mfx_type = 5;
+        st.local.cho_type = 4;
+        st.local.rev_type = 6;
+        assert_eq!(column(&st, Fx::Mfx).params[0].2, 64);
+        assert_eq!(column(&st, Fx::Chorus).params[0].2, 64);
+        assert_eq!(column(&st, Fx::Reverb).params[0].2, 64);
+        st.local.mfx_type = 2;
+        assert_eq!(column(&st, Fx::Mfx).params[0].2, 90);
     }
 }

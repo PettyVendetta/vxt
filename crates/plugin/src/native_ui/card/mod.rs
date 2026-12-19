@@ -142,7 +142,8 @@ pub struct CardUiState {
     /// Alt-click returns a control to its byte.
     reference: Vec<u8>,
     /// Whether the reference follows the engine. Set by a first image, a Program Change and a reset;
-    /// cleared by the first local edit or RANDOM roll.
+    /// cleared by the first local edit or RANDOM roll. Limit: an edit right after a Program Change, before
+    /// that program's image arrives, keeps the old program's image as the reference.
     following: bool,
     last_local_edit: Option<Instant>,
     last_sent: Vec<u8>,

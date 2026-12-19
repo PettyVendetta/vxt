@@ -24,7 +24,7 @@ use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
 use super::{BODY_MARGIN, CardUiState, Param, STATUS_GAP};
 use crate::native_ui::kit::{self, RingSize};
 use crate::native_ui::theme::{self, font_mono};
-use crate::native_ui::{NativeAction, stepper_entry, stepper_item, tenths_text, typed, typing_key};
+use crate::native_ui::{NativeAction, stepper_entry, stepper_item, status_typing_key, tenths_text, typed};
 
 /// The navigation words, in order: the page index is the position here.
 const PAGES: [&str; 7] = ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX"];
@@ -102,7 +102,7 @@ fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mu
     let val_w = kit::text_width(&painter, &font, &txt);
     let tempo_r = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(val_x + val_w + 2.0, rect.bottom()));
     let resp = ui.interact(tempo_r, ui.id().with("vc2_status_tempo"), Sense::click_and_drag());
-    let key = typing_key(ui, "vc2_status_tempo");
+    let key = status_typing_key(ui, "vc2_status_tempo");
     if typed::alt_clicked(ui, &resp) {
         params::set_tempo(st, actions, 1200);
     } else if !typed::is_open(ui.ctx(), key) {

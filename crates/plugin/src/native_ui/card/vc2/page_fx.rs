@@ -7,6 +7,7 @@ use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Stroke, Vec2};
 use super::params;
 use crate::native_ui::card::{self, CardUiState, Param};
 use crate::native_ui::kit::{self, RingSize};
+use crate::native_ui::typed;
 use crate::native_ui::theme::{self, font_mono};
 use crate::native_ui::NativeAction;
 
@@ -87,7 +88,8 @@ fn type_stepper(ui: &mut egui::Ui, id: &str, pos: Pos2, st: &mut CardUiState, ac
     let painter = ui.painter().clone();
     let font = font_mono(&painter, 40.0);
     let text = p.show.text(i32::from(st.value(p)));
-    let w = kit::text_width(&painter, &font, &text);
+    let at = kit::text_rect(&painter, Pos2::new(pos.x + 22.0, pos.y), Align2::LEFT_CENTER, &text, font.clone());
+    let w = at.width();
     let num_x = pos.x + 22.0;
     let dec = Rect::from_center_size(Pos2::new(pos.x + 8.0, pos.y), Vec2::new(20.0, 36.0));
     let inc = Rect::from_center_size(Pos2::new(num_x + w + 14.0, pos.y), Vec2::new(20.0, 36.0));
@@ -95,12 +97,24 @@ fn type_stepper(ui: &mut egui::Ui, id: &str, pos: Pos2, st: &mut CardUiState, ac
 
     let dec_resp = ui.interact(dec, ui.id().with(("vc2_fx_dec", id)), egui::Sense::click());
     let inc_resp = ui.interact(inc, ui.id().with(("vc2_fx_inc", id)), egui::Sense::click());
-    let num_resp = ui.interact(num_hit, ui.id().with(("vc2_fx_num", id)), egui::Sense::hover());
+    let num_resp = ui.interact(num_hit, ui.id().with(("vc2_fx_num", id)), egui::Sense::click());
 
     let col = |hot: bool| if hot { theme::INK } else { theme::INK_SEC };
     kit::draw_chevron(&painter, dec.center(), 9.0, -1, col(dec_resp.hovered()));
     kit::draw_chevron(&painter, inc.center(), 9.0, 1, col(inc_resp.hovered()));
-    painter.text(Pos2::new(num_x, pos.y), Align2::LEFT_CENTER, text, font, theme::INK);
+    // The type number types in by double-click as shown; Alt-click returns it to the card's reference.
+    let read = |t: &str| typed::read(t, i32::from(p.min), i32::from(p.max), &|raw: i32| p.show.text(raw));
+    let entry = typed::name_entry(ui, &num_resp, at, &text, &read, false);
+    if let Some(v) = entry.value {
+        st.set(actions, p.offset, v.clamp(i32::from(p.min), i32::from(p.max)) as u8);
+    } else if typed::alt_clicked(ui, &num_resp)
+        && let Some(reference) = st.reference_value(p).filter(|&r| r != st.value(p))
+    {
+        st.set(actions, p.offset, reference);
+    }
+    if !entry.editing {
+        painter.text(Pos2::new(num_x, pos.y), Align2::LEFT_CENTER, &text, font, theme::INK);
+    }
 
     if dec_resp.clicked() {
         super::step_param(st, actions, p, -1);
@@ -111,5 +125,39 @@ fn type_stepper(ui: &mut egui::Ui, id: &str, pos: Pos2, st: &mut CardUiState, ac
         if s != 0 {
             super::step_param(st, actions, p, s);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_ui::card::sample_state;
+    use crate::native_ui::typed::harness::{Screen, click};
+    use nih_plug_egui::egui::{Modifiers, Pos2};
+    use vxt_engine::card_sysex::Model;
+
+    /// One frame of the type stepper `MFX_TYPE` at `pos`; returns the frame's root id.
+    fn stepper_frame(s: &mut Screen, st: &mut CardUiState, actions: &mut Vec<NativeAction>, events: Vec<nih_plug_egui::egui::Event>, modifiers: Modifiers) -> egui::Id {
+        let mut root = None;
+        s.frame(events, modifiers, |ui| {
+            root = Some(ui.id());
+            type_stepper(ui, "mfx", Pos2::new(100.0, 100.0), st, actions, &params::MFX_TYPE);
+        });
+        root.expect("the stepper was drawn")
+    }
+
+    /// Alt-click on the FX type number returns it to the card's reference: the value the card loaded with.
+    #[test]
+    fn alt_click_on_the_fx_type_number_returns_it_to_the_card_reference() {
+        let mut s = Screen::new();
+        let mut st = sample_state(Model::Vc2, |_| 5);
+        let mut actions = Vec::new();
+        let p = params::MFX_TYPE;
+        st.set(&mut actions, p.offset, 9);
+        assert_eq!(st.value(&p), 9);
+        let root = stepper_frame(&mut s, &mut st, &mut actions, vec![], Modifiers::NONE);
+        let at = s.ctx.read_response(root.with(("vc2_fx_num", "mfx"))).expect("laid out").rect.center();
+        stepper_frame(&mut s, &mut st, &mut actions, click(at, Modifiers::ALT), Modifiers::ALT);
+        assert_eq!(st.value(&p), 5, "Alt-click returns the type to the card's reference");
     }
 }
