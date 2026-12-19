@@ -31,10 +31,18 @@ pub(crate) fn hand_plan(step: StepInfo, key: Key) -> Option<Plan> {
 }
 
 /// Emit the effect of the non-branch instruction `op` (raw `raw` at `pc`) on the guest state.
-/// Only instructions [`lowered`] accepts reach here.
+/// Only instructions [`lowered`] accepts reach here, and every one of them has an arm below (the
+/// branches are emitted by the region's control flow, never here): widening `lowered` without
+/// an arm here panics when the guest code is compiled instead of emitting nothing.
 pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, pc: u32) {
     let _ = (e, raw, pc);
-    debug_assert_eq!(op, Op::Nop, "not lowered: {op:?}");
+    match op {
+        Op::Nop => {}
+        Op::Bt | Op::Bf | Op::BtS | Op::BfS | Op::Bra | Op::Bsr | Op::Braf | Op::Bsrf | Op::Jmp | Op::Jsr | Op::Rts => {
+            unreachable!("{op:?} is a branch: the region emits it, not lower::simple")
+        }
+        _ => unreachable!("{op:?} is not lowered: lower::simple has no arm for it"),
+    }
 }
 
 /// Where an unconditional delayed branch leaves the next PC.

@@ -691,6 +691,7 @@ impl Emit for A64 {
             self.give_back(t);
         }
     }
+
     fn add_cycles(&mut self, n: u32) {
         self.add_counter(CYCLES, n);
     }

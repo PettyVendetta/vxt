@@ -166,6 +166,7 @@ impl X64 {
             }
         }
     }
+
     fn push(&mut self, r: u8) {
         x64!(self.ops ; push Rq(r));
     }
@@ -793,6 +794,7 @@ impl Emit for X64 {
             x64!(self.ops ; mov QWORD [Rq(b) + off], Rq(s));
         }
     }
+
     fn add_cycles(&mut self, n: u32) {
         self.add_counter(CYCLES, n);
     }
