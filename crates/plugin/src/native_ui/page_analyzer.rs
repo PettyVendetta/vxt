@@ -76,7 +76,12 @@ const SCOPE_BOT: f32 = 363.0;
 const METER_L_Y: f32 = 199.0;
 const METER_R_Y: f32 = 217.0;
 const TRACK_X0: f32 = 18.0;
-const TRACK_X1: f32 = 549.0;
+/// The meters' readouts: set at 8 pt with 0.8 pt spacing, right-aligned at the content's edge. The
+/// widest readout the meter can show is `READOUT_WIDEST`; the track ends `TRACK_GAP` left of it.
+const READOUT_SIZE: f32 = 8.0;
+const READOUT_SPACING: f32 = 0.8;
+const READOUT_WIDEST: &str = "-119.9 DB";
+const TRACK_GAP: f32 = 8.0;
 const DIVIDER_Y: f32 = 247.0;
 const SCOPE_TITLE_Y: f32 = 259.0;
 /// The phase bar's top and bottom edges.
@@ -386,10 +391,24 @@ fn index_x(area: Rect, i: usize, n: usize) -> f32 {
     area.left() + i as f32 / (n - 1) as f32 * area.width()
 }
 
-/// The meters' scale: `((db + 60) / 60)^1.6` across the track, as an x relative to the page.
-fn meter_x(db: f32) -> f32 {
+/// Width of a meter readout in its font, with the spacing between its characters.
+fn readout_width(painter: &Painter, text: &str) -> f32 {
+    let font = font_mono(painter, READOUT_SIZE);
+    let gaps = text.chars().count().saturating_sub(1) as f32;
+    kit::text_width(painter, &font, text) + READOUT_SPACING * gaps
+}
+
+/// The meter tracks' right end: `TRACK_GAP` left of the widest readout's left edge, so no readout
+/// touches the track.
+fn track_x1(painter: &Painter) -> f32 {
+    WIDTH - readout_width(painter, READOUT_WIDEST) - TRACK_GAP
+}
+
+/// The meters' scale: `((db + 60) / 60)^1.6` across the track ending at `x1`, as an x relative to
+/// the page.
+fn meter_x(db: f32, x1: f32) -> f32 {
     let t = ((db + 60.0) / 60.0).clamp(0.0, 1.0).powf(1.6);
-    TRACK_X0 + t * (TRACK_X1 - TRACK_X0)
+    TRACK_X0 + t * (x1 - TRACK_X0)
 }
 
 /// The dotted grid inside a box: a dot at each interior division of its columns and rows.
@@ -543,6 +562,7 @@ fn fill_below(painter: &Painter, curve: &[Pos2], bottom: f32, color: Color32) {
 /// The L and R meters: a track with the RMS fill, the peak dot, the RMS value at the right, and the
 /// scale ticks under the R track.
 fn meters(painter: &Painter, rect: Rect, view: &View) {
+    let x1 = track_x1(painter);
     for (y, label, meter) in [
         (METER_L_Y, "L", view.meters[0]),
         (METER_R_Y, "R", view.meters[1]),
@@ -557,10 +577,10 @@ fn meters(painter: &Painter, rect: Rect, view: &View) {
             theme::INK_SEC,
         );
         painter.line_segment(
-            [at(rect, TRACK_X0, y), at(rect, TRACK_X1, y)],
+            [at(rect, TRACK_X0, y), at(rect, x1, y)],
             Stroke::new(1.0_f32, theme::HAIRLINE_HI),
         );
-        let rms_x = meter_x(meter.rms_db);
+        let rms_x = meter_x(meter.rms_db, x1);
         painter.line_segment(
             [at(rect, TRACK_X0, y), at(rect, rms_x, y)],
             Stroke::new(3.5_f32, theme::INK),
@@ -570,7 +590,7 @@ fn meters(painter: &Painter, rect: Rect, view: &View) {
         } else {
             theme::INK
         };
-        painter.circle_filled(at(rect, meter_x(meter.peak_db), y), 2.6, peak_color);
+        painter.circle_filled(at(rect, meter_x(meter.peak_db, x1), y), 2.6, peak_color);
         // At the floor the readout is "-INF DB", which keeps clear of the track's end.
         let value = if meter.rms_db <= -119.5 {
             "-INF DB".to_owned()
@@ -588,7 +608,7 @@ fn meters(painter: &Painter, rect: Rect, view: &View) {
         );
     }
     for db in METER_TICKS {
-        let x = meter_x(db);
+        let x = meter_x(db, x1);
         painter.line_segment(
             [at(rect, x, METER_R_Y + 8.0), at(rect, x, METER_R_Y + 12.0)],
             Stroke::new(1.0_f32, theme::INK_MUTED),
@@ -902,5 +922,32 @@ mod tests {
         assert_eq!(rate_label(88_200.0), "88.2K");
         assert_eq!(rate_label(96_000.0), "96K");
         assert_eq!(rate_label(192_000.0), "192K");
+    }
+
+    /// Each readout's left edge clears the track's right end by `TRACK_GAP`, measured in the real
+    /// font. The epsilon absorbs f32 rounding in the two sums.
+    #[test]
+    fn meter_readouts_clear_the_track() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::skin::fonts());
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let painter = ui.painter();
+                    let x1 = track_x1(painter);
+                    for text in ["-0.0 DB", "-20.4 DB", "-119.9 DB", "-INF DB"] {
+                        let left = WIDTH - readout_width(painter, text);
+                        assert!(
+                            left - x1 >= TRACK_GAP - 1e-3,
+                            "{text}: its left edge {left} is under {TRACK_GAP} pt from the track end {x1}"
+                        );
+                    }
+                });
+        });
     }
 }
