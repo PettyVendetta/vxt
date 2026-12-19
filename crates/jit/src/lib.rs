@@ -116,6 +116,8 @@ pub struct RunOutcome {
     /// Exit reasons seen during the run (`runtime::EXIT_*` bits).
     pub exit: u8,
     /// Compiled block functions entered during the run (a chained or looped pass counts once).
+    /// The hand-written backend counts its in-code chains only in code compiled with profile
+    /// counters; otherwise its runs count one entry each.
     pub entries: u64,
 }
 

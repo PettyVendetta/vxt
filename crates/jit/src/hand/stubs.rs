@@ -609,4 +609,64 @@ mod tests {
         assert_eq!((out.cycles, out.steps), (0x1234, 3));
         assert_eq!(format!("{cpu:?}"), format!("{expect:?}"));
     }
+
+    /// The pointer operations of the chain: `load_mem` of each width (to the register that holds
+    /// the base, too), `add_index64` from a register, an immediate and the x86-64 `S(3)` slot (into
+    /// its own base, too), `mov64` with all four halves set, and `store_mem64`. The data is in
+    /// `r_bank`, which no guest register has as its home on either architecture.
+    #[test]
+    fn pointer_operations() {
+        let mut rig = Rig::new();
+        let r = |n| V::G(Gr::R(n));
+        let limit = offset_of!(BlockCtx, step_limit) as i32;
+        let bank = offset_of!(Cpu, r_bank) as i32;
+        let code = Rig::build(0, |e| {
+            e.load_ctx64(V::S(1), crate::hand::emit::CTX_CPU);
+            e.load_mem(4, V::S(0), V::S(1), bank + 4 * 3);
+            e.mov(r(0), V::S(0));
+            e.load_mem(1, V::S(2), V::S(1), bank + 4 * 5 + 1);
+            e.mov(r(1), V::S(2));
+            e.load_mem(8, V::S(0), V::S(1), bank + 4 * 6);
+            e.store_ctx64(limit, V::S(0));
+            e.load_ctx(r(2), limit);
+            e.load_ctx(r(3), limit + 4);
+            e.add_index64(V::S(0), V64::S(1), V::Imm(3), 2);
+            e.load_mem(4, V::S(0), V::S(0), bank);
+            e.mov(r(4), V::S(0));
+            e.mov(V::S(3), V::Imm(2));
+            e.add_index64(V::S(2), V64::S(1), V::S(3), 3);
+            e.load_mem(4, V::S(2), V::S(2), bank);
+            e.mov(r(5), V::S(2));
+            e.mov(V::S(0), V::Imm(5));
+            e.add_index64(V::S(2), V64::S(1), V::S(0), 1);
+            e.load_mem(4, V::S(2), V::S(2), bank);
+            e.mov(r(6), V::S(2));
+            e.add_index64(V::S(1), V64::S(1), V::Imm(1), 4);
+            e.load_mem(4, V::S(0), V::S(1), bank);
+            e.mov(r(7), V::S(0));
+            e.load_ctx64(V::S(1), crate::hand::emit::CTX_CPU);
+            e.mov64(V::S(2), 0x1234_5678_9ABC_DEF0);
+            e.store_mem64(V::S(1), bank + 8, V::S(2));
+            e.leave();
+        });
+        let mut cpu = patterned_cpu(0, false, false);
+        for (i, b) in cpu.r_bank.iter_mut().enumerate() {
+            *b = 0x0102_0304u32.wrapping_mul(i as u32 + 3) ^ 0x8040_2010;
+        }
+        let rb = cpu.r_bank;
+        let mut expect = cpu.clone();
+        expect.r[0] = rb[3];
+        expect.r[1] = (rb[5] >> 8) & 0xFF;
+        expect.r[2] = rb[6];
+        expect.r[3] = rb[7];
+        expect.r[4] = rb[3];
+        expect.r[5] = rb[4];
+        expect.r[6] = rb[2] >> 16 | rb[3] << 16;
+        expect.r[7] = rb[4];
+        expect.r_bank[2] = 0x9ABC_DEF0;
+        expect.r_bank[3] = 0x1234_5678;
+        let chain = Chain { cycle_limit: u64::MAX, step_limit: u64::MAX };
+        rig.run(&code, &mut cpu, &mut host(), chain);
+        assert_eq!(format!("{cpu:?}"), format!("{expect:?}"));
+    }
 }

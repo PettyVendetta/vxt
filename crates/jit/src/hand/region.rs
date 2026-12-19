@@ -1,81 +1,661 @@
-//! Code generation of a region for the hand-written backend.
+//! Code generation of a region for the hand-written backend: one fragment with a head per unit.
 //!
-//! Every step is one call to the step helper (`jit_step`, through [`Emit::call_helper`]): the
-//! helper runs the interpreter's step and keeps `cpu.pc`, `cpu.cur_pc`, `cpu.in_slot`,
-//! `ctx.cycles`, `ctx.steps` and `ctx.last_pc` current, so the fragment stores nothing of its own
-//! when it leaves. A unit is left (back to the entry stub, which ends the run):
+//! The control flow follows `codegen` rule for rule (see its module docs): a unit runs its steps,
+//! then continues in a native loop, along a region edge, or through the link table (a chain), or
+//! leaves the run. Every head is an entry of its own (the region's aliases enter at theirs), and
+//! the guest registers stay in their host registers across all of it.
 //!
-//! * when a step's exit bit is set (a device access, a code-page write, an exception),
-//! * in exact timing, before a step after the first whose worst-case end does not come strictly
-//!   before the cycle limit (`cycles + step_cycles >= cycle_limit`, as `codegen::emit_step_fits`),
-//!   exactly as after the previous step,
-//! * after a branch in the middle of the unit whose PC is not the next step's (a taken side exit),
-//! * at the unit's end.
+//! Steps that [`lower::hand_plan`] accepts are emitted inline; the others are one helper call each
+//! (`Emit::call_helper`), which runs the interpreter's step on the state in memory.
 //!
-//! The fragment's entry checks nothing: as with the Cranelift backend, the dispatcher checks the
-//! entry budget before a run. Each unit's head is an entry of its own (the region's aliases).
+//! **Run state.** The run counters live in host registers. The CPU's `pc`, `cur_pc`, `in_slot` and
+//! the context's `last_pc` live in memory, but inline steps defer them, as `inline::MetaState` does:
+//! [`St`] holds the cycles and steps not yet added to the counters and, after an inline step, the
+//! values of the four fields at compile time ([`Meta::Known`]). A unit head, a native loop's head and
+//! every helper call see them materialized (memory exact); an exit stores them; a chain stores
+//! `pc` and `last_pc` but leaves `cur_pc` and `in_slot` to the successor's first step (which always
+//! sets both), and the path that does not chain stores them.
+//!
+//! **Budgets.** Region edges, native loop passes and chains enter only while `cycles + margin <
+//! cycle_limit` and `steps + their steps <= step_limit` (`codegen::entry_margin`); native loops and
+//! chains also leave when the target's stop bit is set. In exact timing every step after a unit's
+//! first leaves before it runs when its worst case would reach the cycle limit
+//! (`codegen::emit_step_fits`).
 
-use sh4::cpu::jit_layout as cpu_off;
-use sh4::decode::{Op, decode};
+use std::cell::Cell;
+use std::mem::{offset_of, size_of};
+
+use sh4::cpu::{jit_layout as cpu_off, sr};
+use sh4::decode::{Op, decode, n};
 
 use super::HandCode;
-use super::emit::{Alu, CTX_CYCLE_LIMIT, Cond, Emit, HostEmitter, V, V64};
+use super::emit::{
+    Alu, CTX_CHAINS, CTX_CYCLE_LIMIT, CTX_LAST_PC, CTX_LINK_HITS, CTX_LINKS, CTX_STEP_LIMIT, CTX_STOPS, Cond, Emit,
+    HostEmitter, Label, V, V64,
+};
+use super::lower::{self, Target, hand_plan};
+use super::regmap::Gr;
+use crate::codegen::{SITE_EDGE, SITE_EXIT, SITE_UNIT, entry_margin, may_chain_after, step_cycles, unit_loop_head};
 use crate::discover::StepInfo;
+use crate::inline::{Mode, Plan, branch_target};
 use crate::region::Region;
+use crate::runtime::{Link, STOP_BITS};
+use crate::{DIRECT_SLOTS, Key};
 
 /// Alignment of a fragment in the arena.
 const ALIGN: usize = 16;
 
-/// The most cycles `step` can take: 2 for a delayed branch with its slot, else 1 (the
-/// conservative per-step check of exact timing, as `codegen::step_cycles`).
-fn step_cycles(step: StepInfo) -> u32 {
-    if step.delayed { 2 } else { 1 }
+// The chain scales a slot index by 16 to reach its link.
+const _: () = assert!(size_of::<Link>() == 16);
+
+const PC: i32 = cpu_off::PC as i32;
+const CUR_PC: i32 = cpu_off::CUR_PC as i32;
+const IN_SLOT: i32 = cpu_off::IN_SLOT as i32;
+const SR: i32 = cpu_off::SR as i32;
+
+/// Where the next PC is after an inline step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pc {
+    /// Known at compile time, not stored yet.
+    Const(u32),
+    /// Already in `cpu.pc` (a branch target read at run time).
+    Mem,
 }
 
-/// Whether `step` may leave the CPU's PC anywhere other than the next instruction: a delayed
-/// branch (with its slot) or a non-delayed conditional branch.
-fn may_branch(step: StepInfo) -> bool {
-    step.delayed || matches!(decode(step.raw), Op::Bt | Op::Bf)
+/// Where `pc`, `cur_pc`, `in_slot` and `last_pc` are (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Meta {
+    /// Memory holds all four.
+    Mem,
+    /// The values after the last inline step, not stored yet (`pc` may be, see [`Pc`]).
+    Known { next: Pc, cur_pc: u32, in_slot: bool, last_pc: u32 },
+}
+
+/// The deferred run state at a point of the code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct St {
+    /// Cycles not yet added to the cycle counter.
+    cycles: u32,
+    /// Steps not yet added to the step counter.
+    steps: u32,
+    meta: Meta,
+}
+
+impl St {
+    /// Everything in its home: the state at a unit's head and after a helper step.
+    const SETTLED: St = St { cycles: 0, steps: 0, meta: Meta::Mem };
+
+    /// After one more step of `cycles` cycles that leaves `meta`.
+    fn then(self, cycles: u32, meta: Meta) -> St {
+        St { cycles: self.cycles + cycles, steps: self.steps + 1, meta }
+    }
+
+    /// The next PC when it is known at compile time.
+    fn const_pc(self) -> Option<u32> {
+        match self.meta {
+            Meta::Known { next: Pc::Const(pc), .. } => Some(pc),
+            _ => None,
+        }
+    }
+}
+
+/// The state after a step at `pc` that does not branch (or a branch that is not taken).
+fn straight(pc: u32) -> Meta {
+    Meta::Known { next: Pc::Const(pc.wrapping_add(2)), cur_pc: pc, in_slot: false, last_pc: pc }
+}
+
+/// Code placed after the units, out of the hot path.
+enum Cold {
+    /// Store `st` and leave the run.
+    Exit { at: Label, st: St },
+    /// Store `st` (the state before the step at `pc`), run that step on the helper and leave the
+    /// run, whatever the helper returns.
+    Helper { at: Label, st: St, pc: u32 },
+}
+
+/// The state of one emission of a region.
+struct Gen<'a> {
+    e: HostEmitter,
+    region: &'a Region,
+    /// The head of each unit.
+    heads: Vec<Label>,
+    /// Leaves the run.
+    out: Label,
+    /// The chain threshold (see `codegen::compile_region_code`).
+    hot: Option<u64>,
+    /// The entry margin of the timing mode; zero is block timing, which also leaves out the per-step
+    /// cycle checks.
+    margin: u32,
+    /// Base address of the profile counters, or zero.
+    counters: u64,
+    /// The kind of each counter site so far: the units first, then edges and exits in emission order.
+    kinds: Vec<u8>,
+    cold: Vec<Cold>,
 }
 
 /// Generate the fragment of `region` (see the module docs). Unit 0's head is at offset 0.
 ///
-/// `hot` and `profile` take effect with in-code chaining and profile counters, which this
-/// backend does not emit yet: the fragment never chains, so it counts no chain attempts and has
-/// no counter sites. `block_timing` leaves out the per-step cycle checks.
+/// `hot`, when set, makes a chain into a block that reaches that many chain attempts leave for the
+/// dispatcher instead, which may then make the block a region. `profile` adds the counters, as
+/// absolute addresses in the code (profile code is never saved), and counts the run's in-code
+/// chains in `BlockCtx::chains`. `block_timing` selects the timing mode.
 ///
 /// # Errors
 /// Fails if the emitter cannot encode the fragment.
-pub(crate) fn compile(region: &Region, hot: Option<u64>, profile: bool, block_timing: bool) -> Result<HandCode, String> {
-    let _ = (hot, profile);
+pub(crate) fn compile(
+    region: &Region,
+    hot: Option<u64>,
+    profile: bool,
+    block_timing: bool,
+) -> Result<HandCode, String> {
+    let margin = u32::try_from(entry_margin(block_timing)).map_err(|e| e.to_string())?;
+    let code = generate(region, hot, margin, 0)?;
+    if !profile {
+        return Ok(code);
+    }
+    // The counters' address is compiled in: emit again with it. The array lives in the code's
+    // entry, which owns it.
+    let counters: Box<[Cell<u64>]> = (0..code.kinds.len()).map(|_| Cell::new(0)).collect();
+    let base = counters.as_ptr().expose_provenance() as u64;
+    let again = generate(region, hot, margin, base)?;
+    if again.kinds != code.kinds {
+        return Err("the counter sites differ between emissions".to_owned());
+    }
+    Ok(HandCode { counters, ..again })
+}
+
+/// One emission, with the counters at `counters` (zero: none).
+fn generate(
+    region: &Region,
+    hot: Option<u64>,
+    margin: u32,
+    counters: u64,
+) -> Result<HandCode, String> {
     let mut e = HostEmitter::new();
+    let heads = (0..region.units.len()).map(|_| e.label()).collect();
     let out = e.label();
-    let mut heads = Vec::with_capacity(region.units.len());
-    for (u, unit) in region.units.iter().enumerate() {
-        heads.push(e.offset());
-        let len = unit.steps.len();
-        for (i, &step) in unit.steps.iter().enumerate() {
-            e.set_fr_bank((unit.keys[i].bits() >> 2) & 1);
-            if i > 0 && !block_timing {
-                e.add64(V::S(0), V64::Cycles, step_cycles(step));
-                e.load_ctx64(V::S(1), CTX_CYCLE_LIMIT);
-                e.branch64(Cond::Uge, V64::S(0), V64::S(1), out);
+    let mut g = Gen {
+        e,
+        region,
+        heads,
+        out,
+        hot,
+        margin,
+        counters,
+        kinds: vec![SITE_UNIT; region.units.len()],
+        cold: Vec::new(),
+    };
+    let mut offsets = Vec::with_capacity(region.units.len());
+    for u in 0..region.units.len() {
+        offsets.push(g.e.offset());
+        g.unit(u);
+    }
+    for cold in std::mem::take(&mut g.cold) {
+        match cold {
+            Cold::Exit { at, mut st } => {
+                g.e.bind(at);
+                g.materialize(&mut st);
+                g.e.leave();
             }
-            e.call_helper(step.pc);
-            e.alu(Alu::And, V::S(0), V::S(0), V::Imm(1));
-            e.branch(Cond::Ne, V::S(0), V::Imm(0), out);
-            if i + 1 < len && may_branch(step) {
-                e.load_cpu(V::S(0), cpu_off::PC as i32);
-                e.branch(Cond::Ne, V::S(0), V::Imm(unit.steps[i + 1].pc), out);
+            Cold::Helper { at, mut st, pc } => {
+                g.e.bind(at);
+                g.materialize(&mut st);
+                g.e.call_helper(pc);
+                g.e.leave();
             }
-        }
-        // The last unit falls through to `out`.
-        if u + 1 < region.units.len() {
-            e.jump(out);
         }
     }
-    e.bind(out);
-    e.leave();
-    let bytes = e.finish()?;
-    Ok(HandCode { bytes, align: ALIGN, kinds: Vec::new(), heads })
+    g.e.bind(g.out);
+    g.e.leave();
+    let Gen { e, kinds, .. } = g;
+    Ok(HandCode { bytes: e.finish()?, align: ALIGN, kinds, heads: offsets, counters: Box::new([]) })
+}
+
+impl Gen<'_> {
+    /// A new counter site of `kind`; returns its index.
+    fn site(&mut self, kind: u8) -> usize {
+        self.kinds.push(kind);
+        self.kinds.len() - 1
+    }
+
+    /// Add one to counter `site` when profiling. Uses `S(1)` and `S(2)`.
+    fn bump(&mut self, site: usize) {
+        if self.counters == 0 {
+            return;
+        }
+        self.e.mov64(V::S(2), self.counters + 8 * site as u64);
+        self.e.load_mem(8, V::S(1), V::S(2), 0);
+        self.e.add64(V::S(1), V64::S(1), 1);
+        self.e.store_mem64(V::S(2), 0, V::S(1));
+    }
+
+    /// Add the deferred cycles and steps to the counters.
+    fn settle_counts(&mut self, st: &mut St) {
+        if st.cycles != 0 {
+            self.e.add_cycles(st.cycles);
+        }
+        if st.steps != 0 {
+            self.e.add_steps(st.steps);
+        }
+        st.cycles = 0;
+        st.steps = 0;
+    }
+
+    /// Store the run state: the counters always; with known meta `last_pc` and `pc`, and with
+    /// `full` also `cur_pc` and `in_slot`. The meta stays as it is, for [`Gen::store_tail_meta`].
+    fn store_state(&mut self, st: &mut St, full: bool) {
+        self.settle_counts(st);
+        if let Meta::Known { next, cur_pc, in_slot, last_pc } = st.meta {
+            self.e.store_ctx(CTX_LAST_PC, V::Imm(last_pc));
+            if let Pc::Const(pc) = next {
+                self.e.store_cpu(PC, V::Imm(pc));
+            }
+            if full {
+                self.e.store_cpu(CUR_PC, V::Imm(cur_pc));
+                self.e.store_cpu8(IN_SLOT, V::Imm(u32::from(in_slot)));
+            }
+        }
+    }
+
+    /// Store `cur_pc` and `in_slot`, which `store_state(.., false)` left out.
+    fn store_tail_meta(&mut self, st: St) {
+        if let Meta::Known { cur_pc, in_slot, .. } = st.meta {
+            self.e.store_cpu(CUR_PC, V::Imm(cur_pc));
+            self.e.store_cpu8(IN_SLOT, V::Imm(u32::from(in_slot)));
+        }
+    }
+
+    /// Store everything: the state of a merge point (a head) and of every exit.
+    fn materialize(&mut self, st: &mut St) {
+        self.store_state(st, true);
+        st.meta = Meta::Mem;
+    }
+
+    /// A label that stores `st` and leaves the run.
+    fn exit_to(&mut self, st: St) -> Label {
+        if st == St::SETTLED {
+            return self.out;
+        }
+        let at = self.e.label();
+        self.cold.push(Cold::Exit { at, st });
+        at
+    }
+
+    /// Jump to `fail` unless `cycles + extra < cycle_limit`. Uses `S(0)` and `S(2)`.
+    fn cycles_fit(&mut self, extra: u32, fail: Label) {
+        self.e.load_ctx64(V::S(2), CTX_CYCLE_LIMIT);
+        if extra == 0 {
+            self.e.branch64(Cond::Uge, V64::Cycles, V64::S(2), fail);
+        } else {
+            self.e.add64(V::S(0), V64::Cycles, extra);
+            self.e.branch64(Cond::Uge, V64::S(0), V64::S(2), fail);
+        }
+    }
+
+    /// Jump to `fail` unless `steps + extra <= step_limit`. Uses `S(0)` and `S(2)`.
+    fn steps_fit(&mut self, extra: u32, fail: Label) {
+        self.e.add64(V::S(0), V64::Steps, extra);
+        self.e.load_ctx64(V::S(2), CTX_STEP_LIMIT);
+        self.e.branch64(Cond::Ugt, V64::S(0), V64::S(2), fail);
+    }
+
+    /// Emit unit `u`: its steps, then its end (a native loop, region edges, or a chain or exit).
+    fn unit(&mut self, u: usize) {
+        let region = self.region;
+        let unit = &region.units[u];
+        let steps = &unit.steps;
+        let len = steps.len();
+        self.e.bind(self.heads[u]);
+        self.bump(u);
+        let mut st = St::SETTLED;
+        let cur = unit.end;
+        let last = steps[len - 1];
+        let loop_head = unit_loop_head(unit);
+        let mut loop_label = None;
+        for (i, &step) in steps.iter().enumerate() {
+            if loop_head == Some(i) {
+                if i == 0 {
+                    loop_label = Some(self.heads[u]);
+                } else {
+                    self.materialize(&mut st);
+                    let l = self.e.label();
+                    self.e.bind(l);
+                    loop_label = Some(l);
+                }
+            }
+            if i > 0 && self.margin > 0 {
+                // Exact timing: the step runs only when it ends strictly before the cycle limit;
+                // otherwise the run leaves here, exactly as after step `i - 1`.
+                self.step_fits(st, step);
+            }
+            let key = unit.keys[i];
+            self.e.set_fr_bank((key.bits() >> 2) & 1);
+            let op = decode(step.raw);
+            if i + 1 < len && matches!(op, Op::Bt | Op::Bf) {
+                self.side_branch(&mut st, step, op, key);
+            } else if i + 1 == len
+                && may_chain_after(step)
+                && let Some(Plan::Branch { op: br @ (Op::Bt | Op::Bf | Op::BtS | Op::BfS), slot }) =
+                    hand_plan(step, key)
+            {
+                self.conditional_end(st, u, step, br, slot, loop_head, loop_label);
+                return;
+            } else if i + 1 == len && !step.delayed && op == Op::LdcSr && Mode::of(key).md {
+                self.ldc_sr_fast(&mut st, step);
+            } else {
+                self.step(&mut st, step, key);
+            }
+        }
+        if !may_chain_after(last) || (decode(last.raw) == Op::LdcSr && !Mode::of(cur).md) {
+            self.materialize(&mut st);
+            self.e.leave();
+            return;
+        }
+        self.finish_unit_exit(st, u, loop_head, loop_label);
+    }
+
+    /// The exact-timing check before a step after a unit's first: leave with `st` when the step's
+    /// worst case would reach the cycle limit. Uses `S(0)` and `S(1)`.
+    fn step_fits(&mut self, st: St, step: StepInfo) {
+        let worst = st.cycles + step_cycles(step) as u32;
+        self.e.add64(V::S(0), V64::Cycles, worst);
+        self.e.load_ctx64(V::S(1), CTX_CYCLE_LIMIT);
+        let exit = self.exit_to(st);
+        self.e.branch64(Cond::Uge, V64::S(0), V64::S(1), exit);
+    }
+
+    /// One step that is neither a side exit nor a unit's conditional end.
+    fn step(&mut self, st: &mut St, step: StepInfo, key: Key) {
+        match hand_plan(step, key) {
+            Some(Plan::Simple(op)) => {
+                lower::simple(&mut self.e, op, step.raw, step.pc);
+                *st = st.then(1, straight(step.pc));
+            }
+            Some(Plan::Branch { op, slot: Some(slot) }) if !matches!(op, Op::BtS | Op::BfS) => {
+                let next = match lower::delayed(&mut self.e, step, op, slot) {
+                    Target::Const(pc) => Pc::Const(pc),
+                    Target::InCpu => Pc::Mem,
+                };
+                let slot_pc = step.pc.wrapping_add(2);
+                *st = st.then(2, Meta::Known { next, cur_pc: slot_pc, in_slot: true, last_pc: step.pc });
+            }
+            // A conditional branch reaches here only where `unit` does not split it, which it does
+            // wherever one can be inline: the helper is always exact.
+            _ => self.helper_step(st, step.pc),
+        }
+    }
+
+    /// Run the step at `pc` on the helper: memory exact before, the counters and every pinned
+    /// register reloaded after; the run leaves when the helper says so.
+    fn helper_step(&mut self, st: &mut St, pc: u32) {
+        self.materialize(st);
+        self.e.call_helper(pc);
+        self.e.alu(Alu::And, V::S(0), V::S(0), V::Imm(1));
+        self.e.branch(Cond::Ne, V::S(0), V::Imm(0), self.out);
+        *st = St::SETTLED;
+    }
+
+    /// Jump to `l` when the branch `op` (BT, BF, BT/S or BF/S) is not taken.
+    fn unless_taken(&mut self, op: Op, l: Label) {
+        let c = if matches!(op, Op::Bt | Op::BtS) { Cond::Eq } else { Cond::Ne };
+        self.e.branch(c, V::G(Gr::T), V::Imm(0), l);
+    }
+
+    /// A BT or BF in the middle of a unit. Taken, the state is set for the target: a region edge
+    /// when the target is a unit of the region, otherwise the run chains or leaves under `key`. Not
+    /// taken, the unit goes on.
+    fn side_branch(&mut self, st: &mut St, step: StepInfo, op: Op, key: Key) {
+        let cont = self.e.label();
+        self.unless_taken(op, cont);
+        let target = branch_target(step.pc, step.raw, false);
+        let mut taken =
+            st.then(1, Meta::Known { next: Pc::Const(target), cur_pc: step.pc, in_slot: false, last_pc: step.pc });
+        if let Some(t) = self.region.target(target, key) {
+            self.materialize(&mut taken);
+            let fail = self.e.label();
+            self.edge(t, None, fail);
+            self.e.bind(fail);
+        }
+        self.leave_chain(taken, key);
+        self.e.bind(cont);
+        *st = st.then(1, straight(step.pc));
+    }
+
+    /// A conditional branch (BT, BF, BT/S, BF/S) at the end of unit `u`: both sides have a PC known
+    /// at compile time, and each goes on to the loop-back, region edge and chain tests of the end.
+    #[allow(clippy::too_many_arguments, reason = "the unit's end, one value each")]
+    fn conditional_end(
+        &mut self,
+        st: St,
+        u: usize,
+        step: StepInfo,
+        op: Op,
+        slot: Option<Op>,
+        loop_head: Option<usize>,
+        loop_label: Option<Label>,
+    ) {
+        let not_taken = self.e.label();
+        self.unless_taken(op, not_taken);
+        let target = branch_target(step.pc, step.raw, false);
+        let taken = if let Some(slot) = slot {
+            let slot_pc = step.pc.wrapping_add(2);
+            lower::simple(&mut self.e, slot, step.slot, slot_pc);
+            st.then(2, Meta::Known { next: Pc::Const(target), cur_pc: slot_pc, in_slot: true, last_pc: step.pc })
+        } else {
+            st.then(1, Meta::Known { next: Pc::Const(target), cur_pc: step.pc, in_slot: false, last_pc: step.pc })
+        };
+        self.finish_unit_exit(taken, u, loop_head, loop_label);
+        self.e.bind(not_taken);
+        self.finish_unit_exit(st.then(1, straight(step.pc)), u, loop_head, loop_label);
+    }
+
+    /// The end of a path through unit `u`: the native loop back, the region edges, then the chain
+    /// or the exit. Always ends in a jump.
+    fn finish_unit_exit(&mut self, mut st: St, u: usize, loop_head: Option<usize>, loop_label: Option<Label>) {
+        let region = self.region;
+        let unit = &region.units[u];
+        let cur = unit.end;
+        let const_pc = st.const_pc();
+        if let (Some(j), Some(head)) = (loop_head, loop_label)
+            && (const_pc.is_none() || const_pc == Some(unit.steps[j].pc))
+        {
+            let no_loop = self.e.label();
+            let pass = (unit.steps.len() - j) as u32;
+            self.loop_back(st, unit.steps[j].pc, pass, head, no_loop);
+            self.e.bind(no_loop);
+        }
+        if let Some(pc) = const_pc {
+            if let Some(t) = region.target(pc, cur) {
+                self.materialize(&mut st);
+                let fail = self.e.label();
+                self.edge(t, None, fail);
+                self.e.bind(fail);
+            }
+        } else {
+            let mut materialized = false;
+            for pc in region.end_candidates(u) {
+                let Some(t) = region.target(pc, cur) else {
+                    continue;
+                };
+                if !materialized {
+                    self.materialize(&mut st);
+                    materialized = true;
+                }
+                let fail = self.e.label();
+                self.edge(t, Some(pc), fail);
+                self.e.bind(fail);
+            }
+        }
+        self.leave_chain(st, cur);
+    }
+
+    /// The native loop test at the end of a unit: when the CPU's PC is `target` (the start of the
+    /// loop's head step), the pass of `pass` steps fits both budgets of the run and `target` is not
+    /// a stop, store the state and jump to `head`; otherwise jump to `no_loop` with `st` untouched.
+    fn loop_back(&mut self, st: St, target: u32, pass: u32, head: Label, no_loop: Label) {
+        if st.const_pc() != Some(target) {
+            self.e.load_cpu(V::S(0), PC);
+            self.e.branch(Cond::Ne, V::S(0), V::Imm(target), no_loop);
+        }
+        self.cycles_fit(st.cycles + self.margin, no_loop);
+        self.steps_fit(st.steps + pass, no_loop);
+        self.stop_test(Some(target), no_loop);
+        let mut taken = st;
+        self.materialize(&mut taken);
+        self.e.jump(head);
+    }
+
+    /// The test of a region edge to unit `t` (with the state materialized): when `pc` is given the
+    /// CPU's PC must be it, and the unit must fit both budgets of the run. Taken, jump to the unit's
+    /// head; otherwise to `fail`. Region edges have no stop test.
+    fn edge(&mut self, t: usize, pc: Option<u32>, fail: Label) {
+        let site = self.site(SITE_EDGE);
+        if let Some(pc) = pc {
+            self.e.load_cpu(V::S(0), PC);
+            self.e.branch(Cond::Ne, V::S(0), V::Imm(pc), fail);
+        }
+        self.cycles_fit(self.margin, fail);
+        let unit_steps = self.region.units[t].steps.len() as u32;
+        self.steps_fit(unit_steps, fail);
+        self.bump(site);
+        self.e.jump(self.heads[t]);
+    }
+
+    /// Leave the unit for the CPU's PC under `key`: store the run state, chain to the linked block
+    /// when the budgets allow, otherwise store the rest and leave the run.
+    fn leave_chain(&mut self, mut st: St, key: Key) {
+        self.store_state(&mut st, false);
+        let site = self.site(SITE_EXIT);
+        self.bump(site);
+        let no_chain = self.e.label();
+        self.chain(key, st.const_pc(), no_chain);
+        self.e.bind(no_chain);
+        self.store_tail_meta(st);
+        self.e.leave();
+    }
+
+    /// Jump to `stop` when the stop bit of the PC (`pc`, or `cpu.pc` when `None`) is set: bit
+    /// `(pc >> 1) & (STOP_BITS - 1)` of `BlockCtx::stops`. Uses `S(0)` to `S(2)`.
+    fn stop_test(&mut self, pc: Option<u32>, stop: Label) {
+        let e = &mut self.e;
+        if let Some(pc) = pc {
+            let bit = (pc >> 1) & (STOP_BITS as u32 - 1);
+            e.load_ctx64(V::S(1), CTX_STOPS);
+            e.load_mem(1, V::S(1), V::S(1), (bit >> 3) as i32);
+            e.alu(Alu::And, V::S(1), V::S(1), V::Imm(1 << (bit & 7)));
+            e.branch(Cond::Ne, V::S(1), V::Imm(0), stop);
+        } else {
+            e.load_cpu(V::S(0), PC);
+            e.alu(Alu::Shr, V::S(0), V::S(0), V::Imm(1));
+            e.alu(Alu::And, V::S(0), V::S(0), V::Imm(STOP_BITS as u32 - 1));
+            e.alu(Alu::Shr, V::S(2), V::S(0), V::Imm(3));
+            e.load_ctx64(V::S(1), CTX_STOPS);
+            e.add_index64(V::S(1), V64::S(1), V::S(2), 0);
+            e.load_mem(1, V::S(2), V::S(1), 0);
+            e.alu(Alu::And, V::S(1), V::S(0), V::Imm(7));
+            e.alu(Alu::Shr, V::S(2), V::S(2), V::S(1));
+            e.alu(Alu::And, V::S(2), V::S(2), V::Imm(1));
+            e.branch(Cond::Ne, V::S(2), V::Imm(0), stop);
+        }
+    }
+
+    /// The chain: the stop test of the PC, the slot `((pc >> 1) ^ (pc >> 13) ^ key) & (DIRECT_SLOTS -
+    /// 1)`, its chain-attempt counter when `hot` is set (reaching `hot` leaves), then the link must
+    /// be the block at the PC under `key`, linked, with `cycles + margin < cycle_limit` and `steps +
+    /// its steps <= step_limit`: jump to it. Anything else jumps to `no_chain`. `pc` is the CPU's
+    /// PC when known at compile time; otherwise it is read from `cpu.pc`, where the state is stored.
+    fn chain(&mut self, key: Key, pc: Option<u32>, no_chain: Label) {
+        let k = u32::from(key.bits());
+        self.stop_test(pc, no_chain);
+        // The link's address goes to S(1).
+        if let Some(pc) = pc {
+            let slot = ((pc >> 1) ^ (pc >> 13) ^ k) & (DIRECT_SLOTS as u32 - 1);
+            if let Some(hot) = self.hot {
+                self.e.load_ctx64(V::S(2), CTX_LINK_HITS);
+                self.e.add64(V::S(2), V64::S(2), 8 * slot);
+                self.count_attempt(hot, no_chain);
+            }
+            self.cycles_fit(self.margin, no_chain);
+            self.e.load_ctx64(V::S(1), CTX_LINKS);
+            self.e.add64(V::S(1), V64::S(1), 16 * slot);
+            self.e.load_mem(4, V::S(2), V::S(1), offset_of!(Link, pc) as i32);
+            self.e.branch(Cond::Ne, V::S(2), V::Imm(pc), no_chain);
+        } else {
+            let e = &mut self.e;
+            e.load_cpu(V::S(0), PC);
+            e.alu(Alu::Shr, V::S(1), V::S(0), V::Imm(1));
+            e.alu(Alu::Shr, V::S(2), V::S(0), V::Imm(13));
+            e.alu(Alu::Xor, V::S(1), V::S(1), V::S(2));
+            e.alu(Alu::Xor, V::S(1), V::S(1), V::Imm(k));
+            e.alu(Alu::And, V::S(1), V::S(1), V::Imm(DIRECT_SLOTS as u32 - 1));
+            if let Some(hot) = self.hot {
+                self.e.load_ctx64(V::S(2), CTX_LINK_HITS);
+                self.e.add_index64(V::S(2), V64::S(2), V::S(1), 3);
+                self.count_attempt(hot, no_chain);
+            }
+            self.cycles_fit(self.margin, no_chain);
+            let e = &mut self.e;
+            e.load_ctx64(V::S(2), CTX_LINKS);
+            e.add_index64(V::S(1), V64::S(2), V::S(1), 4);
+            e.load_cpu(V::S(0), PC);
+            e.load_mem(4, V::S(2), V::S(1), offset_of!(Link, pc) as i32);
+            e.branch(Cond::Ne, V::S(2), V::S(0), no_chain);
+        }
+        // The key in bits 0..8 of `key_steps`, the block's steps above.
+        self.e.load_mem(4, V::S(2), V::S(1), offset_of!(Link, key_steps) as i32);
+        self.e.alu(Alu::And, V::S(0), V::S(2), V::Imm(0xFF));
+        self.e.branch(Cond::Ne, V::S(0), V::Imm(k), no_chain);
+        self.e.alu(Alu::Shr, V::S(2), V::S(2), V::Imm(8));
+        self.e.add_index64(V::S(0), V64::Steps, V::S(2), 0);
+        self.e.load_ctx64(V::S(2), CTX_STEP_LIMIT);
+        self.e.branch64(Cond::Ugt, V64::S(0), V64::S(2), no_chain);
+        self.e.load_mem(8, V::S(0), V::S(1), offset_of!(Link, func) as i32);
+        self.e.branch64(Cond::Eq, V64::S(0), V64::Imm(0), no_chain);
+        if self.counters != 0 {
+            self.e.load_ctx64(V::S(1), CTX_CHAINS);
+            self.e.add64(V::S(1), V64::S(1), 1);
+            self.e.store_ctx64(CTX_CHAINS, V::S(1));
+        }
+        self.e.jump_to(V::S(0));
+    }
+
+    /// Add one to the chain-attempt counter at the address in `S(2)`, and jump to `no_chain` when it
+    /// reaches `hot`. Uses `S(0)` and `S(2)`.
+    fn count_attempt(&mut self, hot: u64, no_chain: Label) {
+        let e = &mut self.e;
+        e.load_mem(8, V::S(0), V::S(2), 0);
+        e.add64(V::S(0), V64::S(0), 1);
+        e.store_mem64(V::S(2), 0, V::S(0));
+        if let Ok(h) = u32::try_from(hot) {
+            e.branch64(Cond::Eq, V64::S(0), V64::Imm(h), no_chain);
+        } else {
+            e.mov64(V::S(2), hot);
+            e.branch64(Cond::Eq, V64::S(0), V64::S(2), no_chain);
+        }
+    }
+
+    /// `LDC Rm,SR` as the last, non-delayed step of a unit in privileged mode (see
+    /// `inline::InlineEmitter::emit_ldc_sr_fast`): when MD, RB, BL and FD keep their values, SR and
+    /// T take the new value inline and the unit ends as usual, except that a lower IMASK leaves the
+    /// run (the dispatcher checks interrupts again). Any change of those bits runs the step on the
+    /// helper from its start and leaves the run.
+    fn ldc_sr_fast(&mut self, st: &mut St, step: StepInfo) {
+        let rm = V::G(Gr::R(n(step.raw) as u8));
+        let slow = self.e.label();
+        self.cold.push(Cold::Helper { at: slow, st: *st, pc: step.pc });
+        let e = &mut self.e;
+        e.alu(Alu::And, V::S(0), rm, V::Imm(sr::VALID));
+        e.load_cpu(V::S(1), SR);
+        e.alu(Alu::Xor, V::S(2), V::S(1), V::S(0));
+        e.alu(Alu::And, V::S(2), V::S(2), V::Imm(sr::MD | sr::RB | sr::BL | sr::FD));
+        e.branch(Cond::Ne, V::S(2), V::Imm(0), slow);
+        e.store_cpu(SR, V::S(0));
+        e.alu(Alu::And, V::G(Gr::T), V::S(0), V::Imm(1));
+        *st = st.then(1, straight(step.pc));
+        let e = &mut self.e;
+        e.alu(Alu::And, V::S(1), V::S(1), V::Imm(sr::IMASK));
+        e.alu(Alu::And, V::S(0), V::S(0), V::Imm(sr::IMASK));
+        let unmasked = self.exit_to(*st);
+        self.e.branch(Cond::Ult, V::S(0), V::S(1), unmasked);
+    }
 }

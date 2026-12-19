@@ -8,6 +8,8 @@ pub(crate) mod arena;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) mod emit;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) mod lower;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod region;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) mod regmap;
@@ -16,20 +18,51 @@ pub(crate) mod stubs;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod x64;
 
+use std::cell::Cell;
+
 use arena::Arena;
+use sh4::decode::Op;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) use stubs::Stubs;
 
+use crate::inline::Mode;
+
+/// Whether the hand-written backend emits `op` inline in `mode`: so far the branches (BT, BF, BT/S,
+/// BF/S, BRA, BSR, BRAF, BSRF, JMP, JSR, RTS) and NOP, the one delay slot that keeps a delayed
+/// branch inline. A step whose plan holds any other instruction runs on the helper.
+pub(crate) fn lowered(op: Op, mode: Mode) -> bool {
+    let _ = mode;
+    matches!(
+        op,
+        Op::Nop
+            | Op::Bt
+            | Op::Bf
+            | Op::BtS
+            | Op::BfS
+            | Op::Bra
+            | Op::Bsr
+            | Op::Braf
+            | Op::Bsrf
+            | Op::Jmp
+            | Op::Jsr
+            | Op::Rts
+    )
+}
+
 /// A region's fragment, generated but not published.
 pub(crate) struct HandCode {
-    /// The machine code (position-independent, no relocations).
+    /// The machine code (position-independent, no relocations, unless compiled with profile
+    /// counters, whose address it holds).
     pub bytes: Vec<u8>,
     /// The alignment the code needs in the arena.
     pub align: usize,
-    /// The kind of each profile counter site (none yet).
+    /// The kind of each profile counter site (`codegen::SITE_*`), counted with or without counters.
     pub kinds: Vec<u8>,
     /// The offset of each unit's head in `bytes`; unit 0's is 0.
     pub heads: Vec<usize>,
+    /// The profile counters the code increments (empty without them). The code holds their address:
+    /// they must live as long as it.
+    pub counters: Box<[Cell<u64>]>,
 }
 
 /// The `Jit`'s state for the hand-written backend: the entry stub and where the synchronous path

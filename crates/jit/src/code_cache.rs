@@ -200,6 +200,7 @@ fn layout_offsets() -> Vec<(&'static str, usize)> {
         ("BlockCtx.link_hits", offset_of!(BlockCtx, link_hits)),
         ("BlockCtx.entry", offset_of!(BlockCtx, entry)),
         ("BlockCtx.helper", offset_of!(BlockCtx, helper)),
+        ("BlockCtx.chains", offset_of!(BlockCtx, chains)),
         ("Link.pc", offset_of!(Link, pc)),
         ("Link.key_steps", offset_of!(Link, key_steps)),
         ("Link.func", offset_of!(Link, func)),
@@ -1408,6 +1409,7 @@ mod tests {
             include_str!("hand/x64.rs"),
             include_str!("hand/stubs.rs"),
             include_str!("hand/region.rs"),
+            include_str!("hand/lower.rs"),
         ];
         let listed: HashSet<&str> = layout_offsets().iter().map(|(name, _)| *name).collect();
         let markers = [

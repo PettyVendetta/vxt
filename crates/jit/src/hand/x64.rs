@@ -73,6 +73,7 @@ macro_rules! by_cond {
 
 const RAX: u8 = 0;
 const RCX: u8 = 1;
+const RDX: u8 = 2;
 const RSP: u8 = 4;
 
 /// Offset of the `S(3)` slot from rsp inside a fragment: the entry stub's frame, above the return
@@ -155,6 +156,16 @@ impl X64 {
         }
     }
 
+    /// A scratch register that holds a 64-bit value (`S(0..=2)`, not the `S(3)` slot).
+    fn reg64(&mut self, v: V) -> Option<u8> {
+        match self.scratch64(v)? {
+            Loc::R(r) => Some(r),
+            l => {
+                self.fail(format!("{v:?} ({l:?}) cannot hold a pointer"));
+                None
+            }
+        }
+    }
     fn push(&mut self, r: u8) {
         x64!(self.ops ; push Rq(r));
     }
@@ -723,6 +734,65 @@ impl Emit for X64 {
         }
     }
 
+    fn add_index64(&mut self, dst: V, base: V64, idx: V, shift: u8) {
+        let Some(d) = self.reg64(dst) else { return };
+        let b = match self.loc64(base) {
+            Loc::R(b) => b,
+            l => {
+                self.fail(format!("base {l:?} is not a register"));
+                return;
+            }
+        };
+        if shift > 4 {
+            self.fail(format!("index shift {shift}"));
+            return;
+        }
+        let i = self.loc(idx);
+        // The zero-extended index in `t`: `d` itself unless `d` is the base.
+        let t = if d == b { [RAX, RCX, RDX].into_iter().find(|&r| r != d && Loc::R(r) != i).unwrap_or(RAX) } else { d };
+        if t != d {
+            self.push(t);
+        }
+        match i {
+            Loc::R(x) => x64!(self.ops ; mov Rd(t), Rd(x)),
+            l => self.ld(t, l.shifted(if t == d { 0 } else { 8 })),
+        }
+        let t_pushed = t != d;
+        match shift {
+            0 => x64!(self.ops ; lea Rq(d), [Rq(b) + Rq(t)]),
+            1 => x64!(self.ops ; lea Rq(d), [Rq(b) + Rq(t) * 2]),
+            2 => x64!(self.ops ; lea Rq(d), [Rq(b) + Rq(t) * 4]),
+            3 => x64!(self.ops ; lea Rq(d), [Rq(b) + Rq(t) * 8]),
+            _ => x64!(self.ops ; shl Rq(t), 4 ; lea Rq(d), [Rq(b) + Rq(t)]),
+        }
+        if t_pushed {
+            self.pop(t);
+        }
+    }
+
+    fn mov64(&mut self, dst: V, k: u64) {
+        if let Some(d) = self.reg64(dst) {
+            x64!(self.ops ; mov Rq(d), QWORD k as i64);
+        }
+    }
+
+    fn load_mem(&mut self, width: u8, dst: V, base: V, off: i32) {
+        let (Some(d), Some(b)) = (self.reg64(dst), self.reg64(base)) else {
+            return;
+        };
+        match width {
+            1 => x64!(self.ops ; movzx Rd(d), BYTE [Rq(b) + off]),
+            4 => x64!(self.ops ; mov Rd(d), DWORD [Rq(b) + off]),
+            8 => x64!(self.ops ; mov Rq(d), QWORD [Rq(b) + off]),
+            _ => self.fail(format!("load of {width} bytes")),
+        }
+    }
+
+    fn store_mem64(&mut self, base: V, off: i32, src: V) {
+        if let (Some(b), Some(s)) = (self.reg64(base), self.reg64(src)) {
+            x64!(self.ops ; mov QWORD [Rq(b) + off], Rq(s));
+        }
+    }
     fn add_cycles(&mut self, n: u32) {
         self.add_counter(CYCLES, n);
     }

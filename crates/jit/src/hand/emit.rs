@@ -138,6 +138,13 @@ pub(crate) const CTX_ENTRY: i32 = offset_of!(BlockCtx, entry) as i32;
 pub(crate) const CTX_HELPER: i32 = offset_of!(BlockCtx, helper) as i32;
 /// Offset of `BlockCtx::cycle_limit`, which the exact-timing step checks compare against.
 pub(crate) const CTX_CYCLE_LIMIT: i32 = offset_of!(BlockCtx, cycle_limit) as i32;
+/// Offsets of the `BlockCtx` fields the budget tests, the stop test and the chain read or write.
+pub(crate) const CTX_STEP_LIMIT: i32 = offset_of!(BlockCtx, step_limit) as i32;
+pub(crate) const CTX_LAST_PC: i32 = offset_of!(BlockCtx, last_pc) as i32;
+pub(crate) const CTX_LINKS: i32 = offset_of!(BlockCtx, links) as i32;
+pub(crate) const CTX_LINK_HITS: i32 = offset_of!(BlockCtx, link_hits) as i32;
+pub(crate) const CTX_STOPS: i32 = offset_of!(BlockCtx, stops) as i32;
+pub(crate) const CTX_CHAINS: i32 = offset_of!(BlockCtx, chains) as i32;
 
 /// Code generation for one fragment. Fragments run between the entry stub's call and their `leave`;
 /// see `regmap` for where every register lives and `stubs` for the calling convention.
@@ -189,6 +196,17 @@ pub(crate) trait Emit {
     fn add_steps(&mut self, n: u32);
     /// `dst = a + k` (64-bit); `dst` must be a scratch register.
     fn add64(&mut self, dst: V, a: V64, k: u32);
+    /// `dst = base + (zero-extended idx << shift)` (64-bit, `shift <= 4`). `dst` is a scratch
+    /// register (not the x86-64 `S(3)` slot), `base` a run counter or such a scratch register, and
+    /// `idx` any 32-bit register operand.
+    fn add_index64(&mut self, dst: V, base: V64, idx: V, shift: u8);
+    /// `dst = k` (64-bit); `dst` is a scratch register.
+    fn mov64(&mut self, dst: V, k: u64);
+    /// `dst = *(base + off)`, zero-extended from `width` bytes (1, 4 or 8). `base` holds a host
+    /// address; `dst` and `base` are scratch registers (not the x86-64 `S(3)` slot); `off >= 0`.
+    fn load_mem(&mut self, width: u8, dst: V, base: V, off: i32);
+    /// 64-bit `*(base + off) = src`, with the operands of [`Emit::load_mem`].
+    fn store_mem64(&mut self, base: V, off: i32, src: V);
     /// The run's cycle counter, as a compare operand.
     fn cycles(&self) -> V64 {
         V64::Cycles

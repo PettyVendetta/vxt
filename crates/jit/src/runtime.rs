@@ -318,6 +318,9 @@ pub struct BlockCtx {
     /// The address of [`jit_step`], which the hand-written backend's code calls through this field
     /// so that it holds no absolute addresses.
     pub helper: usize,
+    /// Chains the hand-written backend's code took inside this run, counted only by code compiled
+    /// with profile counters (see [`RunOutcome::entries`](crate::RunOutcome::entries)).
+    pub chains: u64,
 }
 
 /// Entries of [`BlockCtx::ram_map`]: one per 16 MiB of the 32-bit address space (`addr >> 24`).
@@ -682,6 +685,7 @@ pub fn execute<H: JitHost>(
         stops,
         entry,
         helper: jit_step as *const () as usize,
+        chains: 0,
     };
     let dn = cpu.fpscr & sh4::cpu::fpscr::DN != 0;
     let _dn_guard = if hw_dn_scoped { None } else { Some(HwDnGuard::enter(dn)) };
@@ -726,6 +730,6 @@ pub fn execute<H: JitHost>(
         synced: env.clk.synced,
         last_pc: ctx.last_pc,
         exit: env.clk.kind,
-        entries,
+        entries: entries + ctx.chains,
     }
 }

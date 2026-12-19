@@ -605,6 +605,92 @@ impl Emit for A64 {
         }
     }
 
+    fn add_index64(&mut self, dst: V, base: V64, idx: V, shift: u8) {
+        let d = self.scratch64(dst);
+        let b = match self.op64(base) {
+            Op::R(b) => b,
+            Op::I(_) => {
+                self.fail(format!("constant base {base:?}"));
+                return;
+            }
+        };
+        if shift > 4 {
+            self.fail(format!("index shift {shift}"));
+            return;
+        }
+        let shift = u32::from(shift);
+        match self.op(idx) {
+            Op::R(i) => a64!(self.ops ; add XSP(d), XSP(b), W(i), uxtw shift),
+            Op::I(x) => {
+                let t = if d == b { self.borrow(&[d]) } else { d };
+                self.mov_imm(t, x);
+                a64!(self.ops ; add XSP(d), XSP(b), W(t), uxtw shift);
+                if t != d {
+                    self.give_back(t);
+                }
+            }
+        }
+    }
+
+    fn mov64(&mut self, dst: V, k: u64) {
+        let d = self.scratch64(dst);
+        let half = |i: u32| ((k >> (16 * i)) & 0xFFFF) as u32;
+        a64!(self.ops ; movz X(d), half(0));
+        for i in 1..4 {
+            if half(i) != 0 {
+                let h = half(i);
+                match i {
+                    1 => a64!(self.ops ; movk X(d), h, lsl #16),
+                    2 => a64!(self.ops ; movk X(d), h, lsl #32),
+                    _ => a64!(self.ops ; movk X(d), h, lsl #48),
+                }
+            }
+        }
+    }
+
+    fn load_mem(&mut self, width: u8, dst: V, base: V, off: i32) {
+        let d = self.scratch64(dst);
+        let b = self.scratch64(base);
+        let size = i32::from(width);
+        if !matches!(width, 1 | 4 | 8) || off < 0 {
+            self.fail(format!("load of {width} bytes at offset {off}"));
+            return;
+        }
+        // The address in `a`: `base` itself when the offset encodes, else `base + off` in `d`.
+        let (a, off) = if off % size == 0 && off / size < 4096 {
+            (b, off as u32)
+        } else {
+            if !self.add_imm(d, b, off as u32, true) {
+                let t = self.borrow(&[d, b]);
+                self.mov_imm(t, off as u32);
+                a64!(self.ops ; add X(d), X(b), X(t));
+                self.give_back(t);
+            }
+            (d, 0)
+        };
+        match width {
+            1 => a64!(self.ops ; ldrb W(d), [XSP(a), off]),
+            4 => a64!(self.ops ; ldr W(d), [XSP(a), off]),
+            _ => a64!(self.ops ; ldr X(d), [XSP(a), off]),
+        }
+    }
+
+    fn store_mem64(&mut self, base: V, off: i32, src: V) {
+        let b = self.scratch64(base);
+        let s = self.scratch64(src);
+        if off < 0 {
+            self.fail(format!("store at offset {off}"));
+            return;
+        }
+        if off % 8 == 0 && off / 8 < 4096 {
+            a64!(self.ops ; str X(s), [XSP(b), off as u32]);
+        } else {
+            let t = self.borrow(&[b, s]);
+            self.mov_imm(t, off as u32);
+            a64!(self.ops ; add X(t), X(b), X(t) ; str X(s), [X(t)]);
+            self.give_back(t);
+        }
+    }
     fn add_cycles(&mut self, n: u32) {
         self.add_counter(CYCLES, n);
     }

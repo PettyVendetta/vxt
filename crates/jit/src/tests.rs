@@ -304,11 +304,11 @@ const NOP: u16 = 0x0009;
 /// block that is entered twice a region, so the region code runs in most programs.
 const TEST_REGION_HOT: u64 = 1;
 
-/// The backend of the assertions that need code that continues a run in the generated code
-/// (native loops, region edges and chains), which only Cranelift has so far: how far a run gets
-/// past a unit's end. The hand-written backend leaves the run at every unit's end, so the tests
-/// that make such assertions run both backends and make them on this one only (until Task 5).
-const CHAINING: Backend = Backend::Cranelift;
+/// Both backends, each without and with regions: the runs of the tests that check how far
+/// compiled code continues a run (native loops, region edges and chains).
+fn backends_and_region_hot() -> impl Iterator<Item = (Backend, u64)> {
+    [Backend::Cranelift, Backend::Hand].into_iter().flat_map(|b| [(b, 0), (b, TEST_REGION_HOT)])
+}
 
 /// The program of `alu_loop_matches_interpreter`.
 pub(crate) fn alu_loop_program() -> Vec<u16> {
@@ -2204,8 +2204,7 @@ fn block_stops_exactly_at_the_cycle_limit() {
 /// Native loops under every cycle cap up to three passes: a BRA back to a step after the start
 /// (the back-edge reaches the per-step check of that step), and a BRA back to the start (the loop
 /// test itself checks the first step). The first run stops at the last step that ends before the
-/// cap (see `compare_capped` for the loop head): checked on [`CHAINING`]; both backends must match
-/// the interpreter at every compiled run's end.
+/// cap (see `compare_capped` for the loop head), on both backends.
 #[test]
 fn native_loop_stops_exactly_at_the_cycle_limit() {
     let to_step = vec![
@@ -2220,11 +2219,11 @@ fn native_loop_stops_exactly_at_the_cycle_limit() {
     ];
     let to_start = looped(&[0x7001, nm(ADD_RM, 1, 0), 0x4100, nm(0x200A, 2, 1)]);
     for (code, head, first_cycles, pass_cycles) in [(to_step, 0x1_0004, 2u64, 6u64), (to_start, 0x1_0000, 0, 6)] {
-        for (backend, region_hot) in [CHAINING, Backend::Hand].into_iter().flat_map(|b| [(b, 0), (b, TEST_REGION_HOT)]) {
+        for (backend, region_hot) in backends_and_region_hot() {
             for cap in 1..=first_cycles + 3 * pass_cycles + 2 {
                 let entries = [0x1_0000, head];
-                let extent = (backend == CHAINING).then_some(&entries[..]);
-                let first = compare_capped(backend, &[(0x1_0000, code.clone())], |_, _| {}, cap, 200, region_hot, extent);
+                let first =
+                    compare_capped(backend, &[(0x1_0000, code.clone())], |_, _| {}, cap, 200, region_hot, Some(&entries));
                 if cap <= MAX_STEP_CYCLES {
                     assert!(first.is_none(), "cap {cap}: interpreted");
                     continue;
@@ -2238,8 +2237,8 @@ fn native_loop_stops_exactly_at_the_cycle_limit() {
 /// A mid-block BT side exit (with a helper step before it), taken on some passes and not on
 /// others, under every cycle cap up to about two rounds of the program. With regions the side
 /// exit is a region edge and the first run stops at the last step that ends before the cap (see
-/// `compare_capped` for the unit starts; checked on [`CHAINING`]); without, a side exit may leave
-/// for an uncompiled target, and the runs only must match and stay before the cap (both backends).
+/// `compare_capped` for the unit starts); without, a side exit may leave for an uncompiled target,
+/// and the runs only must match and stay before the cap. Both backends.
 #[test]
 fn side_exit_stops_exactly_at_the_cycle_limit() {
     let mut code = vec![
@@ -2266,8 +2265,8 @@ fn side_exit_stops_exactly_at_the_cycle_limit() {
             cpu.r[0] = r0;
             cpu.r[4] = 0x0020_0000;
         };
-        for (backend, region_hot) in [CHAINING, Backend::Hand].into_iter().flat_map(|b| [(b, 0), (b, TEST_REGION_HOT)]) {
-            let exact = (region_hot > 0 && backend == CHAINING).then_some(&entries[..]);
+        for (backend, region_hot) in backends_and_region_hot() {
+            let exact = (region_hot > 0).then_some(&entries[..]);
             for cap in 1..=60 {
                 let first = compare_capped(backend, &[(0x1_0000, code.clone())], setup, cap, 200, region_hot, exact);
                 if cap <= MAX_STEP_CYCLES {
@@ -2478,9 +2477,7 @@ fn block_timing_random_cfg_programs_with_regions_match_interpreter_at_every_stop
 /// A straight unit of 20 ALU steps and an RTS to its own start, with block timing under every
 /// first cap up to its worst case + 2: the first run is entered at cycle 0 whatever the cap, and
 /// runs whole units (it ends at a unit end, at or after the cap), where exact timing stops at the
-/// last step before the cap (see `block_stops_exactly_at_the_cycle_limit`). Both backends match the
-/// interpreter at every stop and end the first run at a unit end; that it goes on to the cap needs
-/// the chain back to the unit, checked on [`CHAINING`].
+/// last step before the cap (see `block_stops_exactly_at_the_cycle_limit`). Both backends.
 #[test]
 fn block_timing_runs_whole_units_past_the_cap() {
     let mut code = Vec::new();
@@ -2497,14 +2494,12 @@ fn block_timing_runs_whole_units_past_the_cap() {
         cpu.pr = 0x0001_0000;
         cpu.r = [3, 5, 7, 11, 13, 17, 19, 23, 0, 0, 0, 0, 0, 0, 0, 0];
     };
-    for (backend, region_hot) in [CHAINING, Backend::Hand].into_iter().flat_map(|b| [(b, 0), (b, TEST_REGION_HOT)]) {
+    for (backend, region_hot) in backends_and_region_hot() {
         for cap in 1..=24 {
             let run = compare_block_timed(backend, &[(0x1_0000, code.clone())], setup, 100, region_hot, Some(cap), cap);
             let out = run.first.expect("entered at cycle 0: compiled");
-            assert!(out.steps > 0 && out.steps % 21 == 0, "cap {cap}: the run ends at a unit end ({} steps)", out.steps);
-            if backend == CHAINING {
-                assert!(out.cycles >= cap, "cap {cap}: the run stopped at {} before the cap", out.cycles);
-            }
+            assert_eq!(out.steps % 21, 0, "cap {cap}: the run ends at a unit end ({} steps)", out.steps);
+            assert!(out.cycles >= cap, "cap {cap}: the run stopped at {} before the cap", out.cycles);
             assert!(out.cycles < cap + 22, "cap {cap}: the run went on for {} cycles", out.cycles);
         }
     }
@@ -2512,8 +2507,8 @@ fn block_timing_runs_whole_units_past_the_cap() {
 
 /// Native loops with block timing: a BRA back to a step after the start and a BRA back to the
 /// start. The back-edge is taken while the clock is before the cap, so the first run ends at the
-/// end of a pass, at or after the cap, inside one function entry when there are no regions:
-/// checked on [`CHAINING`]. Both backends match the interpreter at every stop.
+/// end of a pass, at or after the cap, inside one function entry when there are no regions. Both
+/// backends.
 #[test]
 fn block_timing_native_loops_end_at_a_pass_end() {
     let to_step = vec![
@@ -2529,15 +2524,11 @@ fn block_timing_native_loops_end_at_a_pass_end() {
     let to_start = looped(&[0x7001, nm(ADD_RM, 1, 0), 0x4100, nm(0x200A, 2, 1)]);
     // (code, steps before the loop, steps per pass)
     for (code, before, pass) in [(to_step, 2u64, 5u64), (to_start, 0, 5)] {
-        for (backend, region_hot) in [CHAINING, Backend::Hand].into_iter().flat_map(|b| [(b, 0), (b, TEST_REGION_HOT)]) {
+        for (backend, region_hot) in backends_and_region_hot() {
             for cap in 1..=30 {
                 let run =
                     compare_block_timed(backend, &[(0x1_0000, code.clone())], |_, _| {}, 200, region_hot, Some(cap), cap);
                 let out = run.first.expect("entered at cycle 0: compiled");
-                assert!(out.steps > 0, "cap {cap}: the first run ran no step");
-                if backend != CHAINING {
-                    continue;
-                }
                 assert!(out.steps > before && (out.steps - before) % pass == 0, "cap {cap}: {} steps", out.steps);
                 assert!(out.cycles >= cap, "cap {cap}: the run stopped at {} before the cap", out.cycles);
                 if region_hot == 0 {
@@ -2948,4 +2939,178 @@ fn flush_with_jobs_in_flight_keeps_running() {
     assert!(jit.stats.invalidated > 0, "the stores invalidated blocks");
     assert!(jit.stats.async_installs > 0, "blocks were installed");
     assert!(flushed_in_flight > 0, "no flush happened while jobs were in flight");
+}
+
+/// Every compiled run of a dispatch, with the CPU after it.
+type Runs = Vec<(crate::RunOutcome, String)>;
+
+/// Run `program` for `steps` steps through the test dispatcher on `backend` (exact timing), and
+/// record every compiled run's outcome and the CPU after it. With `window`, each dispatch has an
+/// event cap 1 to 40 cycles ahead drawn from that seed (see `run_jit_windowed`); without, there is
+/// no cap. `region_hot` is the region threshold (0: blocks only), `profile` compiles the profile
+/// counters, and `loop_stops` makes the loop heads of compiled code stops. The final CPU, RAM and
+/// totals must equal the interpreter's.
+#[allow(clippy::too_many_arguments, reason = "the program, the budgets and the JIT's settings")]
+fn dispatch_runs(
+    backend: Backend,
+    program: &[(u32, Vec<u16>)],
+    setup: impl Fn(&mut Cpu, &mut TestBus),
+    steps: u64,
+    window: Option<u64>,
+    region_hot: u64,
+    profile: bool,
+    loop_stops: bool,
+) -> (Runs, Jit) {
+    let (mut cpu_i, mut bus_i) = start_state(program, &setup);
+    let totals_i = run_interpreter(&mut cpu_i, &mut bus_i, steps);
+
+    let (mut cpu, bus) = start_state(program, &setup);
+    let mut host = TestHost { bus, advances: Vec::new() };
+    let mut jit = Jit::with_backend(backend).expect("JIT");
+    jit.set_region_hot(region_hot);
+    jit.profile = profile;
+    jit.set_loop_stops(loop_stops);
+    let mut rng = window.map(|seed| Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1));
+    let mut runs = Vec::new();
+    let mut total = Totals { cycles: 0, steps: 0 };
+    while total.steps < steps {
+        let dirty = host.bus.take_dirty_code_pages();
+        if !dirty.is_empty() {
+            jit.invalidate_pages(&dirty);
+        }
+        let remaining = steps - total.steps;
+        let cap = rng.as_mut().map_or(u64::MAX, |r| total.cycles + 1 + r.below(40));
+        let block = jit.lookup(&mut host.bus, cpu.pc, Key::of_cpu(&cpu));
+        match block {
+            Some(id)
+                if u64::from(jit.info(id).steps) <= remaining
+                    && (cap == u64::MAX || total.cycles + MAX_STEP_CYCLES < cap) =>
+            {
+                let limit = if cap == u64::MAX { u64::MAX } else { cap - total.cycles };
+                let chain = Chain { cycle_limit: limit, step_limit: remaining };
+                let out = jit.run(id, &mut cpu, &mut host, Start { cycles: total.cycles, steps: total.steps }, chain);
+                total.steps += out.steps;
+                total.cycles += out.cycles;
+                assert!(total.cycles < cap, "{backend:?}: a compiled run reached the cap: {} >= {cap}", total.cycles);
+                runs.push((out, format!("{cpu:?}")));
+            }
+            _ => {
+                total.cycles += u64::from(cpu.step(&mut host.bus));
+                total.steps += 1;
+            }
+        }
+    }
+    assert_eq!(totals_i, total, "{backend:?}: cycles and steps differ");
+    assert_eq!(format!("{cpu_i:?}"), format!("{cpu:?}"), "{backend:?}: CPU state differs");
+    assert!(bus_i.mem == host.bus.mem, "{backend:?}: RAM differs");
+    (runs, jit)
+}
+
+/// Assert that two backends' runs are the same, run by run: every outcome field (with `entries`
+/// only when both counted chains, that is with profile counters) and the CPU after it.
+fn assert_same_runs(what: &str, hand: &Runs, cranelift: &Runs, entries: bool) {
+    for (i, (h, c)) in hand.iter().zip(cranelift).enumerate() {
+        let (mut ho, mut co) = (h.0, c.0);
+        if !entries {
+            (ho.entries, co.entries) = (0, 0);
+        }
+        assert_eq!(ho, co, "{what}: run {i}: outcomes differ");
+        assert_eq!(h.1, c.1, "{what}: run {i}: CPU after the run differs");
+    }
+    assert_eq!(hand.len(), cranelift.len(), "{what}: number of runs");
+}
+
+/// Three blocks on three pages that call each other in a loop: a BRA to the next page (a chain to
+/// a constant PC), a JMP through a register (a chain to a PC read at run time) and an RTS back to
+/// the first. With profile counters, a run counts every chain it takes in its code, so a run that
+/// covers several blocks has more than one entry; the results equal the interpreter's.
+#[test]
+fn hand_chains_without_returning_to_the_dispatcher() {
+    let program = [
+        (0x1_0F00, vec![0x7001, 0xA07D, NOP]), // add #1,r0; bra 0x11000
+        (0x1_1000, vec![0x7102, 0x482B, NOP]), // add #2,r1; jmp @r8
+        (0x1_2000, vec![0x7203, RTS, NOP]),    // add #3,r2; rts (to 0x10F00)
+    ];
+    let setup = |cpu: &mut Cpu, _: &mut TestBus| {
+        cpu.pc = 0x1_0F00;
+        cpu.r[8] = 0x1_2000;
+        cpu.pr = 0x1_0F00;
+    };
+    let (runs, jit) = dispatch_runs(Backend::Hand, &program, setup, 3000, None, 0, true, false);
+    assert!(jit.stats.compiled >= 3, "the three blocks were compiled");
+    let most = runs.iter().map(|(out, _)| out.entries).max().unwrap_or(0);
+    assert!(most > 1, "no run chained in its code (most entries in a run: {most})");
+    assert_eq!(jit.stats.block_entries, runs.iter().map(|(out, _)| out.entries).sum::<u64>());
+}
+
+/// Loop heads registered as stops (`Jit::set_loop_stops`, as the machine does for idle skipping):
+/// a chain into a loop head and a native loop back to one leave the run, so the dispatcher sees
+/// the head. The runs, and the CPU after each, equal the Cranelift backend's on the same program.
+#[test]
+fn hand_stop_bit_leaves_the_chain() {
+    // Two blocks on two pages: L (0x10F00) branches forward to M (0x11000), M back to L, which
+    // makes L a loop head of M. The chain L to M runs in the code; the chain M to L stops.
+    let chained = vec![
+        (0x1_0F00, vec![0x7001, 0xA07D, NOP]), // add #1,r0; bra 0x11000
+        (0x1_1000, vec![0x7102, 0xAF7D, NOP]), // add #2,r1; bra 0x10F00
+    ];
+    // A native loop back to the block's second step (0x10002): its first run stops there after one
+    // pass. The block the dispatcher then compiles at 0x10002 loops back to its own head, where the
+    // region edge to unit 0, which has no stop test in either backend, keeps the loop running.
+    let native = vec![(0x1_0000, vec![0x7001, 0x7101, 0xAFFD, NOP])]; // add; loop: add; bra loop
+    for (name, program, pc) in [("chained", chained, 0x1_0F00), ("native", native, 0x1_0000)] {
+        let setup = move |cpu: &mut Cpu, _: &mut TestBus| cpu.pc = pc;
+        for region_hot in [0, TEST_REGION_HOT] {
+            let what = format!("{name}, region_hot {region_hot}");
+            let (hand, _) = dispatch_runs(Backend::Hand, &program, setup, 2000, None, region_hot, true, true);
+            let (cranelift, _) = dispatch_runs(Backend::Cranelift, &program, setup, 2000, None, region_hot, true, true);
+            assert_same_runs(&what, &hand, &cranelift, true);
+            if region_hot > 0 {
+                // A region has a unit at the loop head and an edge to it: no stop test (as above).
+                continue;
+            }
+            if name == "native" {
+                assert_eq!((hand[0].0.steps, hand[0].0.last_pc), (3, 0x1_0004), "{what}: the loop back did not stop");
+            } else {
+                // Every run ends at the stop, and the chain L to M runs in the code.
+                let longest = hand.iter().map(|(out, _)| out.steps).max().unwrap_or(0);
+                assert_eq!(longest, 4, "{what}: a run went past the stop");
+                assert!(
+                    hand.iter().any(|(out, _)| out.entries == 2),
+                    "{what}: the chain L to M did not run in the code"
+                );
+            }
+        }
+    }
+}
+
+/// The structured random programs with exact timing on both backends, under no cap, under moving
+/// event caps and under step limits from 1 up: side exits, native loops, region edges, chains,
+/// calls and returns. Every run's outcome and the CPU after it are the same on both backends, and
+/// both equal the interpreter at the end.
+#[test]
+fn hand_side_exit_and_loop_match_cranelift_run_by_run() {
+    for seed in 1..=40u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let code = random_cfg(&mut rng);
+        let regs = random_regs(&mut rng);
+        let setup = |cpu: &mut Cpu, _: &mut TestBus| {
+            cpu.r = regs;
+        };
+        let program = [(CFG_BASE, code)];
+        for region_hot in [0, TEST_REGION_HOT] {
+            let mut cases: Vec<(u64, Option<u64>)> = vec![(1500, None)];
+            cases.extend((0..4).map(|w| (600, Some(seed * 100 + w))));
+            cases.extend((1..=40).step_by(3).map(|steps| (steps, None)));
+            for (steps, window) in cases {
+                let what = format!("seed {seed}, region_hot {region_hot}, steps {steps}, window {window:?}");
+                let profile = steps % 2 == 0;
+                let (hand, _) =
+                    dispatch_runs(Backend::Hand, &program, setup, steps, window, region_hot, profile, false);
+                let (cranelift, _) =
+                    dispatch_runs(Backend::Cranelift, &program, setup, steps, window, region_hot, profile, false);
+                assert_same_runs(&what, &hand, &cranelift, profile);
+            }
+        }
+    }
 }

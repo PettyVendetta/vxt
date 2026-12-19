@@ -133,7 +133,7 @@ pub(crate) fn may_chain_after(step: StepInfo) -> bool {
 
 /// The branch target of a step whose taken successor is a fixed PC: BT/BF/BT/S/BF/S (the taken
 /// target) and BRA/BSR. `None` for register-indirect and return branches.
-fn static_target(step: StepInfo) -> Option<u32> {
+pub(crate) fn static_target(step: StepInfo) -> Option<u32> {
     match decode(step.raw) {
         Op::Bt | Op::Bf | Op::BtS | Op::BfS => Some(branch_target(step.pc, step.raw, false)),
         Op::Bra | Op::Bsr => Some(branch_target(step.pc, step.raw, true)),
@@ -335,7 +335,7 @@ fn head0_has_backedge(region: &Region) -> bool {
 
 /// Step index of a unit's native loop head, if its last step is a chainable static branch back to
 /// an earlier step of the same unit under the same key.
-fn unit_loop_head(unit: &Unit) -> Option<usize> {
+pub(crate) fn unit_loop_head(unit: &Unit) -> Option<usize> {
     let steps = &unit.steps;
     let last = *steps.last()?;
     if !may_chain_after(last) {
@@ -624,14 +624,14 @@ fn finish_unit_exit(
 
 /// The most cycles `step` can take: 2 for a delayed branch with its slot, else 1 (see
 /// `Cpu::step`).
-fn step_cycles(step: StepInfo) -> u64 {
+pub(crate) fn step_cycles(step: StepInfo) -> u64 {
     if step.delayed { 2 } else { 1 }
 }
 
 /// The cycles a unit's entry needs before the cycle limit: `cycles + margin < cycle_limit`.
 /// Exact timing checks that the unit's first step fits (`MAX_STEP_CYCLES`); block timing only that
 /// the run has not reached the limit (zero).
-fn entry_margin(block_timing: bool) -> u64 {
+pub(crate) fn entry_margin(block_timing: bool) -> u64 {
     if block_timing { 0 } else { MAX_STEP_CYCLES }
 }
 

@@ -111,14 +111,15 @@ pub(crate) fn build(
         }
         Target::Hand(arena) => {
             let code = hand::compile_region(region, hot, profile, block_timing)?;
-            let saved = keep.then(|| SavedCode {
+            // Profile code holds the counters' address: it is never saved.
+            let saved = (keep && !profile).then(|| SavedCode {
                 alignment: code.align as u64,
                 bytes: code.bytes.clone(),
                 relocs: Vec::new(),
             });
             let func = arena.publish(&code.bytes, code.align)?;
             let heads = code.heads.iter().map(|h| func + h).collect();
-            Ok((Built { func, heads, counters: Box::new([]), kinds: code.kinds, nanos: nanos() }, saved))
+            Ok((Built { func, heads, counters: code.counters, kinds: code.kinds, nanos: nanos() }, saved))
         }
     }
 }
