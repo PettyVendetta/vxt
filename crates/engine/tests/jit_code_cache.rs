@@ -281,7 +281,7 @@ fn machine(snap: &Path, hash: &str, cache: Option<&Path>) -> Machine {
         let block_timing = m.block_timing();
         let jit = m.jit.as_deref_mut().expect("JIT");
         let key = code_key(jit.backend(), block_timing).expect("code key");
-        jit.attach_code_cache(CodeCache::open(path, key, block_timing, MacKey([7; 32])));
+        jit.attach_code_cache(CodeCache::open(path, key, jit.backend(), block_timing, MacKey([7; 32])));
     }
     m
 }

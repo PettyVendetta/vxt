@@ -304,9 +304,10 @@ const NOP: u16 = 0x0009;
 /// block that is entered twice a region, so the region code runs in most programs.
 const TEST_REGION_HOT: u64 = 1;
 
-/// The backend of the tests whose assertions need code that continues a run in the generated code
+/// The backend of the assertions that need code that continues a run in the generated code
 /// (native loops, region edges and chains), which only Cranelift has so far: how far a run gets
-/// past a unit's end. The hand-written backend leaves the run at every unit's end.
+/// past a unit's end. The hand-written backend leaves the run at every unit's end, so the tests
+/// that make such assertions run both backends and make them on this one only (until Task 5).
 const CHAINING: Backend = Backend::Cranelift;
 
 /// The program of `alu_loop_matches_interpreter`.
@@ -2203,7 +2204,8 @@ fn block_stops_exactly_at_the_cycle_limit() {
 /// Native loops under every cycle cap up to three passes: a BRA back to a step after the start
 /// (the back-edge reaches the per-step check of that step), and a BRA back to the start (the loop
 /// test itself checks the first step). The first run stops at the last step that ends before the
-/// cap (see `compare_capped` for the loop head).
+/// cap (see `compare_capped` for the loop head): checked on [`CHAINING`]; both backends must match
+/// the interpreter at every compiled run's end.
 #[test]
 fn native_loop_stops_exactly_at_the_cycle_limit() {
     let to_step = vec![
@@ -2218,11 +2220,11 @@ fn native_loop_stops_exactly_at_the_cycle_limit() {
     ];
     let to_start = looped(&[0x7001, nm(ADD_RM, 1, 0), 0x4100, nm(0x200A, 2, 1)]);
     for (code, head, first_cycles, pass_cycles) in [(to_step, 0x1_0004, 2u64, 6u64), (to_start, 0x1_0000, 0, 6)] {
-        for region_hot in [0, TEST_REGION_HOT] {
+        for (backend, region_hot) in [CHAINING, Backend::Hand].into_iter().flat_map(|b| [(b, 0), (b, TEST_REGION_HOT)]) {
             for cap in 1..=first_cycles + 3 * pass_cycles + 2 {
                 let entries = [0x1_0000, head];
-                let first =
-                    compare_capped(CHAINING, &[(0x1_0000, code.clone())], |_, _| {}, cap, 200, region_hot, Some(&entries));
+                let extent = (backend == CHAINING).then_some(&entries[..]);
+                let first = compare_capped(backend, &[(0x1_0000, code.clone())], |_, _| {}, cap, 200, region_hot, extent);
                 if cap <= MAX_STEP_CYCLES {
                     assert!(first.is_none(), "cap {cap}: interpreted");
                     continue;
@@ -2236,8 +2238,8 @@ fn native_loop_stops_exactly_at_the_cycle_limit() {
 /// A mid-block BT side exit (with a helper step before it), taken on some passes and not on
 /// others, under every cycle cap up to about two rounds of the program. With regions the side
 /// exit is a region edge and the first run stops at the last step that ends before the cap (see
-/// `compare_capped` for the unit starts); without, a side exit may leave for an uncompiled target,
-/// and the runs only must match and stay before the cap.
+/// `compare_capped` for the unit starts; checked on [`CHAINING`]); without, a side exit may leave
+/// for an uncompiled target, and the runs only must match and stay before the cap (both backends).
 #[test]
 fn side_exit_stops_exactly_at_the_cycle_limit() {
     let mut code = vec![
@@ -2264,10 +2266,10 @@ fn side_exit_stops_exactly_at_the_cycle_limit() {
             cpu.r[0] = r0;
             cpu.r[4] = 0x0020_0000;
         };
-        for region_hot in [0, TEST_REGION_HOT] {
-            let exact = (region_hot > 0).then_some(&entries[..]);
+        for (backend, region_hot) in [CHAINING, Backend::Hand].into_iter().flat_map(|b| [(b, 0), (b, TEST_REGION_HOT)]) {
+            let exact = (region_hot > 0 && backend == CHAINING).then_some(&entries[..]);
             for cap in 1..=60 {
-                let first = compare_capped(CHAINING, &[(0x1_0000, code.clone())], setup, cap, 200, region_hot, exact);
+                let first = compare_capped(backend, &[(0x1_0000, code.clone())], setup, cap, 200, region_hot, exact);
                 if cap <= MAX_STEP_CYCLES {
                     assert!(first.is_none(), "r0 {r0}, cap {cap}: interpreted");
                     continue;
@@ -2476,7 +2478,9 @@ fn block_timing_random_cfg_programs_with_regions_match_interpreter_at_every_stop
 /// A straight unit of 20 ALU steps and an RTS to its own start, with block timing under every
 /// first cap up to its worst case + 2: the first run is entered at cycle 0 whatever the cap, and
 /// runs whole units (it ends at a unit end, at or after the cap), where exact timing stops at the
-/// last step before the cap (see `block_stops_exactly_at_the_cycle_limit`).
+/// last step before the cap (see `block_stops_exactly_at_the_cycle_limit`). Both backends match the
+/// interpreter at every stop and end the first run at a unit end; that it goes on to the cap needs
+/// the chain back to the unit, checked on [`CHAINING`].
 #[test]
 fn block_timing_runs_whole_units_past_the_cap() {
     let mut code = Vec::new();
@@ -2493,12 +2497,14 @@ fn block_timing_runs_whole_units_past_the_cap() {
         cpu.pr = 0x0001_0000;
         cpu.r = [3, 5, 7, 11, 13, 17, 19, 23, 0, 0, 0, 0, 0, 0, 0, 0];
     };
-    for region_hot in [0, TEST_REGION_HOT] {
+    for (backend, region_hot) in [CHAINING, Backend::Hand].into_iter().flat_map(|b| [(b, 0), (b, TEST_REGION_HOT)]) {
         for cap in 1..=24 {
-            let run = compare_block_timed(CHAINING, &[(0x1_0000, code.clone())], setup, 100, region_hot, Some(cap), cap);
+            let run = compare_block_timed(backend, &[(0x1_0000, code.clone())], setup, 100, region_hot, Some(cap), cap);
             let out = run.first.expect("entered at cycle 0: compiled");
-            assert_eq!(out.steps % 21, 0, "cap {cap}: the run ends at a unit end ({} steps)", out.steps);
-            assert!(out.cycles >= cap, "cap {cap}: the run stopped at {} before the cap", out.cycles);
+            assert!(out.steps > 0 && out.steps % 21 == 0, "cap {cap}: the run ends at a unit end ({} steps)", out.steps);
+            if backend == CHAINING {
+                assert!(out.cycles >= cap, "cap {cap}: the run stopped at {} before the cap", out.cycles);
+            }
             assert!(out.cycles < cap + 22, "cap {cap}: the run went on for {} cycles", out.cycles);
         }
     }
@@ -2506,7 +2512,8 @@ fn block_timing_runs_whole_units_past_the_cap() {
 
 /// Native loops with block timing: a BRA back to a step after the start and a BRA back to the
 /// start. The back-edge is taken while the clock is before the cap, so the first run ends at the
-/// end of a pass, at or after the cap, inside one function entry when there are no regions.
+/// end of a pass, at or after the cap, inside one function entry when there are no regions:
+/// checked on [`CHAINING`]. Both backends match the interpreter at every stop.
 #[test]
 fn block_timing_native_loops_end_at_a_pass_end() {
     let to_step = vec![
@@ -2522,11 +2529,15 @@ fn block_timing_native_loops_end_at_a_pass_end() {
     let to_start = looped(&[0x7001, nm(ADD_RM, 1, 0), 0x4100, nm(0x200A, 2, 1)]);
     // (code, steps before the loop, steps per pass)
     for (code, before, pass) in [(to_step, 2u64, 5u64), (to_start, 0, 5)] {
-        for region_hot in [0, TEST_REGION_HOT] {
+        for (backend, region_hot) in [CHAINING, Backend::Hand].into_iter().flat_map(|b| [(b, 0), (b, TEST_REGION_HOT)]) {
             for cap in 1..=30 {
                 let run =
-                    compare_block_timed(CHAINING, &[(0x1_0000, code.clone())], |_, _| {}, 200, region_hot, Some(cap), cap);
+                    compare_block_timed(backend, &[(0x1_0000, code.clone())], |_, _| {}, 200, region_hot, Some(cap), cap);
                 let out = run.first.expect("entered at cycle 0: compiled");
+                assert!(out.steps > 0, "cap {cap}: the first run ran no step");
+                if backend != CHAINING {
+                    continue;
+                }
                 assert!(out.steps > before && (out.steps - before) % pass == 0, "cap {cap}: {} steps", out.steps);
                 assert!(out.cycles >= cap, "cap {cap}: the run stopped at {} before the cap", out.cycles);
                 if region_hot == 0 {
@@ -2618,7 +2629,7 @@ impl CacheFile {
 
     /// The cache at this file, for the code of `backend` in the given timing mode.
     fn open(&self, backend: Backend, block_timing: bool) -> CodeCache {
-        CodeCache::open(&self.0, code_key(backend, block_timing).expect("code key"), block_timing, MacKey([7; 32]))
+        CodeCache::open(&self.0, code_key(backend, block_timing).expect("code key"), backend, block_timing, MacKey([7; 32]))
     }
 
     fn len(&self) -> u64 {
@@ -2645,7 +2656,7 @@ fn run_cached(
     hot_after: u32,
     profile: bool,
 ) -> (Cpu, TestBus, Totals, Jit) {
-    run_cached_on(Jit::new().expect("JIT").backend(), program, steps, file, hot_after, profile)
+    run_cached_on(Backend::from_env(), program, steps, file, hot_after, profile)
 }
 
 /// [`run_cached`] with the JIT on `backend`, and the cache opened under that backend's key.
@@ -2861,6 +2872,32 @@ fn hand_ignores_a_cranelift_cache() {
     assert_eq!(totals, totals_i, "cycles and steps differ");
     assert_eq!(format!("{cpu:?}"), format!("{cpu_i:?}"), "CPU state differs");
     assert!(bus.mem == bus_i.mem, "RAM differs");
+}
+
+/// A cache opened for `cache_backend` does not attach to a JIT on `other`, even under the key of
+/// `other`'s code (only the backend the cache records differs), and attaches to a JIT on
+/// `cache_backend`.
+fn check_attaches_only_to(cache_backend: Backend, other: Backend) {
+    let file = CacheFile::new("attach");
+    for (jit_on, attaches) in [(other, false), (cache_backend, true)] {
+        let mut jit = Jit::with_backend(jit_on).expect("JIT");
+        jit.set_async(true).expect("compile worker");
+        let key = code_key(jit_on, false).expect("code key");
+        jit.attach_code_cache(CodeCache::open(&file.0, key, cache_backend, false, MacKey([7; 32])));
+        assert_eq!(jit.has_code_cache(), attaches, "a {cache_backend:?} cache on a {jit_on:?} JIT");
+    }
+}
+
+/// Cranelift code (relocations to the helper) never reaches the hand backend through a cache.
+#[test]
+fn a_cranelift_cache_never_attaches_to_a_hand_jit() {
+    check_attaches_only_to(Backend::Cranelift, Backend::Hand);
+}
+
+/// Hand-written code never reaches the Cranelift backend through a cache.
+#[test]
+fn a_hand_cache_never_attaches_to_a_cranelift_jit() {
+    check_attaches_only_to(Backend::Hand, Backend::Cranelift);
 }
 
 /// The hand backend with the compile worker, flushed again and again while compiles are queued, on

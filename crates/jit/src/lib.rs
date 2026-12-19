@@ -606,8 +606,9 @@ const MAX_PENDING_REGIONS: usize = 4;
 
     /// Use `cache` for compiled code. A block the cache holds under its current steps is installed
     /// from it without compiling, and a block compiled on the worker is saved to it. The cache is used
-    /// only while the worker runs, the JIT is not profiling, and the cache was opened with the JIT's
-    /// timing mode (see [`Jit::set_block_timing`]); otherwise it is left alone. Replacing a cache
+    /// only while the worker runs, the JIT is not profiling, and the cache was opened for the JIT's
+    /// backend and timing mode (see [`Jit::backend`] and [`Jit::set_block_timing`]); otherwise it is
+    /// left alone. Replacing a cache
     /// waits until the writer of the old one has written its queue.
     pub fn attach_code_cache(&mut self, cache: CodeCache) {
         self.code_cache = Some(cache);
@@ -622,7 +623,11 @@ const MAX_PENDING_REGIONS: usize = 4;
     /// The attached cache, when it may be used now (see [`Jit::attach_code_cache`]).
     fn usable_cache(&self) -> Option<&CodeCache> {
         let cache = self.code_cache.as_ref()?;
-        (!self.profile && self.worker.is_some() && cache.block_timing() == self.block_timing).then_some(cache)
+        (!self.profile
+            && self.worker.is_some()
+            && cache.backend() == self.backend
+            && cache.block_timing() == self.block_timing)
+            .then_some(cache)
     }
 
     /// Whether an attached code cache may be used now (see [`Jit::attach_code_cache`]).
