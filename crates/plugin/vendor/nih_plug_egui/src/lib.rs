@@ -60,6 +60,7 @@ where
         scaling_factor: AtomicCell::new(None),
         #[cfg(not(target_os = "macos"))]
         scaling_factor: AtomicCell::new(Some(1.0)),
+        keyboard_bridge: Arc::new(egui_baseview::KeyboardBridge::new()),
     }))
 }
 

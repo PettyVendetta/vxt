@@ -7,3 +7,5 @@ passes fewer input buses than the layout declares made the wrapper read past the
 and crash in `process`. The `[workspace]` and `[profile]` sections are removed and
 `nih_plug_derive` comes from the same git rev, and `src/lib.rs` starts with `#![allow(warnings)]`, so
 its upstream warnings stay capped as they were when the crate came from git. Everything else is unchanged.
+
+Also vendored: the `Editor` trait gets optional `on_key_down` and `on_key_up` hooks, and the VST3 view passes `IPlugView::onKeyDown` and `onKeyUp` to them instead of returning "not implemented". Some hosts, REAPER among them, send keys this way rather than to the editor's native view, so without it a plug-in's text fields never see typed keys. An editor that does not use the hooks answers "not consumed", as before.
