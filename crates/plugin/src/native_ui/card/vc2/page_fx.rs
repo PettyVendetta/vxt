@@ -120,7 +120,7 @@ fn type_stepper(ui: &mut egui::Ui, id: &str, pos: Pos2, st: &mut CardUiState, ac
         super::step_param(st, actions, p, -1);
     } else if inc_resp.clicked() {
         super::step_param(st, actions, p, 1);
-    } else if num_resp.hovered() || dec_resp.hovered() || inc_resp.hovered() {
+    } else if !entry.editing && (num_resp.hovered() || dec_resp.hovered() || inc_resp.hovered()) {
         let s = super::scroll_step(ui);
         if s != 0 {
             super::step_param(st, actions, p, s);
@@ -144,6 +144,51 @@ mod tests {
             type_stepper(ui, "mfx", Pos2::new(100.0, 100.0), st, actions, &params::MFX_TYPE);
         });
         root.expect("the stepper was drawn")
+    }
+
+    /// One wheel line up at `at`, after the pointer has moved there so the number is hovered.
+    fn wheel_up_at(at: Pos2) -> Vec<nih_plug_egui::egui::Event> {
+        vec![
+            nih_plug_egui::egui::Event::PointerMoved(at),
+            nih_plug_egui::egui::Event::MouseWheel { unit: nih_plug_egui::egui::MouseWheelUnit::Line, delta: nih_plug_egui::egui::Vec2::new(0.0, 1.0), modifiers: Modifiers::NONE },
+        ]
+    }
+
+    /// The wheel steps the FX type while the number is closed, and not while its typing field is open.
+    #[test]
+    fn wheel_does_not_step_the_fx_type_while_typing() {
+        let mut s = Screen::new();
+        let mut st = sample_state(Model::Vc2, |_| 5);
+        let mut actions = Vec::new();
+        let p = params::MFX_TYPE;
+        let root = stepper_frame(&mut s, &mut st, &mut actions, vec![], Modifiers::NONE);
+        let number = root.with(("vc2_fx_num", "mfx"));
+        let at = s.ctx.read_response(number).expect("laid out").rect.center();
+        // Below the typing field (30 px high) but inside the number's hit area (48 px): the wheel still reaches the number.
+        let below = Pos2::new(at.x, at.y + 20.0);
+        stepper_frame(&mut s, &mut st, &mut actions, vec![nih_plug_egui::egui::Event::PointerMoved(below)], Modifiers::NONE);
+
+        stepper_frame(&mut s, &mut st, &mut actions, click(at, Modifiers::NONE), Modifiers::NONE);
+        stepper_frame(&mut s, &mut st, &mut actions, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(crate::native_ui::typed::is_open(&s.ctx, number.with("typed")), "the double-click opens the field on the number");
+        let value = st.value(&p);
+        actions.clear();
+        stepper_frame(&mut s, &mut st, &mut actions, wheel_up_at(below), Modifiers::NONE);
+        assert_eq!(st.value(&p), value, "the wheel does not step the FX type while the field is open");
+        assert!(actions.is_empty(), "no parameter change is sent while typing: {actions:?}");
+
+        stepper_frame(&mut s, &mut st, &mut actions, vec![crate::native_ui::typed::harness::enter()], Modifiers::NONE);
+        assert!(!crate::native_ui::typed::is_open(&s.ctx, number.with("typed")), "Enter closes the field");
+        // Let the typing-time wheel delta drain with the pointer away from the number.
+        for _ in 0..60 {
+            stepper_frame(&mut s, &mut st, &mut actions, vec![nih_plug_egui::egui::Event::PointerMoved(Pos2::ZERO)], Modifiers::NONE);
+        }
+        let value = st.value(&p);
+        actions.clear();
+        stepper_frame(&mut s, &mut st, &mut actions, vec![nih_plug_egui::egui::Event::PointerMoved(below)], Modifiers::NONE);
+        stepper_frame(&mut s, &mut st, &mut actions, wheel_up_at(below), Modifiers::NONE);
+        assert_eq!(st.value(&p), value + 1, "with the field closed, the same wheel step moves the FX type");
+        assert!(!actions.is_empty(), "the parameter change is sent");
     }
 
     /// Alt-click on the FX type number returns it to the card's reference: the value the card loaded with.

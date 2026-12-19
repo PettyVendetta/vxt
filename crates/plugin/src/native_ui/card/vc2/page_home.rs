@@ -107,7 +107,7 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
     if !entry.editing {
         painter.text(Pos2::new(num_x, num_cy), Align2::LEFT_CENTER, &num_text, num_font, theme::INK);
     }
-    if num_resp.hovered() {
+    if num_resp.hovered() && !entry.editing {
         let s = super::scroll_step(ui);
         if s != 0 {
             step_program(st, actions, s);
@@ -301,6 +301,50 @@ mod tests {
         assert_eq!(st.vc2.program, 4, "program 005 is index 4");
         assert!(!actions.is_empty(), "the program change is sent");
     }
+    /// One wheel line up at `at`, after the pointer has moved there so the number is hovered.
+    fn wheel_up_at(at: Pos2) -> Vec<nih_plug_egui::egui::Event> {
+        vec![
+            nih_plug_egui::egui::Event::PointerMoved(at),
+            nih_plug_egui::egui::Event::MouseWheel { unit: nih_plug_egui::egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, 1.0), modifiers: Modifiers::NONE },
+        ]
+    }
+
+    /// The wheel steps the program while the number is closed, and not while its typing field is open.
+    #[test]
+    fn wheel_does_not_step_the_program_while_typing() {
+        let mut s = Screen::new();
+        let mut st = sample_state(Model::Vc2, |_| 0);
+        let mut actions = Vec::new();
+        let root = home_frame(&mut s, &mut st, &mut actions, vec![]);
+        let number = root.with("home_num");
+        let at = s.ctx.read_response(number).expect("the number is laid out").rect.center();
+        // Below the typing field (30 px high) but inside the number's hit area (80 px): the wheel still reaches the number.
+        let below = Pos2::new(at.x, at.y + 20.0);
+        home_frame(&mut s, &mut st, &mut actions, vec![nih_plug_egui::egui::Event::PointerMoved(below)]);
+
+        home_frame(&mut s, &mut st, &mut actions, click(at, Modifiers::NONE));
+        home_frame(&mut s, &mut st, &mut actions, click(at, Modifiers::NONE));
+        assert!(typed::is_open(&s.ctx, number.with("typed")), "the double-click opens the field on the number");
+        let program = st.vc2.program;
+        actions.clear();
+        home_frame(&mut s, &mut st, &mut actions, wheel_up_at(below));
+        assert_eq!(st.vc2.program, program, "the wheel does not step the program while the field is open");
+        assert!(actions.is_empty(), "no program change is sent while typing: {actions:?}");
+
+        home_frame(&mut s, &mut st, &mut actions, vec![enter()]);
+        assert!(!typed::is_open(&s.ctx, number.with("typed")), "Enter closes the field");
+        // Let the typing-time wheel delta drain with the pointer away from the number.
+        for _ in 0..60 {
+            home_frame(&mut s, &mut st, &mut actions, vec![nih_plug_egui::egui::Event::PointerMoved(Pos2::ZERO)]);
+        }
+        let program = st.vc2.program;
+        actions.clear();
+        home_frame(&mut s, &mut st, &mut actions, vec![nih_plug_egui::egui::Event::PointerMoved(below)]);
+        home_frame(&mut s, &mut st, &mut actions, wheel_up_at(below));
+        assert_eq!(st.vc2.program, program + 1, "with the field closed, the same wheel step moves the program");
+        assert!(!actions.is_empty(), "the program change is sent");
+    }
+
     /// The program wraps inside the card's 64 stored patches, both ways: 63 to 0 and 0 to 63.
     #[test]
     fn the_program_wraps_inside_the_64_stored_patches() {
