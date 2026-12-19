@@ -24,7 +24,7 @@ dynasm = "5.1"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_Diagnostics_Debug"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Diagnostics_Debug"] }
 
 [features]
 # Diagnostic output and the block profile (SH4_JIT_PROFILE, SH4_JIT_DISASM). Off in release builds, which print nothing.

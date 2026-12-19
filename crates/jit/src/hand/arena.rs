@@ -1,10 +1,10 @@
 //! Executable-memory arena for the hand-written backend.
 //!
-//! Code is written through a writable view and executed through a separate executable view of the
-//! same pages (a single `MAP_JIT` mapping on macOS), so no page is ever writable and executable at
-//! once through one address, and publishing a block never changes the protection of memory other
-//! threads are running. One thread owns the arena at a time; every thread can run what it
-//! published.
+//! Write protection differs per OS. arm64 macOS uses one `MAP_JIT` mapping whose write access is
+//! toggled per thread (`W^X` per thread). x86_64 macOS uses a plain RWX `MAP_JIT` mapping. Linux and
+//! Windows map the same pages twice, a writable view and an executable view. In every case
+//! publishing a block never changes the protection of memory other threads are running. One
+//! thread owns the arena at a time; every thread can run what it published.
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
 compile_error!("the hand-written JIT arena supports macOS, Linux and Windows only");
@@ -41,7 +41,8 @@ impl Arena {
 
     /// Copy `bytes` into executable memory aligned to `align` (a power of two, at most the page
     /// size) and return its executable address. On return the bytes are visible to the
-    /// instruction fetch of every thread.
+    /// instruction fetch of every thread, provided the caller hands the returned address to the
+    /// executing thread with Release/Acquire ordering (a channel or a lock does that).
     pub(crate) fn publish(&mut self, bytes: &[u8], align: usize) -> Result<usize, String> {
         if !align.is_power_of_two() || align > self.page {
             return Err(format!("bad block alignment {align}"));
@@ -135,7 +136,7 @@ mod os {
         // window is per-thread, so threads running code from the chunk are unaffected.
         unsafe {
             #[cfg(target_arch = "aarch64")]
-            pthread_jit_write_protect_np(0);
+            pthread_jit_write_protect_np(0); // not nesting-safe: never call `publish` inside another JIT write window on this thread
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), rw, bytes.len());
             #[cfg(target_arch = "aarch64")]
             {
@@ -162,8 +163,17 @@ mod os {
     }
 
     pub(super) fn map(len: usize) -> Result<Chunk, String> {
+        // MFD_EXEC: under vm.memfd_noexec=1 a memfd made without it is sealed noexec, so the RX
+        // view would fail. Kernels before 6.3 reject the flag with EINVAL, so retry without it.
+        const MFD_EXEC: libc::c_uint = 0x0010;
         // SAFETY: memfd_create is given a NUL-terminated name; the result is checked.
-        let fd = unsafe { libc::memfd_create(c"vxt-jit".as_ptr(), libc::MFD_CLOEXEC) };
+        let mut fd = unsafe {
+            libc::memfd_create(c"vxt-jit".as_ptr(), libc::MFD_CLOEXEC | MFD_EXEC)
+        };
+        if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+            // SAFETY: as above.
+            fd = unsafe { libc::memfd_create(c"vxt-jit".as_ptr(), libc::MFD_CLOEXEC) };
+        }
         if fd < 0 {
             return Err(format!("memfd_create failed: {}", std::io::Error::last_os_error()));
         }
@@ -220,10 +230,17 @@ mod os {
         CreateFileMappingW, FILE_MAP_EXECUTE, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile,
         PAGE_EXECUTE_READWRITE, UnmapViewOfFile,
     };
+    use windows_sys::Win32::System::SystemInformation::GetSystemInfo;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     pub(super) fn page_size() -> usize {
-        4096
+        // SAFETY: GetSystemInfo fills the zeroed out-struct it is given.
+        let info = unsafe {
+            let mut info = std::mem::zeroed();
+            GetSystemInfo(std::ptr::from_mut(&mut info));
+            info
+        };
+        info.dwPageSize as usize
     }
 
     pub(super) fn map(len: usize) -> Result<Chunk, String> {
