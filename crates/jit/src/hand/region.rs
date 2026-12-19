@@ -51,7 +51,7 @@ pub(crate) fn compile(region: &Region, hot: Option<u64>, profile: bool, block_ti
     let mut e = HostEmitter::new();
     let out = e.label();
     let mut heads = Vec::with_capacity(region.units.len());
-    for unit in &region.units {
+    for (u, unit) in region.units.iter().enumerate() {
         heads.push(e.offset());
         let len = unit.steps.len();
         for (i, &step) in unit.steps.iter().enumerate() {
@@ -69,7 +69,10 @@ pub(crate) fn compile(region: &Region, hot: Option<u64>, profile: bool, block_ti
                 e.branch(Cond::Ne, V::S(0), V::Imm(unit.steps[i + 1].pc), out);
             }
         }
-        e.jump(out);
+        // The last unit falls through to `out`.
+        if u + 1 < region.units.len() {
+            e.jump(out);
+        }
     }
     e.bind(out);
     e.leave();
