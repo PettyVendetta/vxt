@@ -1200,7 +1200,7 @@ fn slot_name(xt_ram: &[u8], slot: usize) -> Option<String> {
         let c = u8::try_from(c).ok().filter(|c| (0x20..=0x7E).contains(c))?;
         name.push(char::from(c));
     }
-    Some(name.trim_end().to_owned())
+    Some(name.trim().to_owned())
 }
 
 /// The names of the 512 user patch slots, in slot order. `None` unless the V-Synth OS is running and
@@ -2170,7 +2170,7 @@ mod tests {
     }
 
     #[test]
-    fn slot_name_reads_the_stored_characters_and_trims_the_end() {
+    fn slot_name_reads_the_stored_characters_and_trims_both_ends() {
         let mut ram = test_ram();
         for (i, pid) in (0x0103..0x010F).enumerate() {
             let spec = Spec { boff: i as u16, width: 8, bpos: 0, zoff: 0, defv: 0x20, min: 0x20, max: 0x7E };
@@ -2179,6 +2179,9 @@ mod tests {
         let name = b"ORBIT       ";
         ram[SLOT_BASE..SLOT_BASE + name.len()].copy_from_slice(name);
         assert_eq!(slot_name(&ram, 0).as_deref(), Some("ORBIT"));
+        let name = b" BREAKWILD  ";
+        ram[SLOT_BASE..SLOT_BASE + name.len()].copy_from_slice(name);
+        assert_eq!(slot_name(&ram, 0).as_deref(), Some("BREAKWILD"));
         ram[SLOT_BASE + 2] = 0x07;
         assert_eq!(slot_name(&ram, 0), None);
     }
