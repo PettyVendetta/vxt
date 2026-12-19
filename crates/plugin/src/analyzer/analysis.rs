@@ -15,6 +15,7 @@ use std::sync::Arc;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
+use super::bands::{BANDS, Bands};
 use super::tap;
 
 /// Points on the log frequency axis, 20 Hz to 20 kHz.
@@ -123,6 +124,10 @@ pub(crate) struct View {
     pub(crate) fft_size: usize,
     pub(crate) curve: [f32; POINTS],
     pub(crate) hold: [f32; POINTS],
+    /// The 1/3-octave bars, in dB, moving with the spectrum's ballistics.
+    pub(crate) bands: [f32; BANDS],
+    /// The bars' hold line, in dB.
+    pub(crate) band_hold: [f32; BANDS],
     /// Point index and its frequency in Hz, when the strongest point in 40 Hz to 12 kHz is above
     /// the marker floor.
     pub(crate) marker: Option<(usize, f32)>,
@@ -176,6 +181,8 @@ pub(crate) struct Analyzer {
     window: Vec<f32>,
     power: Vec<f32>,
     bands: [Band; POINTS],
+    /// The 1/3-octave filters, run on every frame of the chosen input that enters the history.
+    filters: Bands,
     /// The chosen input, oldest first, the length of the history.
     picked: Vec<f32>,
     lowpass: Vec<f32>,
@@ -206,6 +213,7 @@ impl Analyzer {
             window: Vec::new(),
             power: Vec::new(),
             bands: [Band::Interp { k: 0, frac: 0.0 }; POINTS],
+            filters: Bands::new(0.0),
             picked: Vec::new(),
             lowpass: Vec::new(),
             wave: Vec::new(),
@@ -234,11 +242,13 @@ impl Analyzer {
         }
         let len = self.history.len();
         for frame in frames {
-            self.history[self.head] = [clean(frame[0]), clean(frame[1])];
+            let sample = [clean(frame[0]), clean(frame[1])];
+            self.history[self.head] = sample;
             self.head = (self.head + 1) % len;
-            for (peak, sample) in self.frame_peak.iter_mut().zip(self.history[(self.head + len - 1) % len]) {
-                *peak = peak.max(sample.abs());
+            for (peak, value) in self.frame_peak.iter_mut().zip(sample) {
+                *peak = peak.max(value.abs());
             }
+            self.filters.process(pick(self.input, sample));
         }
         self.pending |= !frames.is_empty();
     }
@@ -263,13 +273,18 @@ impl Analyzer {
         self.pending = false;
         self.fill_picked();
         self.update_spectrum(dt);
+        self.update_bands(dt);
         self.update_levels(dt);
         self.update_scope(dt);
         self.frame_peak = [0.0; 2];
     }
 
+    /// Sets the chosen input. A change clears the band filters, so they do not ring with the old channel.
     pub(crate) fn set_input(&mut self, input: Input) {
-        self.input = input;
+        if input != self.input {
+            self.input = input;
+            self.filters.reset();
+        }
     }
 
     pub(crate) fn set_edge(&mut self, edge: Edge) {
@@ -280,6 +295,7 @@ impl Analyzer {
     /// the peak each channel last measured.
     pub(crate) fn reset_peaks(&mut self) {
         self.view.hold = self.view.curve;
+        self.view.band_hold = self.view.bands;
         for (meter, last) in self.view.meters.iter_mut().zip(self.last_peak_db) {
             meter.peak_db = last;
         }
@@ -325,6 +341,7 @@ impl Analyzer {
             .collect();
         self.power = vec![0.0; fft_size / 2 + 1];
         self.bands = bands_for(fft_size, rate);
+        self.filters = Bands::new(rate);
         self.history = vec![[0.0; 2]; len];
         self.picked = vec![0.0; len];
         self.lowpass = vec![0.0; len];
@@ -345,12 +362,13 @@ impl Analyzer {
         self.view.scope_ms = count_f32(span) / rate * 1000.0;
     }
 
-    /// Adds `n` frames of silence to the history.
+    /// Adds `n` frames of silence to the history and runs them through the band filters.
     fn push_silence(&mut self, n: usize) {
         let len = self.history.len();
         for _ in 0..n {
             self.history[self.head] = [0.0; 2];
             self.head = (self.head + 1) % len;
+            self.filters.process(0.0);
         }
     }
 
@@ -432,6 +450,23 @@ impl Analyzer {
             }
         }
         self.view.marker = marker.filter(|_| strongest > MARKER_FLOOR_DB);
+    }
+
+    /// Moves the bars toward the band levels since the last advance, with the spectrum's rise, fall
+    /// and hold. A band with no new frames reads the floor and eases down as well.
+    fn update_bands(&mut self, dt: f32) {
+        let levels = self.filters.take_levels_db();
+        let rise = ease(SPECTRUM_RISE, dt);
+        let fall = ease(SPECTRUM_FALL, dt);
+        let hold_step = HOLD_FALL_DB * dt * FRAMES_PER_SECOND;
+        for (i, &level) in levels.iter().enumerate() {
+            let target = level.clamp(DB_BOT, DB_TOP);
+            let value = self.view.bands[i];
+            let coef = if target > value { rise } else { fall };
+            let bar = approach(value, target, coef);
+            self.view.bands[i] = bar;
+            self.view.band_hold[i] = (self.view.band_hold[i] - hold_step).max(bar);
+        }
     }
 
     /// The subtitle's RMS, the meters and the correlation.
@@ -564,6 +599,8 @@ fn silent_view() -> View {
         fft_size: 0,
         curve: [DB_BOT; POINTS],
         hold: [DB_BOT; POINTS],
+        bands: [DB_BOT; BANDS],
+        band_hold: [DB_BOT; BANDS],
         marker: None,
         rms_db: LEVEL_FLOOR_DB,
         peak_db: LEVEL_FLOOR_DB,
@@ -680,6 +717,7 @@ mod tests {
     use std::f32::consts::TAU;
 
     use super::*;
+    use crate::analyzer::bands::CENTRES;
 
     /// Plays `seconds` of `sample(t)` in 1/60 s blocks, advancing once per block, so the display
     /// settles. `from` is the frame index the next block starts at, so a tone keeps its phase.
@@ -816,6 +854,8 @@ mod tests {
         let mut all = vec![v.rate, count_f32(v.fft_size), v.rms_db, v.peak_db, v.corr, v.trigger, v.scope_ms];
         all.extend(v.curve);
         all.extend(v.hold);
+        all.extend(v.bands);
+        all.extend(v.band_hold);
         all.extend(v.scope);
         for m in v.meters {
             all.extend([m.rms_db, m.peak_db]);
@@ -846,6 +886,28 @@ mod tests {
         for (i, (a, b)) in once.view().curve.iter().zip(&twice.view().curve).enumerate() {
             assert!((a - b).abs() < 0.01, "point {i}: {a} dB advanced once, {b} dB twice");
         }
+    }
+
+    #[test]
+    fn bars_follow_the_spectrum_ballistics() {
+        let mut a = Analyzer::new();
+        let mut from = 0;
+        play(&mut a, 48_000.0, &mut from, 1.0, |_| [0.0, 0.0]);
+        // A step from silence: one 1/60 s block of a 0.25 amplitude 1 kHz sine.
+        let amp = 0.25_f32;
+        let block: Vec<[f32; 2]> = (from..from + 800)
+            .map(|i| {
+                let s = amp * (TAU * 1000.0 * count_f32(i) / 48_000.0).sin();
+                [s, s]
+            })
+            .collect();
+        a.feed(&block, tap::Read::Fresh { rate: 48_000.0 });
+        a.advance(1.0 / 60.0);
+        let index = CENTRES.iter().position(|&hz| (hz - 1000.0).abs() < 0.01).expect("a 1 kHz band");
+        let steady_db = 20.0 * (amp / std::f32::consts::SQRT_2).log10();
+        let expected = DB_BOT + 0.65 * (steady_db - DB_BOT);
+        let bar = a.view().bands[index];
+        assert!((bar - expected).abs() < 1.0, "the 1 kHz bar is {bar} dB after one frame, expected {expected} dB");
     }
 
     #[test]
@@ -957,6 +1019,8 @@ mod tests {
         let mut all = vec![v.rate, count_f32(v.fft_size), v.rms_db, v.peak_db, v.corr, v.trigger, v.scope_ms];
         all.extend(v.curve);
         all.extend(v.hold);
+        all.extend(v.bands);
+        all.extend(v.band_hold);
         all.extend(v.scope);
         for m in v.meters {
             all.extend([m.rms_db, m.peak_db]);
