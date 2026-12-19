@@ -350,7 +350,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         let first = left + (rect.width() - 2.0 * ring_w) * 0.5;
         for (i, &(pidx, label, min, max, default)) in specs.iter().take(2).enumerate() {
             let slot = Rect::from_min_size(Pos2::new(first + ring_w * i as f32, top + 128.0), Vec2::new(ring_w, RingSize::Large.slot_height()));
-            let spec = RingSpec { label, value: i32::from(cosm.params[pidx]), min, max, default, signed: min < 0 };
+            let spec = RingSpec { label, value: i32::from(cosm.params[pidx]), min, max, default, signed: min < 0, entry_at: None };
             if let Some(v) = kit::value_ring(ui, &format!("filter_hero{i}"), slot, RingSize::Large, &spec) {
                 let bytes = write_cosm_param(state, cosm2, pidx, v);
                 state.emit(actions, bytes);
@@ -370,7 +370,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let ring_top = top + 240.0;
     for (i, &(pidx, label, min, max, default)) in others.iter().enumerate() {
         let slot = Rect::from_min_size(Pos2::new(left + slot_w * i as f32, ring_top), Vec2::new(slot_w, RingSize::Small.slot_height()));
-        let spec = RingSpec { label, value: i32::from(cosm.params[pidx]), min, max, default, signed: min < 0 };
+        let spec = RingSpec { label, value: i32::from(cosm.params[pidx]), min, max, default, signed: min < 0, entry_at: None };
         if let Some(v) = kit::value_ring(ui, &format!("filter_p{pidx}_{cosm2}"), slot, RingSize::Small, &spec) {
             let bytes = write_cosm_param(state, cosm2, pidx, v);
             state.emit(actions, bytes);

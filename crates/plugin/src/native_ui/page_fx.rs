@@ -279,7 +279,7 @@ fn draw_column(ui: &mut egui::Ui, x: f32, w: f32, top: f32, fx: Fx, state: &mut 
         let slot = Rect::from_min_size(Pos2::new(x + slot_w * i as f32, top + SENDS_RING_Y), Vec2::new(slot_w, RingSize::Small.slot_height()));
         match col.sends.get(i) {
             Some(&(label, field, value, default)) => {
-                let spec = RingSpec { label, value, min: 0, max: 127, default, signed: false };
+                let spec = RingSpec { label, value, min: 0, max: 127, default, signed: false, entry_at: None };
                 if let Some(v) = kit::value_ring(ui, &format!("fx_{tag}_send{i}"), slot, RingSize::Small, &spec) {
                     apply(state, actions, fx, field, v);
                 }
@@ -296,7 +296,7 @@ fn draw_column(ui: &mut egui::Ui, x: f32, w: f32, top: f32, fx: Fx, state: &mut 
             Pos2::new(x + slot_w * c as f32, top + PARAMS_ROW_Y + PARAM_ROW_H * r as f32),
             Vec2::new(slot_w, RingSize::Small.slot_height()),
         );
-        let spec = RingSpec { label, value, min: 0, max: 127, default: 64, signed: false };
+        let spec = RingSpec { label, value, min: 0, max: 127, default: 64, signed: false, entry_at: None };
         if let Some(v) = kit::value_ring(ui, &format!("fx_{tag}_p{i}"), slot, RingSize::Small, &spec) {
             apply(state, actions, fx, Field::Param(i), v);
         }

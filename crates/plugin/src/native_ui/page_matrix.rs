@@ -183,27 +183,40 @@ fn controller_value(engine: [u8; 5], c: Controller) -> u8 {
     Controller::ALL.iter().position(|&k| k == c).and_then(|i| engine.get(i)).copied().unwrap_or(0)
 }
 
-/// One controller as a mini ring with its caption and value beside it. A drag, scroll or double-click
-/// queues the gesture's edits.
+/// One controller as a mini ring with its caption and value beside it. A drag, scroll, typed value or
+/// Alt-click queues the gesture's edits. Double-click to type, Alt-click to reset.
 fn controller_ring(ui: &mut egui::Ui, cv: &Canvas, actions: &mut Vec<NativeAction>, c: Controller, name: &str, x: f32, engine: u8) {
     let id = ui.id().with(("mx_ctl", name));
     let running: Option<u8> = get_temp(ui, id);
     let pressed = ui.input(|i| i.pointer.primary_down());
     let ring = Rect::from_center_size(cv.at(x, RING_Y), Vec2::splat(RingSize::Mini.diameter()));
-    let spec = RingSpec { label: "", value: i32::from(running.unwrap_or(engine)), min: 0, max: 127, default: 0, signed: false };
-    let changed = kit::value_ring(ui, &format!("mx_ctl_{name}"), ring, RingSize::Mini, &spec).map(|v| v.clamp(0, 127) as u8);
+    let before = running.unwrap_or(engine);
+    let value_pos = cv.at(x + CAPTION_DX, 642.0 - 0.36 * 17.0);
+    let entry_at = value_rect(&cv.painter, value_pos, 17.0, &before.to_string());
+    let spec = RingSpec { label: "", value: i32::from(before), min: 0, max: 127, default: 0, signed: false, entry_at: Some(entry_at) };
+    let salt = format!("mx_ctl_{name}");
+    let changed = kit::value_ring(ui, &salt, ring, RingSize::Mini, &spec).map(|v| v.clamp(0, 127) as u8);
     let (edits, next) = ring_gesture(c, running, changed, pressed);
     set_temp(ui, id, next);
     actions.extend(edits.into_iter().map(NativeAction::Controller));
 
     let shown = changed.or(running).unwrap_or(engine);
     cv.text(x + CAPTION_DX, RING_Y - 4.0, 15.0, 2.0, name, theme::INK_SEC);
-    cv.text(x + CAPTION_DX, 642.0, 17.0, 0.0, &shown.to_string(), if shown == 0 { theme::INK_MUTED } else { theme::INK });
+    if !kit::ring_typing(ui, &salt) {
+        cv.text(x + CAPTION_DX, 642.0, 17.0, 0.0, &shown.to_string(), if shown == 0 { theme::INK_MUTED } else { theme::INK });
+    }
+}
+
+/// The rect a mono value `text` covers at grid font `size`, its left edge at `pos` and centred on
+/// it vertically: the field that types the value centres on this.
+fn value_rect(painter: &Painter, pos: Pos2, size: f32, text: &str) -> Rect {
+    let width = kit::text_width(painter, &font_mono(painter, size * K), text);
+    Rect::from_min_size(pos - Vec2::new(0.0, size * K * 0.5), Vec2::new(width, size * K))
 }
 
 /// The edits of one frame of a ring gesture, and the value the gesture holds afterwards. A value
 /// changed while the button is held starts the gesture (`Begin`) and continues it (`Set`). A change
-/// with the button up (a scroll step, a double-click) is a gesture of its own, closed at once.
+/// with the button up (a scroll step, a typed value, an Alt-click) is a gesture of its own, closed at once.
 /// Releasing the button closes the gesture.
 fn ring_gesture(c: Controller, running: Option<u8>, changed: Option<u8>, pressed: bool) -> (Vec<ControllerEdit>, Option<u8>) {
     let mut edits = Vec::new();
@@ -327,14 +340,19 @@ fn source_cell(ui: &egui::Ui, cv: &Canvas, state: &mut NativeUiState, row: Row, 
 fn sense_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, actions: &mut Vec<NativeAction>, row: Row, d: usize, sens: i8) {
     let cx = DEST_RING_X[d];
     let ring = Rect::from_center_size(cv.at(cx, row.yc), Vec2::splat(RingSize::Mini.diameter()));
-    let spec = RingSpec { label: "", value: i32::from(sens), min: -SENS_MAX, max: SENS_MAX, default: 0, signed: true };
-    let changed = kit::value_ring(ui, &format!("mx_sense{d}_{}", row.slot), ring, RingSize::Mini, &spec);
+    let value_pos = cv.at(cx + VALUE_DX, row.yc);
+    let entry_at = value_rect(&cv.painter, value_pos, 17.0, &sens_text(i32::from(sens)));
+    let spec = RingSpec { label: "", value: i32::from(sens), min: -SENS_MAX, max: SENS_MAX, default: 0, signed: true, entry_at: Some(entry_at) };
+    let salt = format!("mx_sense{d}_{}", row.slot);
+    let changed = kit::value_ring(ui, &salt, ring, RingSize::Mini, &spec);
     if let Some(v) = changed {
         sense_edit(state, actions, row.slot, d, v);
     }
-    let shown = changed.unwrap_or(i32::from(sens));
-    let color = if row.off || shown == 0 { theme::INK_MUTED } else { theme::INK };
-    cv.painter.text(cv.at(cx + VALUE_DX, row.yc), Align2::LEFT_CENTER, sens_text(shown), font_mono(&cv.painter, 17.0 * K), color);
+    if !kit::ring_typing(ui, &salt) {
+        let shown = changed.unwrap_or(i32::from(sens));
+        let color = if row.off || shown == 0 { theme::INK_MUTED } else { theme::INK };
+        cv.painter.text(value_pos, Align2::LEFT_CENTER, sens_text(shown), font_mono(&cv.painter, 17.0 * K), color);
+    }
 }
 
 /// Write destination `d`'s sense of `slot`. It is the same whether the row's source is OFF or not: an

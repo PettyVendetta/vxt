@@ -673,7 +673,7 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
     ];
     for (i, (f, label)) in fields.into_iter().enumerate() {
         let slot = Rect::from_min_size(Pos2::new(env_x + env_w * i as f32, band_top), Vec2::new(env_w, SLOT_H));
-        let spec = RingSpec { label, value: env_field(env, f), min: 0, max: 127, default: 64, signed: false };
+        let spec = RingSpec { label, value: env_field(env, f), min: 0, max: 127, default: 64, signed: false, entry_at: None };
         if let Some(nv) = kit::value_ring(ui, &format!("osc{n}_env_{i}"), slot, RingSize::Small, &spec) {
             let bytes = env_write(state, osc2, f, nv);
             state.emit(actions, bytes);
@@ -706,7 +706,7 @@ pub(super) fn flag_write(state: &mut NativeUiState, osc2: bool, flag: Flag, on: 
 fn ring(ui: &mut egui::Ui, state: &mut NativeUiState, actions: &mut Vec<NativeAction>, osc2: bool, p: Param, slot: Rect) {
     let s = spec(p);
     let o = osc_of(state, osc2);
-    let rs = RingSpec { label: s.label, value: value(&o, p), min: s.min, max: s.max, default: s.default, signed: s.signed };
+    let rs = RingSpec { label: s.label, value: value(&o, p), min: s.min, max: s.max, default: s.default, signed: s.signed, entry_at: None };
     let salt = format!("osc{}_{p:?}", u8::from(osc2) + 1);
     if let Some(nv) = kit::value_ring(ui, &salt, slot, RingSize::Small, &rs) {
         let bytes = write(state, osc2, p, nv);
@@ -821,7 +821,7 @@ fn draw_mod(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, actions: &
 
 fn mod_ring(ui: &mut egui::Ui, state: &mut NativeUiState, actions: &mut Vec<NativeAction>, p: ModParam, slot: Rect, size: RingSize) {
     let s = mod_spec(p);
-    let rs = RingSpec { label: s.label, value: mod_value(state, p), min: s.min, max: s.max, default: s.default, signed: s.signed };
+    let rs = RingSpec { label: s.label, value: mod_value(state, p), min: s.min, max: s.max, default: s.default, signed: s.signed, entry_at: None };
     if let Some(nv) = kit::value_ring(ui, &format!("mod_{p:?}"), slot, size, &rs) {
         let bytes = mod_write(state, p, nv);
         state.emit(actions, bytes);

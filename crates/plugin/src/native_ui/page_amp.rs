@@ -376,12 +376,12 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         Rect::from_min_size(Pos2::new(left + ring_w * i as f32, top), Vec2::new(ring_w, size.slot_height()))
     };
 
-    let level = RingSpec { label: "LEVEL", value: i32::from(zs.tva_level), min: 0, max: 127, default: 127, signed: false };
+    let level = RingSpec { label: "LEVEL", value: i32::from(zs.tva_level), min: 0, max: 127, default: 127, signed: false, entry_at: None };
     if let Some(v) = kit::value_ring(ui, "amp_level", slot(0, RingSize::Large), RingSize::Large, &level) {
         let bytes = level_write(state, v);
         state.emit(actions, bytes);
     }
-    let pan = RingSpec { label: "PAN", value: i32::from(zs.tva_pan), min: 0, max: 127, default: 64, signed: false };
+    let pan = RingSpec { label: "PAN", value: i32::from(zs.tva_pan), min: 0, max: 127, default: 64, signed: false, entry_at: None };
     if let Some(v) = kit::value_ring(ui, "amp_pan", slot(1, RingSize::Large), RingSize::Large, &pan) {
         let bytes = pan_write(state, v);
         state.emit(actions, bytes);
@@ -392,7 +392,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         ("amp_rev", "REV SEND", i32::from(zs.rev_send), 64, 0x0F),
     ];
     for (i, (id, label, value, default, dd)) in sends.into_iter().enumerate() {
-        let spec = RingSpec { label, value, min: 0, max: 127, default, signed: false };
+        let spec = RingSpec { label, value, min: 0, max: 127, default, signed: false, entry_at: None };
         if let Some(v) = kit::value_ring(ui, id, slot(i + 2, RingSize::Small), RingSize::Small, &spec) {
             let bytes = zone_send_write(state, dd, v);
             state.emit(actions, bytes);

@@ -3,11 +3,6 @@
 //! Double-click a value to type it: the field opens over the value with its text selected, Enter
 //! sets the value read from the text, Escape or a click elsewhere cancels.
 
-#![allow(
-    dead_code,
-    reason = "the controls that use these arrive in the following tasks"
-)]
-
 use nih_plug_egui::egui::{self, Color32, CornerRadius, FontId, Rect, vec2};
 
 use super::theme;
@@ -102,12 +97,19 @@ pub(crate) fn is_open(ctx: &egui::Context, key: egui::Id) -> bool {
     stored(ctx).is_some_and(|e| e.key == key)
 }
 
+/// The text of the open field, whichever ring or control opened it.
+#[cfg(test)]
+pub(crate) fn open_text(ctx: &egui::Context) -> Option<String> {
+    stored(ctx).map(|e| e.text)
+}
+
 /// `resp.clicked()` with Alt (Option) held: the reset gesture.
 pub(crate) fn alt_clicked(ui: &egui::Ui, resp: &egui::Response) -> bool {
     resp.clicked() && ui.input(|i| i.modifiers.alt)
 }
 
 /// `resp.clicked()` without Alt, and not the second click of a double-click.
+#[allow(dead_code, reason = "the pickers and lists that use it arrive in a later task")]
 pub(crate) fn plain_clicked(ui: &egui::Ui, resp: &egui::Response) -> bool {
     resp.clicked() && !resp.double_clicked() && !ui.input(|i| i.modifiers.alt)
 }

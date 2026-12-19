@@ -338,7 +338,7 @@ pub fn draw(
         let slot = Rect::from_min_size(Pos2::new(left + slot_w * i as f32, ring_top), Vec2::new(slot_w, RingSize::Large.slot_height()));
         let tag = format!("E{} {}", i + 1, v.group);
         let _ = kit::spaced_label(ui.painter(), Pos2::new(cx, ring_top - 14.0), Align2::CENTER_CENTER, &tag, 7.5, 1.0, theme::INK_SEC);
-        let spec = RingSpec { label: v.label, value: v.value, min: v.min, max: v.max, default: v.default, signed: v.signed };
+        let spec = RingSpec { label: v.label, value: v.value, min: v.min, max: v.max, default: v.default, signed: v.signed, entry_at: None };
         if let Some(nv) = kit::value_ring(ui, &format!("home_e{}", i + 1), slot, RingSize::Large, &spec) {
             apply(state, actions, enc, nv);
         }

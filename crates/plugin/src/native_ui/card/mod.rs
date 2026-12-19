@@ -271,7 +271,8 @@ impl CardUiState {
     }
 }
 
-/// A value ring bound to `p`: drag, scroll or double-click (default) write the parameter.
+/// A value ring bound to `p`: drag, scroll or a typed value write the parameter; Alt-click resets it to
+/// the default. Double-click to type, Alt-click to reset.
 #[allow(clippy::too_many_arguments, reason = "a widget: its place, look, label, state and parameter")]
 pub fn ring(ui: &mut egui::Ui, id: &str, slot: Rect, size: RingSize, label: &str, st: &mut CardUiState, actions: &mut Vec<NativeAction>, p: &Param) {
     let show = p.show;
@@ -282,6 +283,7 @@ pub fn ring(ui: &mut egui::Ui, id: &str, slot: Rect, size: RingSize, label: &str
         max: i32::from(p.max),
         default: i32::from(p.default),
         signed: false,
+        entry_at: None,
     };
     if let Some(v) = kit::value_ring_with(ui, id, slot, size, &spec, &|raw| show.text(raw)) {
         st.set(actions, p.offset, v.clamp(i32::from(p.min), i32::from(p.max)) as u8);
