@@ -761,17 +761,20 @@ where
                 }
 
                 let wants = self.egui_ctx.wants_keyboard_input();
-                // A bridged copy of this key already reached egui within the same event tick, so
-                // the window's own events for it are dropped, whether or not egui wants the keyboard.
+                // A bridged copy of this key already reached the host and egui within the same event
+                // tick. The window's own events for it are dropped, and the event is captured so the
+                // host does not act on the key a second time.
                 if self
                     .keyboard_bridge
                     .as_ref()
                     .is_some_and(|b| b.pushed_within(Duration::from_millis(8)))
                 {
-                    return key_event_status(wants);
+                    return EventStatus::Captured;
                 }
                 if let Some(bridge) = &self.keyboard_bridge {
-                    bridge.mark_native_key();
+                    if marks_native_key(pressed, &event.key) {
+                        bridge.mark_native_key();
+                    }
                 }
 
                 if let Some(key) = crate::translate::translate_virtual_key(&event.key) {
@@ -878,6 +881,15 @@ where
 
         EventStatus::Captured
     }
+}
+
+/// Whether a native key event should mark the bridge. Only a press of a key egui gets (a character,
+/// or a key `translate_virtual_key` maps) counts. Modifier-only events and key releases do not, so a
+/// Shift press cannot make the bridge drop a letter the host forwards a moment later.
+fn marks_native_key(pressed: bool, key: &keyboard_types::Key) -> bool {
+    pressed
+        && (matches!(key, keyboard_types::Key::Character(_))
+            || crate::translate::translate_virtual_key(key).is_some())
 }
 
 /// Whether a key from the window's own path adds its text: only when egui wants the keyboard and
@@ -1184,5 +1196,14 @@ mod tests {
         assert!(!pushes_text(false, false, false));
         assert!(!pushes_text(true, true, false));
         assert!(!pushes_text(true, false, true));
+    }
+
+    #[test]
+    fn only_a_native_key_press_that_egui_gets_marks_the_bridge() {
+        let shift = keyboard_types::Key::Shift;
+        let a = keyboard_types::Key::Character("a".into());
+        assert!(!marks_native_key(true, &shift));
+        assert!(marks_native_key(true, &a));
+        assert!(!marks_native_key(false, &a));
     }
 }
