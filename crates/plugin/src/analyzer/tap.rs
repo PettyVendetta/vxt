@@ -45,7 +45,6 @@ pub(crate) struct Tap {
 /// What a read found. The frames it appended are intact in both cases; `Overrun` means some frames
 /// since the cursor were lost, because the reader fell more than [`CAPACITY`] behind or the writer
 /// overwrote them during the copy.
-#[allow(dead_code, reason = "the editor reads the copy from the HD ANALYZER page (Task 5)")]
 pub(crate) enum Read {
     Fresh { rate: f32 },
     Overrun { rate: f32 },
@@ -100,7 +99,6 @@ impl Tap {
         clippy::cast_sign_loss,
         reason = "the frame count is a non-negative product of seconds and rate, rounded down"
     )]
-    #[allow(dead_code, reason = "the editor renews the lease from the HD ANALYZER page (Task 5)")]
     pub(crate) fn renew_lease(&self, seconds: f32) {
         let rate = f32::from_bits(self.rate.load(Ordering::Acquire));
         let frames = (f64::from(seconds) * f64::from(rate)).max(0.0) as u64;
@@ -116,7 +114,6 @@ impl Tap {
     /// overwritten during the copy and frames more than [`CAPACITY`] old. Any of these makes the
     /// read an overrun. The editor calls [`Tap::renew_lease`] before each read, so a lapse is always
     /// renewed before the read that follows it.
-    #[allow(dead_code, reason = "the editor reads the copy from the HD ANALYZER page (Task 5)")]
     pub(crate) fn read_since(&self, cursor: &mut u64, out: &mut Vec<[f32; 2]>) -> Read {
         let newest = self.written.load(Ordering::Acquire);
         let rate = f32::from_bits(self.rate.load(Ordering::Acquire));

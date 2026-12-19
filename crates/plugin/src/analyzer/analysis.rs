@@ -90,7 +90,6 @@ const TILT_DB_PER_OCTAVE: f32 = 3.0;
 
 /// Which signal the spectrum, the bands and the scope show. The meters and the correlation always
 /// read both channels.
-#[allow(dead_code, reason = "drawn by the HD ANALYZER page (Task 4)")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Input {
     #[default]
@@ -100,7 +99,6 @@ pub(crate) enum Input {
 }
 
 /// Which way the scope's trigger crosses zero.
-#[allow(dead_code, reason = "drawn by the HD ANALYZER page (Task 4)")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Edge {
     #[default]
@@ -109,7 +107,6 @@ pub(crate) enum Edge {
 }
 
 /// One channel's levels, both in dB.
-#[allow(dead_code, reason = "drawn by the HD ANALYZER page (Task 4)")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Meter {
     pub(crate) rms_db: f32,
@@ -117,7 +114,6 @@ pub(crate) struct Meter {
 }
 
 /// Everything the page draws. Written by [`Analyzer::advance`], read by the page.
-#[allow(dead_code, reason = "drawn by the HD ANALYZER page (Task 4)")]
 #[derive(Clone, Debug)]
 pub(crate) struct View {
     pub(crate) rate: f32,
@@ -150,7 +146,6 @@ enum Band {
     Interp { k: usize, frac: f32 },
 }
 
-#[allow(dead_code, reason = "drawn by the HD ANALYZER page (Task 4)")]
 pub(crate) struct Analyzer {
     input: Input,
     edge: Edge,
@@ -191,7 +186,12 @@ pub(crate) struct Analyzer {
     wave: Vec<f32>,
 }
 
-#[allow(dead_code, reason = "drawn by the HD ANALYZER page (Task 4)")]
+impl Default for Analyzer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Analyzer {
     pub(crate) fn new() -> Self {
         Self {

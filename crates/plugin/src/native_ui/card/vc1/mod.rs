@@ -14,13 +14,14 @@ pub mod params;
 
 use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Stroke, Vec2};
 
-use super::CardUiState;
+use super::{ANALYZER_PAGE, CardUiState};
 use crate::native_ui::kit::{self, RingSize};
+use crate::native_ui::page_analyzer;
 use crate::native_ui::theme;
 use crate::native_ui::NativeAction;
 
 /// The pages, in navigation order.
-pub const PAGES: [&str; 7] = ["HOME", "PATCHES", "TONE", "WG", "TVF", "TVA", "COMMON"];
+pub const PAGES: [&str; 8] = ["HOME", "PATCHES", "TONE", "WG", "TVF", "TVA", "COMMON", "ANALYZER"];
 
 /// The editor's page and selections, kept while the editor is closed.
 #[derive(Default)]
@@ -64,6 +65,7 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut
             4 => page_env::draw(ui, content, st, actions, page_env::Stage::Tvf),
             5 => page_env::draw(ui, content, st, actions, page_env::Stage::Tva),
             6 => page_patch::draw(ui, content, st, actions),
+            ANALYZER_PAGE => page_analyzer::draw(ui, content, &mut st.analyzer, &mut st.analyzer_page),
             _ => page_home::draw(ui, content, st, actions),
         }
     }
@@ -261,11 +263,11 @@ mod tests {
         assert!(matches!(params::P_TVF_BIAS_PT.show, Show::Text(_)));
     }
 
-    /// The VC-1 navigation line: its seven pages, then SETUP, and the labels fit the 640 pt screen.
+    /// The VC-1 navigation line: its eight pages, then SETUP, and the labels fit the 640 pt screen.
     #[test]
     fn the_nav_lists_the_pages_then_setup_and_fits_the_screen() {
         let labels = crate::native_ui::nav_labels(&PAGES);
-        assert_eq!(labels, ["HOME", "PATCHES", "TONE", "WG", "TVF", "TVA", "COMMON", "SETUP"]);
+        assert_eq!(labels, ["HOME", "PATCHES", "TONE", "WG", "TVF", "TVA", "COMMON", "ANALYZER", "SETUP"]);
         assert!(crate::native_ui::kit::nav_labels_fit(&labels, 640.0, crate::native_ui::BODY_MARGIN));
     }
 }

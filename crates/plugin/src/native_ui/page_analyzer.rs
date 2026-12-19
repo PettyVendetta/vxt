@@ -7,10 +7,6 @@
 //! positions taken from its 2.5× render.
 
 #![allow(
-    dead_code,
-    reason = "the editor draws this page from Task 5 on; nothing outside the tests calls it yet"
-)]
-#![allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,

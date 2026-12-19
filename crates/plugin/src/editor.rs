@@ -160,6 +160,14 @@ pub struct State {
     pub(crate) gain_edits: Vec<GainEdit>,
     /// Controller gestures made this frame (the MATRIX strip), applied through the host in [`update`].
     pub(crate) controller_edits: Vec<ControllerEdit>,
+    /// The output copy's read position for the HD ANALYZER page, and the buffer its reads append to.
+    /// The buffer is allocated once, at the size of the copy.
+    pub(crate) analyzer_cursor: u64,
+    pub(crate) analyzer_scratch: Vec<[f32; 2]>,
+    /// The card whose ANALYZER page the previous frame drained, or `None` when that frame drew none.
+    /// A frame that drains after one that did not (or for another card) first skips the frames the
+    /// copy holds, so the analysis starts from the newest.
+    analyzer_drained: Option<CardMode>,
 }
 
 impl State {
@@ -205,6 +213,9 @@ impl State {
             settled_scale: None,
             gain_edits: Vec::new(),
             controller_edits: Vec::new(),
+            analyzer_cursor: 0,
+            analyzer_scratch: Vec::with_capacity(crate::analyzer::tap::CAPACITY),
+            analyzer_drained: None,
         }
     }
 
@@ -530,6 +541,14 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
     let has_picture = use_native_hd || !state.lcd_shown.is_empty();
     let loading = skin::loading_of(snap, has_picture);
 
+    // The HD ANALYZER page reads the output on each frame it is drawn live. Any other frame reads
+    // nothing, and the copy stops once the last lease runs out.
+    if analyzer_drains(state, use_native_hd && loading.is_none()) {
+        drain_analyzer(ui.ctx(), state);
+    } else {
+        state.analyzer_drained = None;
+    }
+
     // SETUP on the HD skin is a page over whatever the screen shows, and the pen goes to the
     // firmware only while its LCD is visible.
     let setup_page_on_hd = state.skin == SkinMode::Hd && state.setup_open;
@@ -649,6 +668,45 @@ fn free_bg3d(ui: &egui::Ui, state: &State, rect: Rect) {
     }
 }
 
+/// How far the output copy is leased ahead on each read, in seconds. The copy stops if the page reads
+/// nothing for this long.
+const ANALYZER_LEASE_S: f32 = 0.5;
+
+/// Whether the native HD editor draws its ANALYZER page live this frame, so the output is read: the
+/// editor is shown over a picture (`native_hd`), SETUP is closed, and the shown editor's page is
+/// ANALYZER and live.
+pub(crate) fn analyzer_drains(state: &State, native_hd: bool) -> bool {
+    let (on_analyzer, live) = if state.card == CardMode::VSynth {
+        (state.native_ui.page == native_ui::Page::Analyzer, state.native_ui.analyzer_page.live)
+    } else {
+        let page = if state.card == CardMode::Vc1 { state.card_ui.vc1.page } else { state.card_ui.vc2.page };
+        (page == native_ui::card::ANALYZER_PAGE, state.card_ui.analyzer_page.live)
+    };
+    native_hd && !state.setup_open && on_analyzer && live
+}
+
+/// Renews the output copy's lease, then feeds the shown editor's analyzer with the frames since the
+/// last read and advances it by the frame's time. The first frame after one that drained nothing (or
+/// that drained another card) reads the copy once more and discards those frames, so the analysis
+/// starts from the newest frame.
+fn drain_analyzer(ctx: &egui::Context, state: &mut State) {
+    let card = state.card;
+    let tap = &state.hub.analyzer;
+    if state.analyzer_drained != Some(card) {
+        tap.renew_lease(ANALYZER_LEASE_S);
+        state.analyzer_scratch.clear();
+        let _ = tap.read_since(&mut state.analyzer_cursor, &mut state.analyzer_scratch);
+    }
+    tap.renew_lease(ANALYZER_LEASE_S);
+    state.analyzer_scratch.clear();
+    let read = tap.read_since(&mut state.analyzer_cursor, &mut state.analyzer_scratch);
+    let analyzer = if card == CardMode::VSynth { &mut state.native_ui.analyzer } else { &mut state.card_ui.analyzer };
+    analyzer.feed(&state.analyzer_scratch, read);
+    analyzer.advance(ctx.input(|i| i.stable_dt));
+    state.analyzer_drained = Some(card);
+    ctx.request_repaint();
+}
+
 /// The page the 3D background frames: SETUP, the card editor's page, or the V-Synth editor's page.
 fn bg_view(state: &State) -> BgView {
     if state.setup_open {
@@ -665,6 +723,8 @@ fn bg_view(state: &State) -> BgView {
         native_ui::Page::Amp => BgView::Amp,
         native_ui::Page::Fx => BgView::Fx,
         native_ui::Page::Matrix => BgView::Matrix,
+        // The ANALYZER page has no framing of its own yet: it keeps the HOME view.
+        native_ui::Page::Analyzer => BgView::Home,
     }
 }
 
@@ -1683,6 +1743,29 @@ mod tests {
         assert_eq!(text, "33.5 ms");
         let note = note.expect("explained");
         assert!(note.contains("10.0 ms queued ahead while the state is saved") && !note.contains("drop-outs"), "{note}");
+    }
+
+    #[test]
+    fn the_analyzer_drains_only_while_shown_and_live() {
+        use crate::native_ui::card::ANALYZER_PAGE;
+        use crate::native_ui::Page;
+        let mut st = state();
+        assert!(!analyzer_drains(&st, true), "the V-Synth editor opens on HOME");
+        st.native_ui.page = Page::Analyzer;
+        assert!(analyzer_drains(&st, true), "ANALYZER is shown and live");
+        assert!(!analyzer_drains(&st, false), "no native picture: nothing is drawn");
+        st.setup_open = true;
+        assert!(!analyzer_drains(&st, true), "SETUP covers the page");
+        st.setup_open = false;
+        st.native_ui.analyzer_page.live = false;
+        assert!(!analyzer_drains(&st, true), "a frozen page reads nothing");
+        st.native_ui.analyzer_page.live = true;
+        st.card = CardMode::Vc2;
+        assert!(!analyzer_drains(&st, true), "VC-2 is shown on its HOME page, not ANALYZER");
+        st.card_ui.vc2.page = ANALYZER_PAGE;
+        assert!(analyzer_drains(&st, true), "VC-2's ANALYZER page is shown and live");
+        st.card_ui.analyzer_page.live = false;
+        assert!(!analyzer_drains(&st, true), "a frozen card page reads nothing");
     }
 
     pub(super) fn state() -> State {
