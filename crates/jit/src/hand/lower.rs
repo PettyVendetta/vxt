@@ -3,7 +3,7 @@
 //! integer instructions without a memory access that `inline::plan` runs inline (moves, ALU,
 //! compares, shifts and rotates, multiplies, extensions, SWAP/XTRCT, the MACH/MACL/PR moves, MOVT,
 //! MOVA and, in privileged mode, STC SR) here, the integer loads and stores in `lower_mem`, and the
-//! FPU instructions `inline::supported` admits in `lower_fp`. Every other step runs on the helper
+//! FPU instructions `inline::plan` runs inline in `lower_fp`. Every other step runs on the helper
 //! (see `region`). The `LDC Rm,SR` fast path is the region's (`region::Gen::ldc_sr_fast`).
 //!
 //! T lives in its home as 0 or 1: every instruction that sets it leaves exactly 0 or 1. On x86-64
@@ -291,7 +291,9 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, pc: u32, mode: Mode) {
         | Op::LdsFpul
         | Op::StsFpul
         | Op::LdsFpscr
-        | Op::StsFpscr => lower_fp::simple(e, op, raw, mode),
+        | Op::StsFpscr
+        | Op::Frchg
+        | Op::Fschg => lower_fp::simple(e, op, raw, mode),
         Op::Bt | Op::Bf | Op::BtS | Op::BfS | Op::Bra | Op::Bsr | Op::Braf | Op::Bsrf | Op::Jmp | Op::Jsr | Op::Rts => {
             unreachable!("{op:?} is a branch: the region emits it, not lower::simple")
         }

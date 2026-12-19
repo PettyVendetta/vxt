@@ -36,9 +36,10 @@ use crate::inline::Mode;
 /// `inline::plan` runs inline (STC SR only in privileged mode, where it does not raise), its
 /// integer loads and stores (the SSR, SPC, VBR, DBR and SGR moves only in privileged mode), and its
 /// FPU instructions: the single-precision arithmetic, conversions, FR moves and the FMOV family
-/// with the FPU enabled and FPSCR.PR clear, the FPSCR and FPUL moves with the FPU enabled. This is
-/// `inline::supported`'s set; FRCHG and FSCHG, which `inline::plan` runs inline outside of it, run
-/// on the helper here. A step whose plan holds any other instruction runs on the helper.
+/// with the FPU enabled and FPSCR.PR clear, the FPSCR and FPUL moves, FRCHG and FSCHG with the FPU
+/// enabled. This is the set `inline::plan` runs inline (`inline::supported`'s, plus FRCHG and
+/// FSCHG, which `plan` admits itself). A step whose plan holds any other instruction runs on the
+/// helper.
 /// `lower::simple` (and `lower_fp::simple` through it) has an arm for every instruction here that
 /// is neither a branch nor a memory instruction, and `lower_mem` (and `lower_fp`) for every memory
 /// instruction.
@@ -181,7 +182,15 @@ pub(crate) fn lowered(op: Op, mode: Mode) -> bool {
         | Op::FmovPush
         | Op::FmovLoadR0
         | Op::FmovStoreR0 => mode.fpu,
-        Op::LdsFpscr | Op::StsFpscr | Op::LdsLFpscr | Op::StsLFpscr | Op::LdsLFpul | Op::StsLFpul => !mode.fd,
+        // FRCHG and FSCHG: `inline::plan` runs them inline outside of `supported`.
+        Op::LdsFpscr
+        | Op::StsFpscr
+        | Op::LdsLFpscr
+        | Op::StsLFpscr
+        | Op::LdsLFpul
+        | Op::StsLFpul
+        | Op::Frchg
+        | Op::Fschg => !mode.fd,
         Op::StcSr
         | Op::LdcLSsr
         | Op::LdcLSpc

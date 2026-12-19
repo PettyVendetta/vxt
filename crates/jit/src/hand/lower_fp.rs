@@ -1,6 +1,6 @@
-//! The FPU instructions the hand-written backend emits inline: the ones `inline::supported` admits
-//! (single precision with the FPU enabled, and the FPSCR and FPUL moves whenever the FPU is
-//! enabled), with the semantics of `inline::effect` and the interpreter.
+//! The FPU instructions the hand-written backend emits inline: the ones `inline::plan` runs inline
+//! (single precision with the FPU enabled, and the FPSCR and FPUL moves, FRCHG and FSCHG whenever
+//! the FPU is enabled), with the semantics of `inline::effect` and the interpreter.
 //!
 //! The arithmetic is one host instruction each on the pinned FR registers (`Emit::fbin`,
 //! `Emit::fmac`, `Emit::fcmp`, `Emit::float`, `Emit::ftrc`), which carry the interpreter's NaN
@@ -12,10 +12,12 @@
 //! the visible bank, an odd one `XD(n - 1)` of the other bank, which lives in `Cpu` (only the
 //! visible bank is pinned). In memory the pair's high word (the lower register) comes first.
 //!
-//! A write to FPSCR (LDS, LDS.L) may select the other bank: the pinned FR registers go to the bank
-//! they belong to before the write and come from the new one after it, so the pinned registers
-//! always hold the bank `cpu.fpscr` selects (what helper calls and the exit assume). FPSCR writes
-//! end the block, so no later step of the unit sees a stale bank.
+//! A write to FPSCR (LDS, LDS.L, FRCHG) may select the other bank: the pinned FR registers go to
+//! the bank they belong to before the write and come from the new one after it, so the pinned
+//! registers always hold the bank `cpu.fpscr` selects (what helper calls and the exit assume). LDS
+//! and LDS.L end the block. FRCHG and FSCHG do not: the unit's key after them has FR or SZ toggled
+//! (`codegen::key_after`), so the steps after them are emitted in the new mode, with the new bank
+//! for the FR registers that live in `Cpu` (`Emit::set_fr_bank`), as Cranelift emits them.
 //!
 //! The memory forms are split like `lower_mem`'s: [`check`] computes the address and runs the RAM
 //! check, [`effect`] makes the access through the pointer in `S(2)` and updates the registers.
@@ -140,6 +142,16 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
             set_fpscr(e);
         }
         Op::StsFpscr => lower::load_cpu(e, rn, FPSCR),
+        Op::Frchg => {
+            e.load_cpu(V::S(0), FPSCR);
+            e.alu(Alu::Xor, V::S(0), V::S(0), V::Imm(fpscr::FR));
+            set_fpscr(e);
+        }
+        Op::Fschg => {
+            e.load_cpu(V::S(0), FPSCR);
+            e.alu(Alu::Xor, V::S(0), V::S(0), V::Imm(fpscr::SZ));
+            e.store_cpu(FPSCR, V::S(0));
+        }
         _ => unreachable!("{op:?} is not an FPU instruction lower_fp emits without memory"),
     }
 }

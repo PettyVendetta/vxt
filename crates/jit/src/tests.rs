@@ -3135,22 +3135,19 @@ fn hand_side_exit_and_loop_match_cranelift_run_by_run() {
     }
 }
 
-/// The hand-written backend's inline set is exactly inline.rs's: every integer instruction without
-/// a memory access that `inline::plan` runs inline, in every mode, is one the hand backend emits
-/// inline too, and every instruction the hand backend emits inline (other than NOP and the branches
-/// the region emits) is one `inline::supported` admits in that mode.
 /// The hand-written backend's inline set is exactly inline.rs's: in every mode (every key), every
 /// instruction `inline::supported` admits is one the hand backend emits inline, and every
-/// instruction the hand backend emits inline is one `supported` admits (NOP and the branches aside,
-/// which `inline::plan` handles itself). This is the parity check of the backends' inline sets.
-/// `plan` also runs FRCHG and FSCHG inline, outside `supported`: those two, and only those, are
-/// simple steps `plan` inlines that the hand backend runs on the helper.
+/// instruction the hand backend emits inline is one `inline::plan` runs inline (NOP, the branches,
+/// FRCHG and FSCHG are `plan`'s own). Then the plans themselves: every step `plan` runs inline,
+/// alone or as any delayed branch with any instruction in its slot, the hand backend runs inline
+/// with the same plan, and no other. This is the parity check of the backends' inline sets.
 #[test]
 fn hand_lowers_every_op_plan_inlines() {
     use std::collections::BTreeSet;
 
     use sh4::decode::{Group, Op, decode};
 
+    use crate::hand::lower::hand_plan;
     use crate::inline::{Mode, Plan, plan, supported};
 
     // Each instruction once, with one of its words.
@@ -3164,10 +3161,11 @@ fn hand_lowers_every_op_plan_inlines() {
         }
         seen
     };
+    let same = |a: Option<Plan>, b: Option<Plan>| format!("{a:?}") == format!("{b:?}");
     let mut missing = BTreeSet::new();
     let mut extra = BTreeSet::new();
-    let mut helper_only = BTreeSet::new();
-    let (mut checked, mut fpu) = (0, 0);
+    let mut differ = BTreeSet::new();
+    let (mut checked, mut fpu, mut slots, mut fpscr_ops) = (0, 0, 0, 0);
     for bits in 0..128u8 {
         let key = Key::from_bits(bits);
         let mode = Mode::of(key);
@@ -3182,22 +3180,32 @@ fn hand_lowers_every_op_plan_inlines() {
                     missing.insert(format!("{op:?} in key {bits:#04x}"));
                 }
             }
-            if lowered && op != Op::Nop && !op.is_branch() && !supported(op, mode) {
+            let step = crate::StepInfo { pc: 0x0001_0000, raw, delayed: false, slot: 0 };
+            let planned = matches!(plan(step, key), Some(Plan::Simple(_)));
+            if lowered && !op.is_branch() && !planned {
                 extra.insert(format!("{op:?} in key {bits:#04x}"));
             }
-            let step = crate::StepInfo { pc: 0x0001_0000, raw, delayed: false, slot: 0 };
-            if let Some(Plan::Simple(p)) = plan(step, key)
-                && !crate::hand::lowered(p, mode)
-            {
-                helper_only.insert(format!("{p:?}"));
+            if matches!(op, Op::Frchg | Op::Fschg) && planned {
+                fpscr_ops += 1;
+            }
+            if !same(plan(step, key), hand_plan(step, key)) {
+                differ.insert(format!("{op:?} in key {bits:#04x}"));
+            }
+            if op.is_branch() && !matches!(op, Op::Bt | Op::Bf) {
+                for &(s, slot) in &ops {
+                    let step = crate::StepInfo { pc: 0x0001_0000, raw, delayed: true, slot };
+                    slots += 1;
+                    if !same(plan(step, key), hand_plan(step, key)) {
+                        differ.insert(format!("{op:?} with {s:?} in its slot in key {bits:#04x}"));
+                    }
+                }
             }
         }
     }
-    assert!(checked > 0 && fpu > 0);
+    assert!(checked > 0 && fpu > 0 && slots > 0 && fpscr_ops == 2 * 64);
     assert!(missing.is_empty(), "ops inline.rs runs inline but the hand backend does not: {missing:?}");
     assert!(extra.is_empty(), "ops the hand backend lowers but inline.rs does not run inline: {extra:?}");
-    let expect: BTreeSet<String> = ["Frchg", "Fschg"].into_iter().map(str::to_owned).collect();
-    assert_eq!(helper_only, expect, "simple steps plan inlines that the hand backend runs on the helper");
+    assert!(differ.is_empty(), "steps whose plan differs between inline.rs and the hand backend: {differ:?}");
 }
 
 /// Register values the integer differential test favours: the boundaries of the signed and
@@ -3767,9 +3775,9 @@ fn fmac_rounds_twice_and_is_never_fused() {
     }
 }
 
-/// FR and XF banks full of signalling NaNs, denormals, signed zeros and infinities; FRCHG (a helper
-/// step) between inline FADDs of one unit, so the pinned registers go to their bank and the other
-/// bank comes in mid-unit (and the x86-64 memory homes move to the other row); then 64-bit FMOVs
+/// FR and XF banks full of signalling NaNs, denormals, signed zeros and infinities; an inline FRCHG
+/// between inline FADDs of one unit, so the pinned registers go to their bank and the other bank
+/// comes in mid-unit (and the x86-64 memory homes move to the other row); then 64-bit FMOVs
 /// between DR and XD registers, FRCHG back, and FADD and FMOV in the first bank. The final state
 /// equals the interpreter's bit for bit, from either bank, with DN set and clear.
 #[test]
@@ -3797,16 +3805,15 @@ fn frchg_swaps_pinned_banks_bit_exact() {
     for bank in 0..2u32 {
         for dn in [0, fpscr::DN] {
             let start = dn | bank << 21;
-            // Every FADD and FMOV is inline under the key it runs in.
+            // Every step, FRCHG and FSCHG too, is inline under the key it runs in.
             let mut f = start;
             for &raw in &code[..11] {
+                let step = crate::StepInfo { pc: 0x0001_0000, raw, delayed: false, slot: 0 };
+                assert!(hand_plan(step, Key::of(sr::MD, f)).is_some(), "{:?} is not inline", decode(raw));
                 match decode(raw) {
                     Op::Frchg => f ^= fpscr::FR,
                     Op::Fschg => f ^= fpscr::SZ,
-                    op => {
-                        let step = crate::StepInfo { pc: 0x0001_0000, raw, delayed: false, slot: 0 };
-                        assert!(hand_plan(step, Key::of(sr::MD, f)).is_some(), "{op:?} is not inline");
-                    }
+                    _ => {}
                 }
             }
             compare_on(
@@ -3979,9 +3986,10 @@ fn fpu_samples(rng: &mut Rng, same: usize, extra: usize) -> Vec<u16> {
     out
 }
 
-/// Every FPU instruction the hand backend lowers, alone and in each kind of delay slot, in each of
-/// the FPSCR modes it is inline in (SZ, FR and DN, with RM random, which the interpreter ignores) and
-/// in the PR and FD modes it is not, on FR banks of adversarial bit patterns (signalling and quiet
+/// Every FPU instruction the hand backend lowers (FRCHG and FSCHG too, which `plan` never inlines
+/// in a delay slot), alone and in each kind of delay slot, in each of the FPSCR modes it is inline
+/// in (SZ, FR and DN, with RM random, which the interpreter ignores), with PR set (where only the
+/// FPSCR and FPUL moves, FRCHG and FSCHG are inline) and with SR.FD set (none), on FR banks of adversarial bit patterns (signalling and quiet
 /// NaNs with payloads, signed zeros, denormals, infinities, values that round differently in f32
 /// and f64) and the memory test's registers: after each run the whole CPU state, cycles, steps and
 /// RAM equal the interpreter's. On x86-64 the n and m fields reach both the pinned and the memory
@@ -3996,7 +4004,7 @@ fn hand_fpu_ops_match_interpreter_on_adversarial_states() {
     let raws = fpu_samples(&mut rng, 4, 8);
     let ops: std::collections::BTreeSet<String> =
         raws.iter().map(|&r| format!("{:?}", sh4::decode::decode(r))).collect();
-    assert_eq!(ops.len(), 30, "FPU instructions sampled: {ops:?}");
+    assert_eq!(ops.len(), 32, "FPU instructions sampled: {ops:?}");
     for &raw in &raws {
         for modes in 0..8u32 {
             let f = [SZ, FR, DN].iter().enumerate().fold(0, |f, (i, &b)| if modes & 1 << i != 0 { f | b } else { f });
@@ -4005,4 +4013,106 @@ fn hand_fpu_ops_match_interpreter_on_adversarial_states() {
         }
     }
     mem_differential(&raws, &mut rng, 10, random_fpu_state);
+}
+
+/// The steps of `code` from its start, each with the key it runs under from `fpscr` (FRCHG and
+/// FSCHG toggle it, as `codegen::key_after` does), all inline on the hand backend.
+fn assert_hand_inline(code: &[u16], fpscr: u32) {
+    use sh4::decode::{Op, decode};
+
+    use crate::hand::lower::hand_plan;
+
+    let mut f = fpscr;
+    for (i, &raw) in code.iter().enumerate() {
+        let step = crate::StepInfo { pc: 0x0001_0000 + 2 * i as u32, raw, delayed: false, slot: 0 };
+        assert!(hand_plan(step, Key::of(sr::MD, f)).is_some(), "{:?} is not inline with FPSCR {f:#x}", decode(raw));
+        match decode(raw) {
+            Op::Frchg => f ^= sh4::cpu::fpscr::FR,
+            Op::Fschg => f ^= sh4::cpu::fpscr::SZ,
+            _ => {}
+        }
+    }
+}
+
+/// An inline FRCHG and FSCHG in the middle of one unit, followed by FADD and FMUL on FR12..FR15 (the
+/// x86-64 memory homes, whose row follows the key FRCHG toggles), and by the FMOV XD forms on
+/// XF12..XF15 (register to register, and to and from memory): bit for bit the interpreter's state,
+/// from either bank, with DN clear and set.
+#[test]
+fn inline_frchg_moves_the_high_fr_homes_within_a_unit() {
+    use sh4::cpu::fpscr::{DN, FR};
+
+    let code = vec![
+        0xFFC0, // fadd fr12,fr15
+        0xFBFD, // frchg
+        0xFED0, // fadd fr13,fr14
+        0xFCF2, // fmul fr15,fr12
+        0xF3FD, // fschg
+        0xFEDC, // fmov xd12,dr14
+        0xFFCC, // fmov dr12,xd14
+        0xFDFC, // fmov xd14,xd12
+        0xF4DA, // fmov xd12,@r4
+        0xFF58, // fmov @r5,xd14
+        0xF3FD, // fschg
+        0xFBFD, // frchg
+        0xFFE0, // fadd fr14,fr15
+        0xFDC2, // fmul fr12,fr13
+        0xAFFE, // bra (itself)
+        NOP,
+    ];
+    for start in [0, FR, DN, DN | FR] {
+        assert_hand_inline(&code[..14], start);
+        let (_, jit) = compare_on(
+            Backend::Hand,
+            &[(0x0001_0000, code.clone())],
+            |cpu, bus| {
+                cpu.fpscr = start;
+                pair_test_fr(cpu);
+                cpu.r[4] = 0x0020_0100;
+                cpu.r[5] = 0x0020_0200;
+                bus.write32(0x0020_0200, 0x7F80_0001);
+                bus.write32(0x0020_0204, 0x0000_0003);
+            },
+            15,
+        );
+        assert!(jit.stats.compiled > 0);
+    }
+}
+
+/// A loop that runs as a region with an odd number of inline FRCHGs per pass, so each pass runs in
+/// the other bank (the loop head is two units, one per key), working on FR12..FR15 and through the
+/// FMOV XD forms on XF12..XF15: bit for bit the interpreter's state, from either bank.
+#[test]
+fn inline_frchg_in_a_region_loop_matches_interpreter() {
+    use sh4::cpu::fpscr::{DN, FR};
+
+    let code = vec![
+        0xFBFD, // frchg                0x10000
+        0xFDC0, // fadd fr12,fr13       0x10002
+        0xF3FD, // fschg                0x10004
+        0xFCFC, // fmov xd14,dr12       0x10006
+        0xFFDC, // fmov xd12,xd14       0x10008
+        0xF3FD, // fschg                0x1000A
+        0xFFE2, // fmul fr14,fr15       0x1000C
+        0x4110, // dt r1                0x1000E
+        0x8BF6, // bf 0x10000           0x10010
+        0xAFFE, // bra (itself)         0x10012
+        NOP,
+    ];
+    for start in [0, FR, DN | FR] {
+        assert_hand_inline(&code[..8], start);
+        assert_hand_inline(&code[..8], start ^ FR);
+        let (cpu, jit) = compare_on(
+            Backend::Hand,
+            &[(0x0001_0000, code.clone())],
+            |cpu, _| {
+                cpu.fpscr = start;
+                pair_test_fr(cpu);
+                cpu.r[1] = 41;
+            },
+            41 * 9 + 2,
+        );
+        assert_eq!(cpu.r[1], 0);
+        assert!(jit.stats.regions_formed > 0, "the loop did not run as a region");
+    }
 }
