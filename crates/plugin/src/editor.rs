@@ -286,6 +286,9 @@ pub fn build(ctx: &egui::Context, state: &mut State) {
     state.lcd_shown.clear();
     state.native_ui.reset();
     state.card_ui.reset();
+    // The state outlives the window, so the analysis last drawn may be old: the first frame drawn
+    // here restarts it rather than showing the holds of the last session.
+    state.analyzer_drained = None;
     // The window's context is new: the old background scene's objects went with the old one.
     state.bg3d.forget_gl();
     state.catalog = None;
@@ -706,7 +709,7 @@ fn drain_analyzer(ctx: &egui::Context, state: &mut State) {
     analyzer.feed(&state.analyzer_scratch, read);
     analyzer.advance(ctx.input(|i| i.stable_dt));
     state.analyzer_drained = Some(card);
-    ctx.request_repaint();
+    ctx.request_repaint_after(std::time::Duration::from_millis(33));
 }
 
 /// The page the 3D background frames: SETUP, the card editor's page, or the V-Synth editor's page.
@@ -718,15 +721,13 @@ fn bg_view(state: &State) -> BgView {
         return BgView::Card;
     }
     match state.native_ui.page {
-        native_ui::Page::Home => BgView::Home,
+        native_ui::Page::Home | native_ui::Page::Analyzer => BgView::Home,
         native_ui::Page::Patches => BgView::Patches,
         native_ui::Page::Osc => BgView::Osc,
         native_ui::Page::Filter => BgView::Filter,
         native_ui::Page::Amp => BgView::Amp,
         native_ui::Page::Fx => BgView::Fx,
         native_ui::Page::Matrix => BgView::Matrix,
-        // The ANALYZER page has no framing of its own yet: it keeps the HOME view.
-        native_ui::Page::Analyzer => BgView::Home,
     }
 }
 
@@ -1842,6 +1843,28 @@ mod tests {
         st.hub.analyzer.write(&tone_frames(&mut at, 24_000, 0.5));
         let _ = st.hub.analyzer.read_since(&mut cursor, &mut out);
         assert!(out.is_empty(), "a write past the lease copies nothing");
+    }
+
+    /// Reopening the editor starts the analysis afresh: the window's build clears the drain flag, so
+    /// the first frame after it restarts the analysis instead of showing the holds of the last session.
+    #[test]
+    fn reopening_the_editor_does_not_show_the_old_analysis() {
+        let ctx = nih_plug_egui::egui::Context::default();
+        let mut st = state();
+        st.hub.analyzer.set_rate(48_000.0);
+        let mut at = 0;
+        for _ in 0..120 {
+            st.hub.analyzer.write(&tone_frames(&mut at, 800, 0.5));
+            drain_frame(&mut st);
+        }
+        assert!(st.native_ui.analyzer.view().hold.iter().any(|&db| db > -20.0), "the session held the tone");
+
+        // The editor window closes and reopens: its build runs, and no frame drains meanwhile.
+        build(&ctx, &mut st);
+        drain_frame(&mut st);
+        let view = st.native_ui.analyzer.view();
+        assert!(view.hold.iter().all(|&db| db < -60.0), "the holds of the old session fell to the floor on reopening");
+        assert!(view.curve.iter().all(|&db| db < -60.0), "the spectrum of the old session fell to the floor on reopening");
     }
 
     pub(super) fn state() -> State {
