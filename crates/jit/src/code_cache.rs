@@ -31,7 +31,7 @@ use hmac::{Hmac, Mac};
 use memmap2::Mmap;
 use sha2::Sha256;
 
-use crate::Key;
+use crate::{Backend, Key};
 use crate::codegen;
 use crate::discover::StepInfo;
 use crate::saved::{RelocKind, SavedCode, SavedReloc};
@@ -70,21 +70,44 @@ impl fmt::Debug for MacKey {
     }
 }
 
-/// The [`CodeKey`] of this build on this host, with block timing on or off.
+/// The [`CodeKey`] of this build on this host for the code of `backend`, with block timing on or
+/// off. The code generator's part is Cranelift's version, target and ISA flags for Cranelift, and
+/// for the hand-written backend its name, the register map's version (`REGMAP_VERSION`), the target
+/// architecture and, on x86-64, the instruction set it emits (SSE2).
 ///
 /// # Errors
 /// Fails if the host's code generator cannot be set up.
-pub fn code_key(block_timing: bool) -> Result<CodeKey, String> {
-    let (module, _) = codegen::new_module()?;
-    let isa = module.isa();
+pub fn code_key(backend: Backend, block_timing: bool) -> Result<CodeKey, String> {
     let mut isa_bytes = Vec::new();
-    isa_bytes.extend_from_slice(CRANELIFT_VERSION.as_bytes());
-    isa_bytes.extend_from_slice(isa.triple().to_string().as_bytes());
-    for flag in isa.isa_flags() {
-        isa_bytes.extend_from_slice(format!("{}={flag}", flag.name).as_bytes());
+    match backend {
+        Backend::Cranelift => {
+            let (module, _) = codegen::new_module()?;
+            let isa = module.isa();
+            isa_bytes.extend_from_slice(CRANELIFT_VERSION.as_bytes());
+            isa_bytes.extend_from_slice(isa.triple().to_string().as_bytes());
+            for flag in isa.isa_flags() {
+                isa_bytes.extend_from_slice(format!("{}={flag}", flag.name).as_bytes());
+            }
+            isa_bytes.extend_from_slice(b"opt_level=speed");
+        }
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        Backend::Hand => isa_bytes.extend_from_slice(&hand_isa()),
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        Backend::Hand => return Err("the hand-written backend does not support this architecture".to_owned()),
     }
-    isa_bytes.extend_from_slice(b"opt_level=speed");
     Ok(key_from_parts(&isa_bytes, &layout_fingerprint(), block_timing))
+}
+
+/// The code generator's part of the hand-written backend's key (see [`code_key`]).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn hand_isa() -> Vec<u8> {
+    let mut isa = b"hand".to_vec();
+    isa.extend_from_slice(&crate::hand::regmap::REGMAP_VERSION.to_le_bytes());
+    isa.extend_from_slice(std::env::consts::ARCH.as_bytes());
+    if cfg!(target_arch = "x86_64") {
+        isa.extend_from_slice(b"sse2");
+    }
+    isa
 }
 
 /// The key from the code generator's description `isa`, the layout fingerprint `layout` (see
@@ -1339,9 +1362,11 @@ mod tests {
 
     #[test]
     fn the_code_key_changes_with_block_timing() {
-        let exact = code_key(false).expect("key");
-        let block = code_key(true).expect("key");
-        assert_ne!(exact, block);
+        for backend in [Backend::Cranelift, Backend::Hand] {
+            let exact = code_key(backend, false).expect("key");
+            let block = code_key(backend, true).expect("key");
+            assert_ne!(exact, block);
+        }
     }
 
     #[test]
@@ -1373,6 +1398,7 @@ mod tests {
             include_str!("hand/a64.rs"),
             include_str!("hand/x64.rs"),
             include_str!("hand/stubs.rs"),
+            include_str!("hand/region.rs"),
         ];
         let listed: HashSet<&str> = layout_offsets().iter().map(|(name, _)| *name).collect();
         let markers = [

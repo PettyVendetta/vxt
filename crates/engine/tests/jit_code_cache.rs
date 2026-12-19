@@ -174,7 +174,7 @@ fn second_start_installs_from_the_cache() {
     let dir = scratch.path();
 
     let t = Instant::now();
-    let key = code_key(false).expect("code key");
+    let key = code_key(sh4_jit::Backend::from_env(), false).expect("code key");
     eprintln!("code_key: {:.3} ms (key {:016x})", t.elapsed().as_secs_f64() * 1e3, key.0);
 
     // Start 1: the warm-up burst compiles and saves its blocks. Run (paced audio) until jit_pending has
@@ -279,8 +279,8 @@ fn machine(snap: &Path, hash: &str, cache: Option<&Path>) -> Machine {
     m.board.audio_capture.clear();
     if let Some(path) = cache {
         let block_timing = m.block_timing();
-        let key = code_key(block_timing).expect("code key");
         let jit = m.jit.as_deref_mut().expect("JIT");
+        let key = code_key(jit.backend(), block_timing).expect("code key");
         jit.attach_code_cache(CodeCache::open(path, key, block_timing, MacKey([7; 32])));
     }
     m

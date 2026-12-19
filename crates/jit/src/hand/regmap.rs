@@ -4,8 +4,8 @@
 //! on the host registers, and the stub stores them back when the run ends. A guest register whose
 //! home is `Home::Cpu` stays in memory and is used there.
 //!
-//! The assignment will be part of the code-cache key through [`REGMAP_VERSION`] (Task 3 adds it to
-//! the key): change the version with the tables.
+//! The assignment is part of the code-cache key through [`REGMAP_VERSION`] (see
+//! `code_cache::code_key`): change the version with the tables.
 //!
 //! T lives in a host register as 0 or 1: generated code must keep it so. Storing it into `sr`
 //! copies bit 0 only, on both architectures.

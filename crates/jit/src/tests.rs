@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use sh4::{Bus, Cpu, RamRegion, cpu::sr};
 
 use crate::code_cache::{CodeCache, MacKey, code_key};
-use crate::{Chain, Jit, JitHost, Key, MAX_BLOCK_STEPS, MAX_STEP_CYCLES, Start};
+use crate::{Backend, Chain, Jit, JitHost, Key, MAX_BLOCK_STEPS, MAX_STEP_CYCLES, Start};
 
 /// Physical RAM of the test bus (addresses are masked with `0x00FF_FFFF`).
 const RAM: usize = 16 << 20;
@@ -279,7 +279,7 @@ fn compare_mode(
 
     let (mut cpu_j, bus_j) = start_state(program, &setup);
     let mut host = TestHost { bus: bus_j, advances: Vec::new() };
-    let mut jit = Jit::new().expect("cranelift host");
+    let mut jit = Jit::new().expect("JIT");
     if asynchronous {
         jit.set_async(true).expect("compile worker");
     } else {
@@ -303,6 +303,11 @@ const NOP: u16 = 0x0009;
 /// Chain attempts before a block becomes a region in the differential tests. One makes every
 /// block that is entered twice a region, so the region code runs in most programs.
 const TEST_REGION_HOT: u64 = 1;
+
+/// The backend of the tests whose assertions need code that continues a run in the generated code
+/// (native loops, region edges and chains), which only Cranelift has so far: how far a run gets
+/// past a unit's end. The hand-written backend leaves the run at every unit's end.
+const CHAINING: Backend = Backend::Cranelift;
 
 /// The program of `alu_loop_matches_interpreter`.
 pub(crate) fn alu_loop_program() -> Vec<u16> {
@@ -697,7 +702,7 @@ fn async_store_while_pending_cancels_and_never_installs_stale_code() {
     let mut bus = TestBus::new();
     bus.load(0x0001_0000, &[NOP, NOP, NOP, 0x000B, NOP]);
     let mut host = TestHost { bus, advances: Vec::new() };
-    let mut jit = Jit::new().expect("cranelift host");
+    let mut jit = Jit::new().expect("JIT");
     jit.set_async(true).expect("compile worker");
     let mut cpu = Cpu::new();
     cpu.pc = 0x0001_0000;
@@ -731,7 +736,7 @@ fn async_result_for_changed_bytes_is_dropped_at_install() {
     let mut bus = TestBus::new();
     bus.load(0x0001_0000, &[NOP, NOP, 0x000B, NOP]);
     let mut host = TestHost { bus, advances: Vec::new() };
-    let mut jit = Jit::new().expect("cranelift host");
+    let mut jit = Jit::new().expect("JIT");
     jit.set_async(true).expect("compile worker");
     let mut cpu = Cpu::new();
     cpu.pc = 0x0001_0000;
@@ -754,7 +759,7 @@ fn async_drop_with_queued_requests_joins_the_worker() {
         bus.load(0x0001_0000 + 0x100 * i, &[NOP, 0x000B, NOP]);
     }
     let mut host = TestHost { bus, advances: Vec::new() };
-    let mut jit = Jit::new().expect("cranelift host");
+    let mut jit = Jit::new().expect("JIT");
     jit.set_async(true).expect("compile worker");
     let mut cpu = Cpu::new();
     cpu.set_sr(sr::MD);
@@ -777,7 +782,7 @@ fn lookups_inside_a_live_block_after_interpreted_steps_do_not_compile_a_tail() {
     let mut bus = TestBus::new();
     bus.load(0x0001_0000, &[NOP, NOP, NOP, NOP, NOP, 0x000B, NOP]);
     let mut host = TestHost { bus, advances: Vec::new() };
-    let mut jit = Jit::new().expect("cranelift host");
+    let mut jit = Jit::new().expect("JIT");
     jit.set_hot_after(2);
     let mut cpu = Cpu::new();
     cpu.set_sr(sr::MD);
@@ -808,7 +813,7 @@ fn async_stepping_through_installed_block_does_not_cascade_compile_tails() {
     for block_timing in [false, true] {
         let mut bus = TestBus::new();
         bus.load(0x0001_0000, &[NOP; 32]);
-        let mut jit = Jit::new().expect("cranelift host");
+        let mut jit = Jit::new().expect("JIT");
         jit.set_block_timing(block_timing);
         jit.set_async(true).expect("compile worker");
         let mut cpu = Cpu::new();
@@ -834,7 +839,7 @@ fn async_stepping_through_installed_block_does_not_cascade_compile_tails() {
 fn async_precompile_entry_queues_branch_targets_inside_pending_blocks() {
     let mut bus = TestBus::new();
     bus.load(0x0001_0000, &[NOP; 16]);
-    let mut jit = Jit::new().expect("cranelift host");
+    let mut jit = Jit::new().expect("JIT");
     jit.set_async(true).expect("compile worker");
     let mut cpu = Cpu::new();
     cpu.set_sr(sr::MD);
@@ -2081,6 +2086,7 @@ fn ram_map_covers_whole_chunks_only() {
 /// a unit every step checks its own cycles, so nothing else stops early. Returns the outcome of
 /// the first dispatch when it ran compiled code.
 fn compare_capped(
+    backend: Backend,
     program: &[(u32, Vec<u16>)],
     setup: impl Fn(&mut Cpu, &mut TestBus),
     cap: u64,
@@ -2102,7 +2108,7 @@ fn compare_capped(
 
     let (mut cpu_j, bus_j) = start_state(program, &setup);
     let mut host = TestHost { bus: bus_j, advances: Vec::new() };
-    let mut jit = Jit::new().expect("cranelift host");
+    let mut jit = Jit::with_backend(backend).expect("JIT");
     jit.set_region_hot(region_hot);
     let mut total = Totals { cycles: 0, steps: 0 };
     let mut first = None;
@@ -2176,7 +2182,8 @@ fn block_stops_exactly_at_the_cycle_limit() {
     };
     for region_hot in [0, TEST_REGION_HOT] {
         for cap in 1..=worst + 2 {
-            let first = compare_capped(&[(0x1_0000, code.clone())], setup, cap, 100, region_hot, Some(&[0x1_0000]));
+            let first =
+                compare_capped(Backend::from_env(), &[(0x1_0000, code.clone())], setup, cap, 100, region_hot, Some(&[0x1_0000]));
             if cap <= MAX_STEP_CYCLES {
                 assert!(first.is_none(), "cap {cap}: the first step does not fit, so it is interpreted");
                 continue;
@@ -2214,7 +2221,8 @@ fn native_loop_stops_exactly_at_the_cycle_limit() {
         for region_hot in [0, TEST_REGION_HOT] {
             for cap in 1..=first_cycles + 3 * pass_cycles + 2 {
                 let entries = [0x1_0000, head];
-                let first = compare_capped(&[(0x1_0000, code.clone())], |_, _| {}, cap, 200, region_hot, Some(&entries));
+                let first =
+                    compare_capped(CHAINING, &[(0x1_0000, code.clone())], |_, _| {}, cap, 200, region_hot, Some(&entries));
                 if cap <= MAX_STEP_CYCLES {
                     assert!(first.is_none(), "cap {cap}: interpreted");
                     continue;
@@ -2259,7 +2267,7 @@ fn side_exit_stops_exactly_at_the_cycle_limit() {
         for region_hot in [0, TEST_REGION_HOT] {
             let exact = (region_hot > 0).then_some(&entries[..]);
             for cap in 1..=60 {
-                let first = compare_capped(&[(0x1_0000, code.clone())], setup, cap, 200, region_hot, exact);
+                let first = compare_capped(CHAINING, &[(0x1_0000, code.clone())], setup, cap, 200, region_hot, exact);
                 if cap <= MAX_STEP_CYCLES {
                     assert!(first.is_none(), "r0 {r0}, cap {cap}: interpreted");
                     continue;
@@ -2315,6 +2323,7 @@ struct BlockTimed {
 /// the others are 1 to 300 cycles ahead of the clock, drawn from `seed`. `region_hot` is the
 /// region threshold (0: blocks only).
 fn compare_block_timed(
+    backend: Backend,
     program: &[(u32, Vec<u16>)],
     setup: impl Fn(&mut Cpu, &mut TestBus),
     steps: u64,
@@ -2327,7 +2336,7 @@ fn compare_block_timed(
     let mut interp = Totals { cycles: 0, steps: 0 };
     let (mut cpu_j, bus_j) = start_state(program, &setup);
     let mut host = TestHost { bus: bus_j, advances: Vec::new() };
-    let mut jit = Jit::new().expect("cranelift host");
+    let mut jit = Jit::with_backend(backend).expect("JIT");
     jit.set_block_timing(true);
     jit.set_region_hot(region_hot);
     let mut total = Totals { cycles: 0, steps: 0 };
@@ -2419,6 +2428,7 @@ fn block_timing_random_programs_match_interpreter_at_every_stop() {
         let fpul = random_fr(&mut rng);
         let region_hot = if seed % 2 == 0 { TEST_REGION_HOT } else { 0 };
         let run = compare_block_timed(
+            Backend::from_env(),
             &[(0x0001_0000, code)],
             |cpu, _| {
                 cpu.r = regs;
@@ -2455,7 +2465,7 @@ fn block_timing_random_cfg_programs_with_regions_match_interpreter_at_every_stop
         let setup = |cpu: &mut Cpu, _: &mut TestBus| {
             cpu.r = regs;
         };
-        let run = compare_block_timed(&[(CFG_BASE, code)], setup, 3000, TEST_REGION_HOT, None, seed);
+        let run = compare_block_timed(Backend::from_env(), &[(CFG_BASE, code)], setup, 3000, TEST_REGION_HOT, None, seed);
         regions += run.jit.stats.regions_formed;
         past += run.past;
     }
@@ -2485,7 +2495,7 @@ fn block_timing_runs_whole_units_past_the_cap() {
     };
     for region_hot in [0, TEST_REGION_HOT] {
         for cap in 1..=24 {
-            let run = compare_block_timed(&[(0x1_0000, code.clone())], setup, 100, region_hot, Some(cap), cap);
+            let run = compare_block_timed(CHAINING, &[(0x1_0000, code.clone())], setup, 100, region_hot, Some(cap), cap);
             let out = run.first.expect("entered at cycle 0: compiled");
             assert_eq!(out.steps % 21, 0, "cap {cap}: the run ends at a unit end ({} steps)", out.steps);
             assert!(out.cycles >= cap, "cap {cap}: the run stopped at {} before the cap", out.cycles);
@@ -2514,7 +2524,8 @@ fn block_timing_native_loops_end_at_a_pass_end() {
     for (code, before, pass) in [(to_step, 2u64, 5u64), (to_start, 0, 5)] {
         for region_hot in [0, TEST_REGION_HOT] {
             for cap in 1..=30 {
-                let run = compare_block_timed(&[(0x1_0000, code.clone())], |_, _| {}, 200, region_hot, Some(cap), cap);
+                let run =
+                    compare_block_timed(CHAINING, &[(0x1_0000, code.clone())], |_, _| {}, 200, region_hot, Some(cap), cap);
                 let out = run.first.expect("entered at cycle 0: compiled");
                 assert!(out.steps > before && (out.steps - before) % pass == 0, "cap {cap}: {} steps", out.steps);
                 assert!(out.cycles >= cap, "cap {cap}: the run stopped at {} before the cap", out.cycles);
@@ -2556,7 +2567,15 @@ fn block_timing_side_exits_match_interpreter_at_every_stop() {
         };
         for region_hot in [0, TEST_REGION_HOT] {
             for cap in 1..=60 {
-                let run = compare_block_timed(&[(0x1_0000, code.clone())], setup, 200, region_hot, Some(cap), cap);
+                let run = compare_block_timed(
+                    Backend::from_env(),
+                    &[(0x1_0000, code.clone())],
+                    setup,
+                    200,
+                    region_hot,
+                    Some(cap),
+                    cap,
+                );
                 assert!(run.first.expect("compiled").steps > 0);
                 regions += run.jit.stats.regions_formed;
             }
@@ -2570,7 +2589,7 @@ fn block_timing_side_exits_match_interpreter_at_every_stop() {
 fn changing_the_timing_mode_flushes_the_cache() {
     let mut bus = TestBus::new();
     bus.load(0x0001_0000, &[NOP, NOP, RTS, NOP]);
-    let mut jit = Jit::new().expect("cranelift host");
+    let mut jit = Jit::new().expect("JIT");
     assert!(!jit.block_timing(), "exact timing is the default");
     let key = Key::of(sr::MD, 0x0004_0001);
     assert!(jit.lookup(&mut bus, 0x0001_0000, key).is_some());
@@ -2597,9 +2616,9 @@ impl CacheFile {
         Self(path)
     }
 
-    /// The cache at this file, for the code of the given timing mode.
-    fn open(&self, block_timing: bool) -> CodeCache {
-        CodeCache::open(&self.0, code_key(block_timing).expect("code key"), block_timing, MacKey([7; 32]))
+    /// The cache at this file, for the code of `backend` in the given timing mode.
+    fn open(&self, backend: Backend, block_timing: bool) -> CodeCache {
+        CodeCache::open(&self.0, code_key(backend, block_timing).expect("code key"), block_timing, MacKey([7; 32]))
     }
 
     fn len(&self) -> u64 {
@@ -2626,13 +2645,25 @@ fn run_cached(
     hot_after: u32,
     profile: bool,
 ) -> (Cpu, TestBus, Totals, Jit) {
+    run_cached_on(Jit::new().expect("JIT").backend(), program, steps, file, hot_after, profile)
+}
+
+/// [`run_cached`] with the JIT on `backend`, and the cache opened under that backend's key.
+fn run_cached_on(
+    backend: Backend,
+    program: &[(u32, Vec<u16>)],
+    steps: u64,
+    file: &CacheFile,
+    hot_after: u32,
+    profile: bool,
+) -> (Cpu, TestBus, Totals, Jit) {
     let (mut cpu, bus) = start_state(program, &|_, _: &mut TestBus| {});
     let mut host = TestHost { bus, advances: Vec::new() };
-    let mut jit = Jit::new().expect("cranelift host");
+    let mut jit = Jit::with_backend(backend).expect("JIT");
     jit.set_async(true).expect("compile worker");
     jit.set_hot_after(hot_after);
     jit.profile = profile;
-    jit.attach_code_cache(file.open(false));
+    jit.attach_code_cache(file.open(backend, false));
     // Every dispatch waits, so two runs of one program request the same blocks, however busy the
     // machine: a run that requested a block the other never compiled would compile it.
     let totals = run_jit_async(&mut cpu, &mut host, &mut jit, steps, 1);
@@ -2728,9 +2759,9 @@ fn wait_installs_returns_when_saved_blocks_are_in() {
     drop(first);
     let (_, bus) = start_state(&program, &|_, _: &mut TestBus| {});
     let mut host = TestHost { bus, advances: Vec::new() };
-    let mut jit = Jit::new().expect("cranelift host");
+    let mut jit = Jit::new().expect("JIT");
     jit.set_async(true).expect("compile worker");
-    jit.attach_code_cache(file.open(false));
+    jit.attach_code_cache(file.open(jit.backend(), false));
     for (pc, key) in keys {
         let _ = jit.lookup(&mut host.bus, pc, key);
     }
@@ -2751,7 +2782,7 @@ fn drain_for_installs_compiled_blocks() {
     drop(first);
     let (_, bus) = start_state(&program, &|_, _: &mut TestBus| {});
     let mut host = TestHost { bus, advances: Vec::new() };
-    let mut jit = Jit::new().expect("cranelift host");
+    let mut jit = Jit::new().expect("JIT");
     jit.set_async(true).expect("compile worker");
     jit.set_hot_after(1);
     for (pc, key) in keys {
@@ -2769,7 +2800,7 @@ fn drain_for_installs_compiled_blocks() {
 fn drain_for_returns_at_once_when_idle() {
     let (_, bus) = start_state(&[(0x1_0000, alu_loop_program())], &|_, _: &mut TestBus| {});
     let mut host = TestHost { bus, advances: Vec::new() };
-    let mut jit = Jit::new().expect("cranelift host");
+    let mut jit = Jit::new().expect("JIT");
     jit.set_async(true).expect("compile worker");
     let t = Instant::now();
     assert_eq!(jit.drain_for(&mut host.bus, Duration::from_secs(1)), 0);
@@ -2786,9 +2817,9 @@ fn dropping_the_jit_with_queued_saves_returns() {
         bus.load(0x0001_0000 + 0x100 * i, &[NOP, 0x000B, NOP]);
     }
     let mut host = TestHost { bus, advances: Vec::new() };
-    let mut jit = Jit::new().expect("cranelift host");
+    let mut jit = Jit::new().expect("JIT");
     jit.set_async(true).expect("compile worker");
-    jit.attach_code_cache(file.open(false));
+    jit.attach_code_cache(file.open(jit.backend(), false));
     let mut cpu = Cpu::new();
     cpu.set_sr(sr::MD);
     for i in 0..200u32 {
@@ -2796,4 +2827,88 @@ fn dropping_the_jit_with_queued_saves_returns() {
         assert!(jit.lookup(&mut host.bus, cpu.pc, Key::of_cpu(&cpu)).is_none());
     }
     drop(jit);
+}
+
+#[test]
+fn code_key_differs_by_backend() {
+    assert_ne!(code_key(Backend::Hand, false).unwrap(), code_key(Backend::Cranelift, false).unwrap());
+    assert_ne!(code_key(Backend::Hand, false).unwrap(), code_key(Backend::Hand, true).unwrap());
+}
+
+#[test]
+fn backend_parse_selects() {
+    assert_eq!(Backend::parse(Some("hand")), Backend::Hand);
+    assert_eq!(Backend::parse(Some("cranelift")), Backend::Cranelift);
+    assert_eq!(Backend::parse(Some("nonsense")), Backend::parse(None));
+}
+
+/// A cache written by the Cranelift backend is not read by the hand-written one: under its own key
+/// the hand backend finds no entry at the same path, compiles everything and matches the interpreter.
+#[test]
+fn hand_ignores_a_cranelift_cache() {
+    const STEPS: u64 = 3_000;
+    let file = CacheFile::new("backend");
+    let program = [(0x1_0000, alu_loop_program())];
+    let (_, _, _, first) = run_cached_on(Backend::Cranelift, &program, STEPS, &file, 1, false);
+    assert!(first.stats.cache_saved > 0, "the Cranelift run saved its blocks");
+    drop(first);
+    assert!(!file.open(Backend::Cranelift, false).is_empty(), "the Cranelift entries are in the file");
+    let (cpu, bus, totals, hand) = run_cached_on(Backend::Hand, &program, STEPS, &file, 1, false);
+    assert_eq!(hand.code_cache().expect("cache attached").len(), 0, "the hand backend loads no entry");
+    assert_eq!(hand.stats.cache_installs, 0);
+    assert!(hand.stats.async_installs > 0, "the hand backend compiled its blocks");
+    let (cpu_i, bus_i, totals_i) = interpret(&program, STEPS);
+    assert_eq!(totals, totals_i, "cycles and steps differ");
+    assert_eq!(format!("{cpu:?}"), format!("{cpu_i:?}"), "CPU state differs");
+    assert!(bus.mem == bus_i.mem, "RAM differs");
+}
+
+/// The hand backend with the compile worker, flushed again and again while compiles are queued, on
+/// a program that also stores into its own code page every few hundred steps: the flushes drop
+/// arenas whose code may still be referenced by results in flight, which must never be installed.
+#[test]
+fn flush_with_jobs_in_flight_keeps_running() {
+    const STEPS: u64 = 2_000_000;
+    const CHUNK: u64 = 20_000;
+    let program = [(
+        0x1_0000,
+        vec![
+            0x7001,           // add #1,r0          loop:
+            0x7101,           // add #1,r1
+            nm(ADD_RM, 1, 2), // add r2,r1
+            0xC83F,           // tst #63,r0
+            0x8B00,           // bf skip            (target 0x1000C)
+            0x2412,           // mov.l r1,@r4       (r4 is in this code page)
+            0xAFF8,           // bra loop           skip:
+            NOP,
+        ],
+    )];
+    let setup = |cpu: &mut Cpu, _: &mut TestBus| {
+        cpu.r[2] = 3;
+        cpu.r[4] = 0x0001_0800;
+    };
+    let (mut cpu_i, mut bus_i) = start_state(&program, &setup);
+    let totals_i = run_interpreter(&mut cpu_i, &mut bus_i, STEPS);
+
+    let (mut cpu, bus) = start_state(&program, &setup);
+    let mut host = TestHost { bus, advances: Vec::new() };
+    let mut jit = Jit::with_backend(Backend::Hand).expect("hand backend");
+    jit.set_async(true).expect("compile worker");
+    let mut total = Totals { cycles: 0, steps: 0 };
+    let mut flushed_in_flight = 0;
+    while total.steps < STEPS {
+        let t = run_jit_async(&mut cpu, &mut host, &mut jit, CHUNK.min(STEPS - total.steps), 7);
+        total.cycles += t.cycles;
+        total.steps += t.steps;
+        if jit.pending_jobs() > 0 {
+            flushed_in_flight += 1;
+        }
+        jit.flush();
+    }
+    assert_eq!(totals_i, total, "cycles and steps differ");
+    assert_eq!(format!("{cpu_i:?}"), format!("{cpu:?}"), "CPU state differs");
+    assert!(bus_i.mem == host.bus.mem, "RAM differs");
+    assert!(jit.stats.invalidated > 0, "the stores invalidated blocks");
+    assert!(jit.stats.async_installs > 0, "blocks were installed");
+    assert!(flushed_in_flight > 0, "no flush happened while jobs were in flight");
 }

@@ -136,6 +136,8 @@ pub(crate) const CTX_CYCLES: i32 = offset_of!(BlockCtx, cycles) as i32;
 pub(crate) const CTX_STEPS: i32 = offset_of!(BlockCtx, steps) as i32;
 pub(crate) const CTX_ENTRY: i32 = offset_of!(BlockCtx, entry) as i32;
 pub(crate) const CTX_HELPER: i32 = offset_of!(BlockCtx, helper) as i32;
+/// Offset of `BlockCtx::cycle_limit`, which the exact-timing step checks compare against.
+pub(crate) const CTX_CYCLE_LIMIT: i32 = offset_of!(BlockCtx, cycle_limit) as i32;
 
 /// Code generation for one fragment. Fragments run between the entry stub's call and their `leave`;
 /// see `regmap` for where every register lives and `stubs` for the calling convention.
@@ -185,6 +187,8 @@ pub(crate) trait Emit {
     fn add_cycles(&mut self, n: u32);
     /// Add `n` to the run's step counter.
     fn add_steps(&mut self, n: u32);
+    /// `dst = a + k` (64-bit); `dst` must be a scratch register.
+    fn add64(&mut self, dst: V, a: V64, k: u32);
     /// The run's cycle counter, as a compare operand.
     fn cycles(&self) -> V64 {
         V64::Cycles
@@ -204,6 +208,8 @@ pub(crate) trait Emit {
     fn leave(&mut self);
     /// Jump to the fragment whose address is in scratch register `target` (64-bit).
     fn jump_to(&mut self, target: V);
+    /// The offset of the next instruction from the start of the fragment.
+    fn offset(&self) -> usize;
     /// The fragment's bytes (position-independent), or what went wrong.
     fn finish(self) -> Result<Vec<u8>, String>
     where

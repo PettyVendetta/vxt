@@ -1,5 +1,6 @@
-//! SH-4 block JIT: block discovery, a block cache with code-page invalidation, and Cranelift code
-//! generation. See `docs/jit.md` for the design and the exactness rules.
+//! SH-4 block JIT: block discovery, a block cache with code-page invalidation, and code generation
+//! with Cranelift or the hand-written backend (see [`Backend`]). See `docs/jit.md` for the design
+//! and the exactness rules.
 //!
 //! The JIT never decides on its own when to run: the host (the `machine` crate) asks for a block
 //! at the current PC, checks interrupts and the cycle budget, and calls [`Jit::run`]. The block
@@ -31,8 +32,9 @@ use cranelift_jit::JITModule;
 type BlockFn = runtime::BlockFn;
 use code_cache::CodeCache;
 use cranelift_module::FuncId;
+use hand::HandState;
 use sh4::{Bus, Cpu, RamRegion};
-use worker::{Built, Job, Source, Worker};
+use worker::{Built, Job, Source, Target, Worker};
 
 pub use discover::{MAX_BLOCK_STEPS, StepInfo, discover};
 pub use region::{MAX_REGION_STEPS, MAX_REGION_UNITS, Region};
@@ -45,6 +47,38 @@ pub use saved::{RelocKind, SavedCode, SavedReloc};
 /// cycle_limit`; every later step checks the cycle limit itself. In block timing a unit may be
 /// entered while `cycles < cycle_limit`, and runs to its end.
 pub const MAX_STEP_CYCLES: u64 = 2;
+
+/// The code generator of a [`Jit`]: Cranelift, or the hand-written backend (`dynasm`, arm64 and
+/// x86-64 only). Both run every step exactly as the interpreter does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// Cranelift (the default).
+    Cranelift,
+    /// The hand-written backend.
+    Hand,
+}
+
+impl Backend {
+    /// The backend used when none is selected.
+    const DEFAULT: Backend = Backend::Cranelift;
+
+    /// The backend a setting names: `"hand"` or `"cranelift"`; anything else (or none) gives the
+    /// default, Cranelift.
+    #[must_use]
+    pub fn parse(v: Option<&str>) -> Backend {
+        match v {
+            Some("hand") => Backend::Hand,
+            Some("cranelift") => Backend::Cranelift,
+            _ => Backend::DEFAULT,
+        }
+    }
+
+    /// The backend `SH4_JIT_BACKEND` selects (see [`Backend::parse`]).
+    #[must_use]
+    pub fn from_env() -> Backend {
+        Backend::parse(std::env::var("SH4_JIT_BACKEND").ok().as_deref())
+    }
+}
 
 /// What the JIT needs from its host to run a block exactly like the interpreter.
 pub trait JitHost {
@@ -221,7 +255,9 @@ struct Entry {
     /// The 4 KiB physical pages the function's units lie on. The function is discarded when any
     /// of them is written.
     pages: Vec<u32>,
-    func: BlockFn,
+    /// The code's address: a [`BlockFn`] (Cranelift), or the fragment of the entry's unit head
+    /// (hand-written), which runs through the entry stub. It is what the link table holds.
+    func: usize,
     /// The steps (for the profile report): a region's are those of all its units.
     steps: Vec<StepInfo>,
     /// The function is a region (see `Jit::regions`).
@@ -262,8 +298,12 @@ struct Direct {
 /// lookup for `(pc, key)` prefers the region when there is one.
 #[allow(clippy::struct_excessive_bools, reason = "independent switches of the cache: profiling, loop stops, the run flag, the timing mode")]
 pub struct Jit {
-    module: JITModule,
-    helper: FuncId,
+    /// The code generator (see [`Jit::with_backend`]).
+    backend: Backend,
+    /// The Cranelift module of the synchronous path and its helper (Cranelift only).
+    cranelift: Option<(JITModule, FuncId)>,
+    /// The entry stub and the arena of the synchronous path (hand-written backend only).
+    hand: Option<HandState>,
     entries: Vec<Option<Entry>>,
     free: Vec<u32>,
     /// Compiled blocks, by entry.
@@ -365,19 +405,32 @@ impl Jit {
 /// so a burst of hot blocks never floods the compile worker ahead of missing single blocks.
 const MAX_PENDING_REGIONS: usize = 4;
 
-/// A JIT with an empty cache.
+    /// A JIT with an empty cache, on the backend `SH4_JIT_BACKEND` selects (see
+    /// [`Backend::from_env`]).
     ///
     /// # Errors
-    /// Fails if Cranelift cannot target this host.
+    /// Fails if the backend cannot target this host.
     pub fn new() -> Result<Self, String> {
-        let (module, helper) = codegen::new_module()?;
+        Self::with_backend(Backend::from_env())
+    }
+
+    /// A JIT with an empty cache, generating code with `backend`.
+    ///
+    /// # Errors
+    /// Fails if the backend cannot target this host.
+    pub fn with_backend(backend: Backend) -> Result<Self, String> {
+        let (cranelift, hand) = match backend {
+            Backend::Cranelift => (Some(codegen::new_module()?), None),
+            Backend::Hand => (None, Some(HandState::new()?)),
+        };
         let region_hot = match std::env::var("SH4_JIT_REGION_HOT") {
             Ok(v) => v.trim().parse().unwrap_or(REGION_HOT),
             Err(_) => REGION_HOT,
         };
         Ok(Self {
-            module,
-            helper,
+            backend,
+            cranelift,
+            hand,
             entries: Vec::new(),
             free: Vec::new(),
             index: HashMap::new(),
@@ -417,6 +470,12 @@ const MAX_PENDING_REGIONS: usize = 4;
             hw_dn_scoped: false,
             stats: Stats::default(),
         })
+    }
+
+    /// The code generator this JIT uses.
+    #[must_use]
+    pub fn backend(&self) -> Backend {
+        self.backend
     }
 
     /// Compile an entry only after `n` lookups of it (tiered: the host interprets until then). With
@@ -533,7 +592,7 @@ const MAX_PENDING_REGIONS: usize = 4;
     /// cache.
     ///
     /// # Errors
-    /// Fails if the worker thread cannot start or Cranelift cannot target this host.
+    /// Fails if the worker thread cannot start or the backend cannot target this host.
     pub fn set_async(&mut self, on: bool) -> Result<(), String> {
         if on == self.worker.is_some() {
             return Ok(());
@@ -541,7 +600,7 @@ const MAX_PENDING_REGIONS: usize = 4;
         self.clear();
         self.in_flight = 0;
         self.cache_in_flight = 0;
-        self.worker = if on { Some(Worker::spawn(self.workers)?) } else { None };
+        self.worker = if on { Some(Worker::spawn(self.workers, self.backend)?) } else { None };
         Ok(())
     }
 
@@ -752,7 +811,7 @@ const MAX_PENDING_REGIONS: usize = 4;
         self.links[slot] = Link {
             pc,
             key_steps: Link::pack(key.0, entry.info.steps),
-            func: entry.func as usize,
+            func: entry.func,
         };
         self.link_hits[slot] = hits;
         Some(BlockId(id))
@@ -1083,7 +1142,16 @@ const MAX_PENDING_REGIONS: usize = 4;
     /// # Panics
     /// If `id` has been invalidated since it was returned by [`Jit::lookup`].
     pub fn run<H: JitHost>(&mut self, id: BlockId, cpu: &mut Cpu, host: &mut H, start: Start, chain: Chain) -> RunOutcome {
-        let func = self.entries[id.0 as usize].as_ref().expect("block id is live").func;
+        let code = self.entries[id.0 as usize].as_ref().expect("block id is live").func;
+        // Cranelift code is the run's function; a hand-written fragment runs through the entry stub.
+        let (func, entry) = match &self.hand {
+            Some(hand) => (hand.stubs.entry, code),
+            None => (code, 0),
+        };
+        // SAFETY: `func` is a `BlockFn`: the entry of a function that `worker::build` defined and
+        // finalized with that signature (`codegen::compile_region`), or the published entry stub.
+        // Its code lives in a module or arena that outlives the entry (see `Jit::install`).
+        let func: BlockFn = unsafe { std::mem::transmute::<*const u8, BlockFn>(func as *const u8) };
         // The RAM map follows the banks the bus has now; it is rebuilt only when they change (the
         // banks keep their size and host memory for the life of the bus, so this is a compare).
         let regions = host.bus().ram_regions();
@@ -1111,7 +1179,7 @@ const MAX_PENDING_REGIONS: usize = 4;
             write_map,
             stops,
             self.hw_dn_scoped,
-            0,
+            entry,
         );
         self.stats.runs += 1;
         self.stats.block_steps += outcome.steps;
@@ -1180,7 +1248,12 @@ const MAX_PENDING_REGIONS: usize = 4;
         let name = format!("sh4_{}_{}", if is_region { "region" } else { "block" }, self.seq);
         self.seq += 1;
         let hot = (self.region_hot > 0).then_some(self.region_hot);
-        let built = match worker::build(&mut self.module, self.helper, &name, region, hot, self.profile, self.block_timing, false) {
+        let target = match (&mut self.cranelift, &mut self.hand) {
+            (Some((module, helper)), _) => Target::Cranelift(module, *helper),
+            (None, Some(hand)) => Target::Hand(&mut hand.arena),
+            (None, None) => unreachable!("a JIT has a code generator"),
+        };
+        let built = match worker::build(target, &name, region, hot, self.profile, self.block_timing, false) {
             Ok((built, _)) => built,
             Err(e) => {
                 if cfg!(any(debug_assertions, feature = "profiling")) {
@@ -1196,15 +1269,14 @@ const MAX_PENDING_REGIONS: usize = 4;
 
     /// Enter finished code under the entry of `region` and the pages of its units, mark those pages
     /// as code pages, and make the entry visible to lookups. Returns its id.
-    fn install<B: Bus>(&mut self, bus: &mut B, region: &Region, is_region: bool, built: Built) -> u32 {
+    fn install<B: Bus>(&mut self, bus: &mut B, region: &Region, is_region: bool, mut built: Built) -> u32 {
         let head = &region.units[0];
         let (pc, key) = (head.pc, head.key);
-        // SAFETY: `built.func` is the entry of a function that `worker::build` defined and finalized
-        // in a module that outlives the entry. That module is the cache's own (replaced only by
-        // `flush`, which removes the entries first) or the worker's (replaced only by a flush, and
-        // dropped after the cache is, see `Jit::set_async`). The function was given the signature
-        // `fn(*mut BlockCtx) -> usize` by `codegen::compile_region`, which is `BlockFn`.
-        let func: BlockFn = unsafe { std::mem::transmute::<*const u8, BlockFn>(built.func as *const u8) };
+        // `built.func` is code that `worker::build` made in a module or arena that outlives the entry.
+        // That generator is the cache's own (replaced only by `flush`, which removes the entries
+        // first) or a worker's (replaced only by a flush, and dropped after the cache is, see
+        // `Jit::set_async`).
+        let func = built.func;
         let pages = region_pages(region);
         for &page in &pages {
             bus.mark_code_page(page << 12);
@@ -1236,8 +1308,8 @@ const MAX_PENDING_REGIONS: usize = 4;
             no_region: false,
             aliases: Vec::new(),
             alias_of: None,
-            counters: built.counters,
-            kinds: built.kinds,
+            counters: std::mem::take(&mut built.counters),
+            kinds: std::mem::take(&mut built.kinds),
             runs: 0,
             early: 0,
         };
@@ -1247,11 +1319,11 @@ const MAX_PENDING_REGIONS: usize = 4;
             let slot = direct_slot(pc, key);
             if self.direct[slot].pc == pc && self.direct[slot].key == key && self.direct[slot].id != EMPTY {
                 self.direct[slot].id = id;
-                self.links[slot] = Link { pc, key_steps: Link::pack(key.0, info.steps), func: func as usize };
+                self.links[slot] = Link { pc, key_steps: Link::pack(key.0, info.steps), func };
             }
             self.stats.regions_formed += 1;
             self.stats.region_units += region.units.len() as u64;
-            self.install_region_aliases(id, region, func);
+            self.install_region_aliases(id, region, func, &built.heads);
         } else {
             self.index.insert((pc, key), id);
             self.stats.compiled += 1;
@@ -1273,7 +1345,10 @@ const MAX_PENDING_REGIONS: usize = 4;
         }
     }
 
-    fn install_region_aliases(&mut self, primary_id: u32, region: &Region, func: BlockFn) {
+    /// Register the entry units of `region` other than its head as aliases of `primary_id`. An alias
+    /// enters at its unit's head: `heads[u]` when the backend gives each unit its own entry
+    /// (hand-written), else `func`, which finds the unit from the CPU's PC (Cranelift).
+    fn install_region_aliases(&mut self, primary_id: u32, region: &Region, func: usize, heads: &[usize]) {
         let entry_units = region.entry_units();
         let mut aliases = Vec::with_capacity(entry_units.len().saturating_sub(1));
         for &u_idx in entry_units.iter().skip(1) {
@@ -1282,6 +1357,7 @@ const MAX_PENDING_REGIONS: usize = 4;
                 continue;
             }
             let alias_info = BlockInfo { steps: u.steps.len() as u32 };
+            let func = heads.get(u_idx).copied().unwrap_or(func);
             let alias_id = self.alloc_entry(Entry {
                 pc: u.pc,
                 key: u.key,
@@ -1305,7 +1381,7 @@ const MAX_PENDING_REGIONS: usize = 4;
                 self.links[slot] = Link {
                     pc: u.pc,
                     key_steps: Link::pack(u.key.0, alias_info.steps),
-                    func: func as usize,
+                    func,
                 };
             }
             aliases.push(alias_id);
@@ -1344,7 +1420,7 @@ const MAX_PENDING_REGIONS: usize = 4;
                 if self.direct[aslot].id == alias_id {
                     self.direct[aslot].id = EMPTY;
                 }
-                if self.links[aslot].func == alias.func as usize {
+                if self.links[aslot].func == alias.func {
                     self.links[aslot] = Link::default();
                 }
                 self.free.push(alias_id);
@@ -1358,7 +1434,7 @@ const MAX_PENDING_REGIONS: usize = 4;
         if self.direct[slot].id == id {
             self.direct[slot].id = EMPTY;
         }
-        if self.links[slot].func == entry.func as usize {
+        if self.links[slot].func == entry.func {
             self.links[slot] = Link::default();
         }
         for page in &entry.pages {
@@ -1404,7 +1480,9 @@ const MAX_PENDING_REGIONS: usize = 4;
         self.live = 0;
     }
 
-    /// Drop every block and start a new module, which releases the generated code.
+    /// Drop every block and start a new module or arena, which releases the generated code. The
+    /// entries and the link table are cleared first, so no live entry points into the old code.
+    /// The hand-written backend's entry stub stays: it lives in an arena of its own.
     fn flush(&mut self) {
         self.clear();
         self.stats.flushes += 1;
@@ -1412,11 +1490,19 @@ const MAX_PENDING_REGIONS: usize = 4;
             worker.reset();
             return;
         }
-        match codegen::new_module() {
-            Ok((module, helper)) => {
-                self.module = module;
-                self.helper = helper;
+        if let Some(hand) = self.hand.as_mut() {
+            match hand::arena::Arena::new() {
+                Ok(arena) => hand.arena = arena,
+                Err(e) => {
+                    if cfg!(any(debug_assertions, feature = "profiling")) {
+                        eprintln!("jit: cannot restart code generation: {e}");
+                    }
+                }
             }
+            return;
+        }
+        match codegen::new_module() {
+            Ok(module) => self.cranelift = Some(module),
             Err(e) => {
                 if cfg!(any(debug_assertions, feature = "profiling")) {
                     eprintln!("jit: cannot restart code generation: {e}");

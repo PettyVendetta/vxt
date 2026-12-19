@@ -630,7 +630,7 @@ fn attach_code_cache(m: &mut Machine, config: &Config, hash: &str) {
         return;
     }
     let block_timing = jit.block_timing();
-    let Some(key) = cache::code_cache_key(block_timing, hash, &config.cache_dir) else { return };
+    let Some(key) = cache::code_cache_key(jit.backend(), block_timing, hash, &config.cache_dir) else { return };
     let Some(mac) = crate::machine_id::cache_key(crate::machine_id::KeyPurpose::CodeCache, hash, &config.cache_dir)
     else {
         return;
@@ -3813,7 +3813,7 @@ mod tests {
         m.enable_jit().unwrap();
         m.set_jit_async(true).unwrap();
         let path = std::env::temp_dir().join(format!("vxt-fork-cache-{}.code", std::process::id()));
-        let key = sh4_jit::code_cache::code_key(false).unwrap();
+        let key = sh4_jit::code_cache::code_key(m.jit.as_deref().unwrap().backend(), false).unwrap();
         let code = sh4_jit::code_cache::CodeCache::open(&path, key, false, sh4_jit::code_cache::MacKey([7; 32]));
         m.jit.as_deref_mut().unwrap().attach_code_cache(code);
         let mut fork = m.fork().unwrap();

@@ -698,6 +698,31 @@ impl Emit for X64 {
         }
     }
 
+    fn add64(&mut self, dst: V, a: V64, k: u32) {
+        let Some(d) = self.scratch64(dst) else { return };
+        let a = self.loc64(a);
+        // Work in the destination register, or in rax for the S(3) frame slot.
+        let (w, pushed) = if let Loc::R(r) = d {
+            (r, 0)
+        } else {
+            self.push(RAX);
+            (RAX, 8)
+        };
+        self.ld64(w, a.shifted(pushed));
+        if i32::try_from(k).is_ok() {
+            x64!(self.ops ; add Rq(w), k as i32);
+        } else {
+            let t = if w == RAX { RCX } else { RAX };
+            self.push(t);
+            x64!(self.ops ; mov Rd(t), k as i32 ; add Rq(w), Rq(t));
+            self.pop(t);
+        }
+        if pushed > 0 {
+            self.mov_loc64(d.shifted(pushed), Loc::R(RAX));
+            self.pop(RAX);
+        }
+    }
+
     fn add_cycles(&mut self, n: u32) {
         self.add_counter(CYCLES, n);
     }
@@ -728,6 +753,10 @@ impl Emit for X64 {
             Some(Loc::M(b, o)) => x64!(self.ops ; jmp QWORD [Rq(b) + o]),
             _ => {}
         }
+    }
+
+    fn offset(&self) -> usize {
+        self.ops.offset().0
     }
 
     fn finish(self) -> Result<Vec<u8>, String> {

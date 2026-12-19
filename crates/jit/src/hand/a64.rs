@@ -582,6 +582,29 @@ impl Emit for A64 {
         }
     }
 
+    fn add64(&mut self, dst: V, a: V64, k: u32) {
+        let d = self.scratch64(dst);
+        let r = match self.op64(a) {
+            Op::R(r) => r,
+            Op::I(x) => {
+                self.mov_imm(d, x);
+                d
+            }
+        };
+        if self.add_imm(d, r, k, true) {
+            return;
+        }
+        if d == r {
+            let t = self.borrow(&[d]);
+            self.mov_imm(t, k);
+            a64!(self.ops ; add X(d), X(d), X(t));
+            self.give_back(t);
+        } else {
+            self.mov_imm(d, k);
+            a64!(self.ops ; add X(d), X(r), X(d));
+        }
+    }
+
     fn add_cycles(&mut self, n: u32) {
         self.add_counter(CYCLES, n);
     }
@@ -612,6 +635,10 @@ impl Emit for A64 {
     fn jump_to(&mut self, target: V) {
         let r = self.scratch64(target);
         a64!(self.ops ; br X(r));
+    }
+
+    fn offset(&self) -> usize {
+        self.ops.offset().0
     }
 
     fn finish(self) -> Result<Vec<u8>, String> {

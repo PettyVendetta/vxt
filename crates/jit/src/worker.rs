@@ -1,12 +1,13 @@
-//! The compile worker: a thread that owns a Cranelift module and turns regions into finished
-//! functions, so that the emulation thread never generates code (see `docs/jit.md`, *Asynchronous
-//! compilation*).
+//! The compile worker: threads that each own a code generator (a Cranelift module, or an arena for
+//! the hand-written backend) and turn regions into finished code, so that the emulation thread
+//! never generates code (see `docs/jit.md`, *Asynchronous compilation*).
 //!
 //! A job carries a [`Region`] (plain data: the steps and keys read from guest memory on the
-//! emulation thread) and gets back the function's address, its profile counters and the region
-//! itself. The module lives on the worker thread only, so it never has to be `Send`. Code is
-//! never called from the worker. The emulation thread installs a result after checking that the
-//! guest bytes it was compiled from are still there (see `Jit::accept`).
+//! emulation thread) and gets back the code's address, its profile counters and the region itself.
+//! The generator lives on its worker thread only. Code is never called from the worker. The
+//! emulation thread installs a result after checking that the guest bytes it was compiled from are
+//! still there (see `Jit::accept`); the channel that carries the address gives the Release/Acquire
+//! ordering the arena's `publish` requires.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -20,15 +21,54 @@ use std::time::{Duration, Instant};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Module};
 
+use crate::Backend;
 use crate::code_cache::{Record, SavedEntry, WriterMsg};
 use crate::codegen;
+use crate::hand::{self, arena::Arena};
 use crate::region::Region;
 use crate::saved::{self, SavedCode};
 
-/// A finished function, as the worker hands it back.
+/// Where code is generated and published: a Cranelift module and its helper, or an arena of the
+/// hand-written backend.
+pub(crate) enum Target<'a> {
+    Cranelift(&'a mut JITModule, FuncId),
+    Hand(&'a mut Arena),
+}
+
+/// A compile thread's own code generator, for one backend.
+pub(crate) enum Gen {
+    Cranelift(Box<JITModule>, FuncId),
+    Hand(Arena),
+}
+
+impl Gen {
+    /// A new generator for `backend`.
+    pub(crate) fn new(backend: Backend) -> Result<Gen, String> {
+        Ok(match backend {
+            Backend::Cranelift => {
+                let (module, helper) = codegen::new_module()?;
+                Gen::Cranelift(Box::new(module), helper)
+            }
+            Backend::Hand => Gen::Hand(Arena::new()?),
+        })
+    }
+
+    fn target(&mut self) -> Target<'_> {
+        match self {
+            Gen::Cranelift(module, helper) => Target::Cranelift(module, *helper),
+            Gen::Hand(arena) => Target::Hand(arena),
+        }
+    }
+}
+
+/// Finished code, as the worker hands it back.
 pub(crate) struct Built {
-    /// Address of the function (a `runtime::BlockFn`). Valid while the module that defined it lives.
+    /// Address of the code: a `runtime::BlockFn` (Cranelift), or the fragment's first unit head
+    /// (hand-written). Valid while the module or arena that holds it lives.
     pub func: usize,
+    /// The address of each unit's head (hand-written backend; empty for Cranelift, whose function
+    /// finds the unit from the CPU's PC).
+    pub heads: Vec<usize>,
     /// Profile counters (empty unless profiling).
     pub counters: Box<[Cell<u64>]>,
     /// Kind of each counter.
@@ -37,17 +77,17 @@ pub(crate) struct Built {
     pub nanos: u64,
 }
 
-/// Generate, define and finalize one function in `module`. The synchronous path and the worker
-/// both compile through this, so their code is the same. `block_timing` is the cache's timing mode
-/// (see `Jit::set_block_timing`). With `keep`, the code is also returned as saved code (see
-/// [`saved::to_saved`]); `None` when it has a relocation the saved form cannot hold.
+/// Generate and publish the code of one region in `target` (for Cranelift: define and finalize the
+/// function). The synchronous path and the worker both compile through this, so their code is the
+/// same. `block_timing` is the cache's timing mode (see `Jit::set_block_timing`). With `keep`, the
+/// code is also returned as saved code (see [`saved::to_saved`]); `None` when it has a relocation
+/// the saved form cannot hold. Hand-written code has none.
 #[allow(
     clippy::too_many_arguments,
     reason = "the region, the chain threshold, the timing, the counters and the keep flag"
 )]
 pub(crate) fn build(
-    module: &mut JITModule,
-    helper: FuncId,
+    target: Target<'_>,
     name: &str,
     region: &Region,
     hot: Option<u64>,
@@ -56,13 +96,31 @@ pub(crate) fn build(
     keep: bool,
 ) -> Result<(Built, Option<SavedCode>), String> {
     let started = Instant::now();
-    let code = codegen::compile_region_code(module, helper, name, region, hot, profile, block_timing)?;
-    let saved = if keep { saved::to_saved(&code, helper) } else { None };
-    module.define_function_bytes(code.func, code.alignment, &code.bytes, &code.relocs).map_err(|e| e.to_string())?;
-    module.finalize_definitions().map_err(|e| e.to_string())?;
-    let func = module.get_finalized_function(code.func) as usize;
-    let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    Ok((Built { func, counters: code.counters, kinds: code.kinds, nanos }, saved))
+    let nanos = || u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    match target {
+        Target::Cranelift(module, helper) => {
+            let code = codegen::compile_region_code(module, helper, name, region, hot, profile, block_timing)?;
+            let saved = if keep { saved::to_saved(&code, helper) } else { None };
+            module
+                .define_function_bytes(code.func, code.alignment, &code.bytes, &code.relocs)
+                .map_err(|e| e.to_string())?;
+            module.finalize_definitions().map_err(|e| e.to_string())?;
+            let func = module.get_finalized_function(code.func) as usize;
+            let built = Built { func, heads: Vec::new(), counters: code.counters, kinds: code.kinds, nanos: nanos() };
+            Ok((built, saved))
+        }
+        Target::Hand(arena) => {
+            let code = hand::compile_region(region, hot, profile, block_timing)?;
+            let saved = keep.then(|| SavedCode {
+                alignment: code.align as u64,
+                bytes: code.bytes.clone(),
+                relocs: Vec::new(),
+            });
+            let func = arena.publish(&code.bytes, code.align)?;
+            let heads = code.heads.iter().map(|h| func + h).collect();
+            Ok((Built { func, heads, counters: Box::new([]), kinds: code.kinds, nanos: nanos() }, saved))
+        }
+    }
 }
 
 /// A request for the worker.
@@ -110,11 +168,11 @@ pub(crate) struct Done {
 
 enum Msg {
     Job(Job),
-    /// The cache was flushed: start a new module (dropping the old code).
+    /// The cache was flushed: start a new generator (dropping the old code).
     Reset,
 }
 
-/// Handle to the compile threads. Each thread owns its own module; jobs are dealt to them in turn.
+/// Handle to the compile threads. Each thread owns its own generator; jobs are dealt to them in turn.
 /// Dropping the handle stops the threads after the jobs in progress.
 pub(crate) struct Worker {
     jobs: Vec<Sender<Msg>>,
@@ -127,11 +185,11 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    /// Start `threads` compile threads, each with its own module. Fails if Cranelift cannot target
-    /// this host.
-    pub(crate) fn spawn(threads: usize) -> Result<Self, String> {
-        // Check on this thread that a module can be made, so the error reaches the caller.
-        let probe = codegen::new_module()?;
+    /// Start `threads` compile threads, each with its own generator for `backend`. Fails if the
+    /// backend cannot target this host.
+    pub(crate) fn spawn(threads: usize, backend: Backend) -> Result<Self, String> {
+        // Check on this thread that a generator can be made, so the error reaches the caller.
+        let probe = Gen::new(backend)?;
         drop(probe);
         let (done_tx, rx) = channel::<Done>();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -146,7 +204,7 @@ impl Worker {
                 .name(format!("sh4-jit-compile-{i}"))
                 .spawn(move || {
                     background_qos();
-                    serve(&job_rx, &done, &stop);
+                    serve(&job_rx, &done, &stop, backend);
                 })
                 .map_err(|e| e.to_string())?;
             worker.jobs.push(tx);
@@ -157,7 +215,7 @@ impl Worker {
     }
 
     /// Deal new requests to the first `n` threads (at least one, at most all). The others keep
-    /// running and keep the code they compiled: their modules own it, so they are not dropped.
+    /// running and keep the code they compiled: their generators own it, so they are not dropped.
     pub(crate) fn set_active(&mut self, n: usize) {
         if self.jobs.is_empty() {
             return;
@@ -175,7 +233,8 @@ impl Worker {
         let _ = self.jobs[i].send(Msg::Job(job));
     }
 
-    /// Start a new module on every thread (after a flush), including the idle ones.
+    /// Start a new generator on every thread (after a flush), including the idle ones. The caller
+    /// has already removed every entry whose code the old generators hold.
     pub(crate) fn reset(&self) {
         for tx in &self.jobs {
             let _ = tx.send(Msg::Reset);
@@ -214,24 +273,26 @@ impl Drop for Worker {
 ///
 /// Ready messages are drained into three local priority lanes so cache installs (`Saved`) and
 /// single-block compiles (currently running interpreted on the emulation thread) always run ahead
-/// of speculative multi-block region promotions. `Msg::Reset` replaces the module immediately;
+/// of speculative multi-block region promotions. `Msg::Reset` replaces the generator immediately;
 /// pre-reset jobs still return `Done` so `Jit::in_flight` stays exact and `Jit::accept` discards
 /// their stale request ids.
-fn serve(jobs: &Receiver<Msg>, done: &Sender<Done>, stop: &AtomicBool) {
-    let mut module = codegen::new_module().ok();
+fn serve(jobs: &Receiver<Msg>, done: &Sender<Done>, stop: &AtomicBool, backend: Backend) {
+    let mut gen_ = Gen::new(backend).ok();
     let mut seq = 0u64;
     let mut saved_q: VecDeque<Job> = VecDeque::new();
     let mut block_q: VecDeque<Job> = VecDeque::new();
     let mut region_q: VecDeque<Job> = VecDeque::new();
     let mut disconnected = false;
     let push_msg = |msg: Msg,
-                    module: &mut Option<(JITModule, FuncId)>,
+                    gen_: &mut Option<Gen>,
                     saved_q: &mut VecDeque<Job>,
                     block_q: &mut VecDeque<Job>,
                     region_q: &mut VecDeque<Job>| {
         match msg {
             Msg::Reset => {
-                *module = codegen::new_module().ok();
+                // Drop the old generator (and its code) before making the new one.
+                *gen_ = None;
+                *gen_ = Gen::new(backend).ok();
             }
             Msg::Job(job) => {
                 if matches!(job.source, Source::Saved(_)) {
@@ -253,13 +314,13 @@ fn serve(jobs: &Receiver<Msg>, done: &Sender<Done>, stop: &AtomicBool) {
                 break;
             }
             match jobs.recv() {
-                Ok(msg) => push_msg(msg, &mut module, &mut saved_q, &mut block_q, &mut region_q),
+                Ok(msg) => push_msg(msg, &mut gen_, &mut saved_q, &mut block_q, &mut region_q),
                 Err(_) => break,
             }
         }
         loop {
             match jobs.try_recv() {
-                Ok(msg) => push_msg(msg, &mut module, &mut saved_q, &mut block_q, &mut region_q),
+                Ok(msg) => push_msg(msg, &mut gen_, &mut saved_q, &mut block_q, &mut region_q),
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     disconnected = true;
@@ -275,14 +336,13 @@ fn serve(jobs: &Receiver<Msg>, done: &Sender<Done>, stop: &AtomicBool) {
         };
         let Job { id, region, source } = job;
         let from_cache = matches!(source, Source::Saved(_));
-        let (result, saved, dropped) = match module.as_mut() {
-            Some((m, helper)) => {
+        let (result, saved, dropped) = match gen_.as_mut() {
+            Some(g) => {
                 seq += 1;
                 let name = format!("sh4_async_{seq}");
-                let helper = *helper;
                 // A panic in code generation must not take the thread down: the request
                 // fails and its block stays interpreted.
-                match catch_unwind(AssertUnwindSafe(|| make(m, helper, &name, &region, source))) {
+                match catch_unwind(AssertUnwindSafe(|| make(g.target(), &name, &region, source))) {
                     Ok(made) => made,
                     Err(_) => (Err("code generation panicked".to_string()), false, false),
                 }
@@ -295,23 +355,17 @@ fn serve(jobs: &Receiver<Msg>, done: &Sender<Done>, stop: &AtomicBool) {
     }
 }
 
-/// Make the function of one job in `m`: defined from the cache's saved code, or compiled from the
+/// Make the code of one job in `t`: defined from the cache's saved code, or compiled from the
 /// region (and handed to the cache's writer when it is to be saved). Returns the result, whether the
 /// code was saved, and whether it was dropped because the writer's queue was full.
-fn make(
-    m: &mut JITModule,
-    helper: FuncId,
-    name: &str,
-    region: &Region,
-    source: Source,
-) -> (Result<Built, String>, bool, bool) {
+fn make(t: Target<'_>, name: &str, region: &Region, source: Source) -> (Result<Built, String>, bool, bool) {
     match source {
-        Source::Saved(entry) => (define_saved_entry(m, helper, name, &entry), false, false),
+        Source::Saved(entry) => (define_saved_entry(t, name, &entry), false, false),
         Source::Compile { hot, profile, block_timing, save: None } => {
-            (build(m, helper, name, region, hot, profile, block_timing, false).map(|(built, _)| built), false, false)
+            (build(t, name, region, hot, profile, block_timing, false).map(|(built, _)| built), false, false)
         }
         Source::Compile { hot, profile, block_timing, save: Some(tx) } => {
-            match build(m, helper, name, region, hot, profile, block_timing, true) {
+            match build(t, name, region, hot, profile, block_timing, true) {
                 Ok((built, Some(code))) => {
                     let unit = &region.units[0];
                     let rec = WriterMsg::Record(Record { pc: unit.pc, key: unit.key, steps: unit.steps.clone(), code });
@@ -328,15 +382,29 @@ fn make(
     }
 }
 
-/// Define and finalize the saved code of `entry` as `name` in `m`. A malformed entry is an error.
-fn define_saved_entry(m: &mut JITModule, helper: FuncId, name: &str, entry: &SavedEntry) -> Result<Built, String> {
+/// Define the saved code of `entry` as `name` in `t` (Cranelift: define and finalize it; hand-written:
+/// publish its bytes). A malformed entry is an error, and so is hand-written code with relocations,
+/// which that backend never makes.
+fn define_saved_entry(t: Target<'_>, name: &str, entry: &SavedEntry) -> Result<Built, String> {
     let started = Instant::now();
     let code = entry.code().ok_or_else(|| "malformed code cache entry".to_string())?;
-    let func = saved::define_saved(m, helper, name, &code)?;
-    m.finalize_definitions().map_err(|e| e.to_string())?;
-    let func = m.get_finalized_function(func) as usize;
+    let (func, heads) = match t {
+        Target::Cranelift(m, helper) => {
+            let func = saved::define_saved(m, helper, name, &code)?;
+            m.finalize_definitions().map_err(|e| e.to_string())?;
+            (m.get_finalized_function(func) as usize, Vec::new())
+        }
+        Target::Hand(arena) => {
+            if !code.relocs.is_empty() {
+                return Err("saved hand-written code has relocations".to_string());
+            }
+            let align = usize::try_from(code.alignment).map_err(|e| e.to_string())?;
+            let func = arena.publish(&code.bytes, align)?;
+            (func, vec![func])
+        }
+    };
     let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    Ok(Built { func, counters: Box::new([]), kinds: Vec::new(), nanos })
+    Ok(Built { func, heads, counters: Box::new([]), kinds: Vec::new(), nanos })
 }
 
 /// Put the calling compile thread in the `QOS_CLASS_UTILITY` scheduling class on macOS, so compiling
@@ -365,7 +433,7 @@ mod tests {
 
     #[test]
     fn set_active_clamps_to_the_thread_count() {
-        let mut worker = Worker::spawn(3).expect("a compile thread");
+        let mut worker = Worker::spawn(3, crate::Backend::from_env()).expect("a compile thread");
         worker.set_active(0);
         assert_eq!(worker.active, 1);
         worker.set_active(9);

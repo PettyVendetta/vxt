@@ -551,4 +551,62 @@ mod tests {
             assert_eq!(shown, format!("{expect:?}"), "limit {limit:#x}");
         }
     }
+
+    /// `add64` from each operand kind into each scratch register (the x86-64 `S(3)` frame slot
+    /// included), with constants that do and do not encode and a carry out of the low word; and
+    /// `offset` counts the bytes emitted so far.
+    #[test]
+    fn add64_and_offset() {
+        let mut rig = Rig::new();
+        let r = |n| V::G(Gr::R(n));
+        let limit = offset_of!(BlockCtx, step_limit) as i32;
+        let cycle_limit = offset_of!(BlockCtx, cycle_limit) as i32;
+        let cases: [(u8, Option<V64>, u32); 6] = [
+            (0, Some(V64::Cycles), 5),
+            (1, Some(V64::Cycles), 0xFFFF_FFFF),
+            (2, Some(V64::Imm(0xFFFF_FFF0)), 0x20),
+            (3, Some(V64::Steps), 4097),
+            (0, None, 0x0001_2345),
+            (3, None, 0x8000_0000),
+        ];
+        let mut len = 0;
+        let code = Rig::build(0, |e| {
+            assert_eq!(e.offset(), 0);
+            e.add_cycles(0x1234);
+            e.add_steps(3);
+            for (i, &(s, a, k)) in cases.iter().enumerate() {
+                // `None`: from the register itself, loaded with the cycle limit.
+                let a = a.unwrap_or_else(|| {
+                    e.load_ctx64(V::S(s), cycle_limit);
+                    V64::S(s)
+                });
+                e.add64(V::S(s), a, k);
+                e.store_ctx64(limit, V::S(s));
+                e.load_ctx(r(2 * i as u8), limit);
+                e.load_ctx(r(2 * i as u8 + 1), limit + 4);
+            }
+            e.leave();
+            len = e.offset();
+        });
+        assert_eq!(code.len(), len, "offset is the length of the code");
+        let mut cpu = patterned_cpu(0, false, false);
+        let chain = Chain { cycle_limit: 0x0000_0007_FFFF_FFF0, step_limit: u64::MAX };
+        let want: [u64; 6] = [
+            0x1234 + 5,
+            0x1234 + 0xFFFF_FFFF,
+            0x1_0000_0010,
+            3 + 4097,
+            chain.cycle_limit + 0x0001_2345,
+            chain.cycle_limit + 0x8000_0000,
+        ];
+        let mut expect = cpu.clone();
+        for (i, w) in want.iter().enumerate() {
+            expect.r[2 * i] = *w as u32;
+            expect.r[2 * i + 1] = (*w >> 32) as u32;
+        }
+        expect.retired += 0x1234;
+        let out = rig.run(&code, &mut cpu, &mut host(), chain);
+        assert_eq!((out.cycles, out.steps), (0x1234, 3));
+        assert_eq!(format!("{cpu:?}"), format!("{expect:?}"));
+    }
 }
