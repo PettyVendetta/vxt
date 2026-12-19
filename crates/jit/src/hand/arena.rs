@@ -248,21 +248,19 @@ mod os {
         let err = std::io::Error::last_os_error();
         // SAFETY: `h` is valid and no longer needed; the views keep the section alive.
         unsafe { CloseHandle(h) };
-        match (rw.Value.is_null(), rx.Value.is_null()) {
-            (false, false) => Ok(Chunk { rw: rw.Value.cast(), rx: rx.Value.cast(), len }),
-            (rw_missing, rx_missing) => {
-                // SAFETY: each non-null view is a live mapping created above.
-                unsafe {
-                    if !rw_missing {
-                        UnmapViewOfFile(rw);
-                    }
-                    if !rx_missing {
-                        UnmapViewOfFile(rx);
-                    }
-                }
-                Err(format!("MapViewOfFile({len}) failed: {err}"))
+        if !rw.Value.is_null() && !rx.Value.is_null() {
+            return Ok(Chunk { rw: rw.Value.cast(), rx: rx.Value.cast(), len });
+        }
+        // SAFETY: each non-null view is a live mapping created above.
+        unsafe {
+            if !rw.Value.is_null() {
+                UnmapViewOfFile(rw);
+            }
+            if !rx.Value.is_null() {
+                UnmapViewOfFile(rx);
             }
         }
+        Err(format!("MapViewOfFile({len}) failed: {err}"))
     }
 
     pub(super) unsafe fn unmap(c: &Chunk) {
