@@ -1,5 +1,7 @@
 use std::num::NonZeroUsize;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use baseview::{
     Event, EventStatus, PhySize, Window, WindowHandle, WindowHandler, WindowOpenOptions,
@@ -14,6 +16,62 @@ use crate::{renderer::Renderer, GraphicsConfig};
 
 /// The most passes a frame runs when a pass asks to be discarded (see `on_frame`).
 const MAX_PASSES: usize = 3;
+
+/// Shared bridge allowing host plugin wrappers (e.g. VST3 `IPlugView::onKeyDown`) to query
+/// whether egui currently wants keyboard input and inject translated keyboard events when a host
+/// intercepts keys before the native view receives them.
+#[derive(Default)]
+pub struct KeyboardBridge {
+    wants_keyboard: AtomicBool,
+    events: Mutex<Vec<egui::Event>>,
+    last_push: Mutex<Option<Instant>>,
+}
+
+impl KeyboardBridge {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn wants_keyboard(&self) -> bool {
+        self.wants_keyboard.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_wants_keyboard(&self, wants: bool) {
+        self.wants_keyboard.store(wants, Ordering::Release);
+    }
+
+    pub fn push_events(&self, mut new_events: Vec<egui::Event>) {
+        if new_events.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.events.lock() {
+            guard.append(&mut new_events);
+        }
+        if let Ok(mut ts) = self.last_push.lock() {
+            *ts = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn pushed_within(&self, window: Duration) -> bool {
+        self.last_push
+            .lock()
+            .ok()
+            .and_then(|ts| *ts)
+            .is_some_and(|t| t.elapsed() < window)
+    }
+
+    pub(crate) fn drain(&self, out: &mut Vec<egui::Event>) -> bool {
+        if let Ok(mut guard) = self.events.lock() {
+            if guard.is_empty() {
+                return false;
+            }
+            out.append(&mut guard);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 pub struct Queue<'a> {
     bg_color: &'a mut Rgba,
@@ -111,6 +169,8 @@ where
     bg_color: Rgba,
     close_requested: bool,
     repaint_after: Option<Instant>,
+    keyboard_bridge: Option<Arc<KeyboardBridge>>,
+    had_keyboard_input: bool,
 }
 
 impl<State, U> EguiWindow<State, U>
@@ -128,6 +188,7 @@ where
         window: &mut baseview::Window<'_>,
         open_settings: OpenSettings,
         graphics_config: GraphicsConfig,
+        keyboard_bridge: Option<Arc<KeyboardBridge>>,
         mut build: B,
         update: U,
         mut state: State,
@@ -224,6 +285,8 @@ where
             bg_color,
             close_requested,
             repaint_after: Some(start_time),
+            keyboard_bridge,
+            had_keyboard_input: false,
         }
     }
 
@@ -238,8 +301,34 @@ where
     /// application and build the UI.
     pub fn open_parented<P, B>(
         parent: &P,
+        settings: WindowOpenOptions,
+        graphics_config: GraphicsConfig,
+        state: State,
+        build: B,
+        update: U,
+    ) -> WindowHandle
+    where
+        P: HasRawWindowHandle,
+        B: FnMut(&egui::Context, &mut Queue, &mut State),
+        B: 'static + Send,
+    {
+        Self::open_parented_with_bridge(
+            parent,
+            settings,
+            graphics_config,
+            None,
+            state,
+            build,
+            update,
+        )
+    }
+
+    /// Open a new child window with an optional [`KeyboardBridge`] for host-forwarded key events.
+    pub fn open_parented_with_bridge<P, B>(
+        parent: &P,
         #[allow(unused_mut)] mut settings: WindowOpenOptions,
         graphics_config: GraphicsConfig,
+        keyboard_bridge: Option<Arc<KeyboardBridge>>,
         state: State,
         build: B,
         update: U,
@@ -260,7 +349,15 @@ where
             parent,
             settings,
             move |window: &mut baseview::Window<'_>| -> EguiWindow<State, U> {
-                EguiWindow::new(window, open_settings, graphics_config, build, update, state)
+                EguiWindow::new(
+                    window,
+                    open_settings,
+                    graphics_config,
+                    keyboard_bridge,
+                    build,
+                    update,
+                    state,
+                )
             },
         )
     }
@@ -293,7 +390,7 @@ where
         Window::open_blocking(
             settings,
             move |window: &mut baseview::Window<'_>| -> EguiWindow<State, U> {
-                EguiWindow::new(window, open_settings, graphics_config, build, update, state)
+                EguiWindow::new(window, open_settings, graphics_config, None, build, update, state)
             },
         )
     }
@@ -309,9 +406,7 @@ where
 
     /// Update the pressed key modifiers when a mouse event has sent a new set of modifiers.
     fn update_modifiers(&mut self, modifiers: &Modifiers) {
-        self.egui_input.modifiers.alt = !(*modifiers & Modifiers::ALT).is_empty();
-        self.egui_input.modifiers.shift = !(*modifiers & Modifiers::SHIFT).is_empty();
-        self.egui_input.modifiers.command = !(*modifiers & Modifiers::CONTROL).is_empty();
+        self.egui_input.modifiers = crate::translate::egui_modifiers(*modifiers);
     }
 }
 
@@ -327,6 +422,19 @@ where
         };
 
         self.egui_input.time = Some(self.start_time.elapsed().as_secs_f64());
+        // Drain any host-forwarded keyboard events (e.g. VST3 IPlugView::onKeyDown). A bridged
+        // Command+V also becomes a paste, read from the clipboard as the native key path reads it.
+        if let Some(bridge) = &self.keyboard_bridge {
+            let mut bridged = Vec::new();
+            if bridge.drain(&mut bridged) {
+                self.repaint_after = Some(Instant::now());
+                let clipboard_ctx = &mut self.clipboard_ctx;
+                let paste =
+                    bridged_paste(&bridged, || clipboard_ctx.as_mut()?.get_contents().ok());
+                self.egui_input.events.append(&mut bridged);
+                self.egui_input.events.extend(paste);
+            }
+        }
 
         // Like `egui::Context::run`: a pass whose layout is discarded (`request_discard`, e.g. when
         // the user code changes the zoom or resizes the window) is run again, up to `MAX_PASSES`,
@@ -459,22 +567,40 @@ where
             window.set_mouse_cursor(cursor_icon);
         }
 
-        // A temporary workaround for keyboard input not working sometimes in Windows.
-        // See https://github.com/BillyDM/egui-baseview/issues/20
-        #[cfg(feature = "windows_keyboard_workaround")]
+        let wants_kb =
+            self.egui_ctx.wants_keyboard_input() || full_output.platform_output.ime.is_some();
+        if let Some(bridge) = &self.keyboard_bridge {
+            bridge.set_wants_keyboard(wants_kb);
+        }
+
+        // On macOS, baseview's mouseDown does not call makeFirstResponder, so clicking back into
+        // an embedded plugin view inside a DAW (e.g. REAPER's FX chain) leaves the host view as
+        // firstResponder and drops all keystrokes. Claim firstResponder whenever a text field
+        // becomes active, and keep Windows' existing focus workaround as well.
+        let newly_wanted = wants_kb && !self.had_keyboard_input;
+        self.had_keyboard_input = wants_kb;
+        #[cfg(target_os = "macos")]
         {
-            #[cfg(target_os = "windows")]
-            {
-                if !full_output.platform_output.events.is_empty()
-                    || full_output.platform_output.ime.is_some()
-                {
-                    window.focus();
+            if newly_wanted {
+                window.focus();
+                if let Some(vp) = self.egui_input.viewports.get_mut(&self.viewport_id) {
+                    vp.focused = Some(true);
                 }
             }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = newly_wanted;
+        // A temporary workaround for keyboard input not working sometimes in Windows.
+        // See https://github.com/BillyDM/egui-baseview/issues/20
+        #[cfg(all(target_os = "windows", feature = "windows_keyboard_workaround"))]
+        if !full_output.platform_output.events.is_empty() || wants_kb {
+            window.focus();
         }
     }
 
     fn on_event(&mut self, window: &mut Window, event: Event) -> EventStatus {
+        #[cfg(not(target_os = "macos"))]
+        let _ = &window;
         match &event {
             baseview::Event::Mouse(event) => match event {
                 baseview::MouseEvent::CursorMoved {
@@ -491,6 +617,19 @@ where
                 baseview::MouseEvent::ButtonPressed { button, modifiers } => {
                     self.update_modifiers(modifiers);
                     self.pointer_hold.pressed();
+
+                    // Ensure our embedded NSView reclaims firstResponder on click in macOS DAWs
+                    // (e.g. REAPER FX chain), so text fields receive keyDown and show their caret.
+                    #[cfg(target_os = "macos")]
+                    {
+                        if !window.has_focus() {
+                            window.focus();
+                            if let Some(vp) = self.egui_input.viewports.get_mut(&self.viewport_id) {
+                                vp.focused = Some(true);
+                            }
+                            self.egui_input.events.push(egui::Event::WindowFocused(true));
+                        }
+                    }
 
                     if let Some(pos) = self.pointer_in_points() {
                         if let Some(button) = crate::translate::translate_mouse_button(*button) {
@@ -589,6 +728,18 @@ where
                     _ => (),
                 }
 
+                let wants = self.egui_ctx.wants_keyboard_input();
+                // If the host already delivered this key via VST3 IPlugView::onKeyDown within the
+                // same event tick, avoid double-inserting the character.
+                if wants
+                    && self
+                        .keyboard_bridge
+                        .as_ref()
+                        .is_some_and(|b| b.pushed_within(Duration::from_millis(8)))
+                {
+                    return EventStatus::Captured;
+                }
+
                 if let Some(key) = crate::translate::translate_virtual_key(&event.key) {
                     self.egui_input.events.push(egui::Event::Key {
                         key,
@@ -609,24 +760,32 @@ where
                     } else if is_copy_command(self.egui_input.modifiers, event.code) {
                         self.egui_input.events.push(egui::Event::Copy);
                     } else if is_paste_command(self.egui_input.modifiers, event.code) {
-                        if let Some(clipboard_ctx) = &mut self.clipboard_ctx {
-                            match clipboard_ctx.get_contents() {
-                                Ok(contents) => {
-                                    self.egui_input.events.push(egui::Event::Text(contents))
-                                }
-                                Err(err) => {
-                                    log::error!("Paste error: {}", err);
+                        if wants {
+                            if let Some(clipboard_ctx) = &mut self.clipboard_ctx {
+                                match clipboard_ctx.get_contents() {
+                                    Ok(contents) => {
+                                        self.egui_input.events.push(egui::Event::Text(contents))
+                                    }
+                                    Err(err) => {
+                                        log::error!("Paste error: {}", err);
+                                    }
                                 }
                             }
                         }
                     } else if let keyboard_types::Key::Character(written) = &event.key {
-                        if !self.egui_input.modifiers.ctrl && !self.egui_input.modifiers.command {
+                        let modifiers = self.egui_input.modifiers;
+                        if wants && !modifiers.ctrl && !modifiers.command {
                             self.egui_input
                                 .events
                                 .push(egui::Event::Text(written.clone()));
                         }
                     }
                 }
+
+                self.repaint_after = Some(Instant::now());
+                // Nothing is typed into a field that is not active, so the key is not text. Egui
+                // still sees it, and the host gets it too unless egui took it.
+                return key_event_status(wants);
             }
             baseview::Event::Window(event) => match event {
                 baseview::WindowEvent::Resized(window_info) => {
@@ -685,6 +844,40 @@ where
 
         EventStatus::Captured
     }
+}
+
+/// The status a key event returns to the host: `Captured` when egui wants the keyboard, so the
+/// host does not also act on the key, and `Ignored` otherwise, so Space reaches the host's
+/// transport and the host's shortcuts still work while no text field is being typed into.
+fn key_event_status(egui_wants_keyboard: bool) -> EventStatus {
+    if egui_wants_keyboard {
+        EventStatus::Captured
+    } else {
+        EventStatus::Ignored
+    }
+}
+
+/// A Command+V press that came through the bridge becomes a paste of the clipboard text. The
+/// clipboard is read only when such a press is present.
+fn bridged_paste(
+    events: &[egui::Event],
+    clipboard: impl FnOnce() -> Option<String>,
+) -> Option<egui::Event> {
+    let command_v_pressed = events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key: egui::Key::V,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.command
+        )
+    });
+    if !command_v_pressed {
+        return None;
+    }
+    clipboard().map(egui::Event::Paste)
 }
 
 fn is_cut_command(modifiers: egui::Modifiers, keycode: keyboard_types::Code) -> bool {
@@ -837,5 +1030,71 @@ mod tests {
         assert!((zoom - 1.25).abs() < 1e-6);
         // Without the restatement the same held pointer would be read at the old zoom: 1.25 * 1.25.
         assert!((grip_scale(stale, 1.25) - 1.5625).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_bridged_key_is_drained_once() {
+        let bridge = KeyboardBridge::new();
+        bridge.push_events(vec![egui::Event::Text("a".into())]);
+        let mut out = Vec::new();
+        assert!(bridge.drain(&mut out));
+        assert_eq!(out.len(), 1);
+        assert!(!bridge.drain(&mut Vec::new()));
+    }
+
+    #[test]
+    fn wants_keyboard_round_trips() {
+        let bridge = KeyboardBridge::new();
+        assert!(!bridge.wants_keyboard());
+        bridge.set_wants_keyboard(true);
+        assert!(bridge.wants_keyboard());
+        bridge.set_wants_keyboard(false);
+        assert!(!bridge.wants_keyboard());
+    }
+
+    #[test]
+    fn pushed_within_reports_a_recent_push() {
+        let bridge = KeyboardBridge::new();
+        assert!(!bridge.pushed_within(Duration::from_secs(1)));
+        bridge.push_events(vec![egui::Event::Text("a".into())]);
+        assert!(bridge.pushed_within(Duration::from_secs(1)));
+        assert!(!bridge.pushed_within(Duration::ZERO));
+    }
+
+    #[test]
+    fn keys_go_to_egui_first_and_to_the_host_only_when_egui_does_not_want_them() {
+        assert_eq!(key_event_status(true), EventStatus::Captured);
+        assert_eq!(key_event_status(false), EventStatus::Ignored);
+    }
+
+    fn command_v(pressed: bool, command: bool) -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::V,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                command,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_bridged_command_v_press_pastes_the_clipboard() {
+        let paste = bridged_paste(&[command_v(true, true)], || Some("hi".into()));
+        assert_eq!(paste, Some(egui::Event::Paste("hi".into())));
+    }
+
+    #[test]
+    fn a_v_without_command_or_a_release_does_not_paste() {
+        let clipboard = || -> Option<String> { panic!("the clipboard must not be read") };
+        assert_eq!(bridged_paste(&[command_v(true, false)], clipboard), None);
+        assert_eq!(bridged_paste(&[command_v(false, true)], clipboard), None);
+    }
+
+    #[test]
+    fn an_empty_clipboard_gives_no_paste() {
+        assert_eq!(bridged_paste(&[command_v(true, true)], || None), None);
     }
 }
