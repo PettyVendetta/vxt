@@ -338,20 +338,28 @@ impl<P: Vst3Plugin> IPlugView for WrapperView<P> {
 
     unsafe fn on_key_down(
         &self,
-        _key: vst3_sys::base::char16,
-        _key_code: i16,
-        _modifiers: i16,
+        key: vst3_sys::base::char16,
+        key_code: i16,
+        modifiers: i16,
     ) -> tresult {
-        kNotImplemented
+        if self.editor.lock().on_key_down(key as u16, key_code, modifiers) {
+            kResultOk
+        } else {
+            kResultFalse
+        }
     }
 
     unsafe fn on_key_up(
         &self,
-        _key: vst3_sys::base::char16,
-        _key_code: i16,
-        _modifiers: i16,
+        key: vst3_sys::base::char16,
+        key_code: i16,
+        modifiers: i16,
     ) -> tresult {
-        kNotImplemented
+        if self.editor.lock().on_key_up(key as u16, key_code, modifiers) {
+            kResultOk
+        } else {
+            kResultFalse
+        }
     }
 
     unsafe fn get_size(&self, size: *mut ViewRect) -> tresult {
