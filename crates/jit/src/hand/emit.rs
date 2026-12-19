@@ -192,6 +192,9 @@ pub(crate) const CTX_LINKS: i32 = offset_of!(BlockCtx, links) as i32;
 pub(crate) const CTX_LINK_HITS: i32 = offset_of!(BlockCtx, link_hits) as i32;
 pub(crate) const CTX_STOPS: i32 = offset_of!(BlockCtx, stops) as i32;
 pub(crate) const CTX_CHAINS: i32 = offset_of!(BlockCtx, chains) as i32;
+/// Offsets of the `BlockCtx` fields the store check reads: the write map and the code-page bitmap.
+pub(crate) const CTX_WRITE_MAP: i32 = offset_of!(BlockCtx, write_map) as i32;
+pub(crate) const CTX_CODE_BITS: i32 = offset_of!(BlockCtx, code_bits) as i32;
 
 /// Code generation for one fragment. Fragments run between the entry stub's call and their `leave`;
 /// see `regmap` for where every register lives and `stubs` for the calling convention.
@@ -279,6 +282,35 @@ pub(crate) trait Emit {
     /// `S(0)`; portable code must treat the other scratch registers as clobbered (x86-64's `S(3)`
     /// frame slot happens to survive).
     fn call_helper(&mut self, pc: u32);
+    /// As [`Emit::call_helper`], for the step at the PC in `cpu.pc`.
+    fn call_helper_at_cpu_pc(&mut self);
+    /// The RAM check of a guest access of `width` bytes (1, 2, 4 or 8) at the 32-bit address `addr`
+    /// (any operand), as `inline.rs` does it: a load takes `ptr = ram_map[addr >> 24] + addr` and
+    /// tests `RAM_MAP_INVALID | (width - 1)`; a store (`write`) takes `ptr = write_map[addr >> 20] +
+    /// addr` and tests `RAM_MAP_INVALID | RAM_MAP_CODE | (width - 1)`, and where only `RAM_MAP_CODE`
+    /// is set, out of line, the address's 4 KiB page in `code_bits`. When the access is not plain
+    /// RAM (outside RAM, misaligned, or a store to a page with compiled code) it jumps to `miss`;
+    /// otherwise the host pointer is in `S(2)`. Uses `S(0)` to `S(2)`; nothing else changes.
+    fn access(&mut self, width: u8, write: bool, addr: V, miss: Label);
+    /// `dst` = the `width`-byte value (1, 2 or 4) at the host pointer in `S(2)`, sign-extended when
+    /// `signed`, else zero-extended. `dst` is not `S(2)`; may use `S(0)`.
+    fn load_ptr(&mut self, width: u8, signed: bool, dst: V);
+    /// The low `width` bytes (1, 2 or 4) of `val` to the host pointer in `S(2)`. `val` is not `S(2)`;
+    /// may use `S(0)`.
+    fn store_ptr(&mut self, width: u8, val: V);
+    /// `dst` = the guest value of `width` bytes at `addr` ([`Emit::access`], then
+    /// [`Emit::load_ptr`]); jumps to `miss` with nothing changed when the access is not plain RAM.
+    fn load(&mut self, width: u8, signed: bool, dst: V, addr: V, miss: Label) {
+        self.access(width, false, addr, miss);
+        self.load_ptr(width, signed, dst);
+    }
+    /// Store the low `width` bytes of `val` at the guest address `addr` ([`Emit::access`], then
+    /// [`Emit::store_ptr`]); jumps to `miss` with nothing changed when the access is not plain RAM.
+    /// `val` is not one of `S(0)` to `S(2)`, which the check uses.
+    fn store(&mut self, width: u8, addr: V, val: V, miss: Label) {
+        self.access(width, true, addr, miss);
+        self.store_ptr(width, val);
+    }
     /// Leave the run: return to the entry stub, which stores the pinned state.
     fn leave(&mut self);
     /// Jump to the fragment whose address is in scratch register `target` (64-bit).

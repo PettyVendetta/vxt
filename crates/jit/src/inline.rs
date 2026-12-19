@@ -1392,7 +1392,7 @@ fn unconditional_target(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, pc: 
 
 /// Bytes a memory operation of `op` accesses with FPSCR.SZ = 0: 1, 2 or 4. With SZ = 1 the FMOV
 /// family accesses 8 (see `mem_access`).
-const fn mem_width(op: Op) -> u8 {
+pub(crate) const fn mem_width(op: Op) -> u8 {
     match op {
         Op::MovBLoad
         | Op::MovBLoadDisp

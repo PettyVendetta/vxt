@@ -6,7 +6,9 @@
 //! the guest registers stay in their host registers across all of it.
 //!
 //! Steps that [`lower::hand_plan`] accepts are emitted inline; the others are one helper call each
-//! (`Emit::call_helper`), which runs the interpreter's step on the state in memory.
+//! (`Emit::call_helper`), which runs the interpreter's step on the state in memory. An inline load
+//! or store whose access is not plain RAM jumps out of line, where the whole step runs on the helper
+//! from its state before the step and the run leaves.
 //!
 //! **Run state.** The run counters live in host registers. The CPU's `pc`, `cur_pc`, `in_slot` and
 //! the context's `last_pc` live in memory, but inline steps defer them, as `inline::MetaState` does:
@@ -34,6 +36,7 @@ use super::emit::{
     HostEmitter, Label, V, V64,
 };
 use super::lower::{self, Target, hand_plan};
+use super::lower_mem;
 use super::regmap::Gr;
 use crate::codegen::{SITE_EDGE, SITE_EXIT, SITE_UNIT, entry_margin, may_chain_after, step_cycles, unit_loop_head};
 use crate::discover::StepInfo;
@@ -108,8 +111,8 @@ fn straight(pc: u32) -> Meta {
 enum Cold {
     /// Store `st` and leave the run.
     Exit { at: Label, st: St },
-    /// Store `st` (the state before the step at `pc`), run that step on the helper and leave the
-    /// run, whatever the helper returns.
+    /// Store `st` (the state before the step at `pc`) and `cpu.pc = pc`, run that step on the
+    /// helper and leave the run, whatever the helper returns.
     Helper { at: Label, st: St, pc: u32 },
 }
 
@@ -131,6 +134,9 @@ struct Gen<'a> {
     /// The kind of each counter site so far: the units first, then edges and exits in emission order.
     kinds: Vec<u8>,
     cold: Vec<Cold>,
+    /// Runs the step at `cpu.pc` on the helper and leaves the run: the shared end of every
+    /// [`Cold::Helper`].
+    slow_tail: Label,
 }
 
 /// Generate the fragment of `region` (see the module docs). Unit 0's head is at offset 0.
@@ -174,6 +180,7 @@ fn generate(
     let mut e = HostEmitter::new();
     let heads = (0..region.units.len()).map(|_| e.label()).collect();
     let out = e.label();
+    let slow_tail = e.label();
     let mut g = Gen {
         e,
         region,
@@ -184,12 +191,14 @@ fn generate(
         counters,
         kinds: vec![SITE_UNIT; region.units.len()],
         cold: Vec::new(),
+        slow_tail,
     };
     let mut offsets = Vec::with_capacity(region.units.len());
     for u in 0..region.units.len() {
         offsets.push(g.e.offset());
         g.unit(u);
     }
+    let mut helpers = false;
     for cold in std::mem::take(&mut g.cold) {
         match cold {
             Cold::Exit { at, mut st } => {
@@ -198,12 +207,22 @@ fn generate(
                 g.e.leave();
             }
             Cold::Helper { at, mut st, pc } => {
+                // The helper needs `cpu.pc` at the step; materializing stores it when it is known.
+                let stored = st.const_pc() == Some(pc);
                 g.e.bind(at);
                 g.materialize(&mut st);
-                g.e.call_helper(pc);
-                g.e.leave();
+                if !stored {
+                    g.e.store_cpu(PC, V::Imm(pc));
+                }
+                g.e.jump(g.slow_tail);
+                helpers = true;
             }
         }
+    }
+    if helpers {
+        g.e.bind(g.slow_tail);
+        g.e.call_helper_at_cpu_pc();
+        g.e.leave();
     }
     g.e.bind(g.out);
     g.e.leave();
@@ -269,6 +288,28 @@ impl Gen<'_> {
     fn materialize(&mut self, st: &mut St) {
         self.store_state(st, true);
         st.meta = Meta::Mem;
+    }
+
+    /// A label that runs the step at `pc` on the helper from `st`, the state before it, and leaves
+    /// the run: where an inline step goes when it cannot finish inline.
+    fn slow(&mut self, st: St, pc: u32) -> Label {
+        let at = self.e.label();
+        self.cold.push(Cold::Helper { at, st, pc });
+        at
+    }
+
+    /// Emit the non-branch instruction `op` (raw `raw` at `pc`) of unit `u` inline, from the state
+    /// `st` before its step (which a memory miss runs on the helper from the step at `step_pc`).
+    fn inline_op(&mut self, u: usize, st: St, step_pc: u32, op: Op, raw: u16, pc: u32) {
+        let pool = &self.region.units[u].pool;
+        if let Some(v) = lower_mem::pool_value(pool, op, pc, raw) {
+            self.e.mov(V::G(Gr::R(n(raw) as u8)), V::Imm(v));
+        } else if lower_mem::is_mem(op) {
+            let miss = self.slow(st, step_pc);
+            lower_mem::emit(&mut self.e, op, raw, pc, miss);
+        } else {
+            lower::simple(&mut self.e, op, raw, pc);
+        }
     }
 
     /// A label that stores `st` and leaves the run.
@@ -343,7 +384,7 @@ impl Gen<'_> {
             } else if i + 1 == len && !step.delayed && op == Op::LdcSr && Mode::of(key).md {
                 self.ldc_sr_fast(&mut st, step);
             } else {
-                self.step(&mut st, step, key);
+                self.step(&mut st, u, step, key);
             }
         }
         if !may_chain_after(last) || (decode(last.raw) == Op::LdcSr && !Mode::of(cur).md) {
@@ -364,15 +405,16 @@ impl Gen<'_> {
         self.e.branch64(Cond::Uge, V64::S(0), V64::S(1), exit);
     }
 
-    /// One step that is neither a side exit nor a unit's conditional end.
-    fn step(&mut self, st: &mut St, step: StepInfo, key: Key) {
+    /// One step of unit `u` that is neither a side exit nor a unit's conditional end.
+    fn step(&mut self, st: &mut St, u: usize, step: StepInfo, key: Key) {
         match hand_plan(step, key) {
             Some(Plan::Simple(op)) => {
-                lower::simple(&mut self.e, op, step.raw, step.pc);
+                self.inline_op(u, *st, step.pc, op, step.raw, step.pc);
                 *st = st.then(1, straight(step.pc));
             }
             Some(Plan::Branch { op, slot: Some(slot) }) if !matches!(op, Op::BtS | Op::BfS) => {
-                let next = match lower::delayed(&mut self.e, step, op, slot) {
+                let miss = lower_mem::is_mem(slot).then(|| self.slow(*st, step.pc));
+                let next = match lower::delayed(&mut self.e, step, op, slot, miss) {
                     Target::Const(pc) => Pc::Const(pc),
                     Target::InCpu => Pc::Mem,
                 };
@@ -438,8 +480,15 @@ impl Gen<'_> {
         self.unless_taken(op, not_taken);
         let target = branch_target(step.pc, step.raw, false);
         let taken = if let Some(slot) = slot {
+            // The slot runs on the taken side only; a memory miss there runs the whole step on the
+            // helper from the state before it.
             let slot_pc = step.pc.wrapping_add(2);
-            lower::simple(&mut self.e, slot, step.slot, slot_pc);
+            if lower_mem::is_mem(slot) {
+                let miss = self.slow(st, step.pc);
+                lower_mem::emit(&mut self.e, slot, step.slot, slot_pc, miss);
+            } else {
+                lower::simple(&mut self.e, slot, step.slot, slot_pc);
+            }
             st.then(2, Meta::Known { next: Pc::Const(target), cur_pc: slot_pc, in_slot: true, last_pc: step.pc })
         } else {
             st.then(1, Meta::Known { next: Pc::Const(target), cur_pc: step.pc, in_slot: false, last_pc: step.pc })
@@ -641,8 +690,7 @@ impl Gen<'_> {
     /// helper from its start and leaves the run.
     fn ldc_sr_fast(&mut self, st: &mut St, step: StepInfo) {
         let rm = V::G(Gr::R(n(step.raw) as u8));
-        let slow = self.e.label();
-        self.cold.push(Cold::Helper { at: slow, st: *st, pc: step.pc });
+        let slow = self.slow(*st, step.pc);
         let e = &mut self.e;
         e.alu(Alu::And, V::S(0), rm, V::Imm(sr::VALID));
         e.load_cpu(V::S(1), SR);

@@ -22,14 +22,16 @@ const RAM: usize = 16 << 20;
 /// A flat RAM bus with the same code-page protocol as the board: a page bitmap, cleared by the
 /// first write to a marked page, which is then reported as dirty.
 pub(crate) struct TestBus {
-    mem: Vec<u8>,
+    pub(crate) mem: Vec<u8>,
     code_bits: Vec<u64>,
     dirty: Vec<u32>,
+    /// The address of every write, when set.
+    log: Option<Vec<u32>>,
 }
 
 impl TestBus {
     pub(crate) fn new() -> Self {
-        Self { mem: vec![0; RAM], code_bits: vec![0; (1 << 16) / 64], dirty: Vec::new() }
+        Self { mem: vec![0; RAM], code_bits: vec![0; (1 << 16) / 64], dirty: Vec::new(), log: None }
     }
 
     fn idx(addr: u32) -> usize {
@@ -44,6 +46,9 @@ impl TestBus {
     }
 
     fn note_write(&mut self, addr: u32) {
+        if let Some(log) = &mut self.log {
+            log.push(addr);
+        }
         let page = (addr & 0x1FFF_FFFF) >> 12;
         if let Some(word) = self.code_bits.get_mut((page >> 6) as usize) {
             let bit = 1u64 << (page & 63);
@@ -3240,16 +3245,19 @@ fn int_contexts(raw: u16) -> [(Vec<u16>, u64); 5] {
     ]
 }
 
-/// The instruction words the integer differential test runs for each instruction the hand backend
-/// lowers: every word whose n and m fields are equal, and `extra` more picked at random.
+/// The instruction words the integer differential test runs for each instruction without a memory
+/// access the hand backend lowers: every word whose n and m fields are equal, and `extra` more picked
+/// at random.
 fn int_samples(rng: &mut Rng, extra: usize) -> Vec<u16> {
     use sh4::decode::{Op, decode};
+
+    use crate::inline::{is_int_mem, is_priv_mem};
 
     let mode = crate::inline::Mode::of(Key::of(sr::MD, 0));
     let mut by_op: Vec<(Op, Vec<u16>)> = Vec::new();
     for raw in 0..=u16::MAX {
         let op = decode(raw);
-        if op == Op::Nop || op.is_branch() || !crate::hand::lowered(op, mode) {
+        if op == Op::Nop || op.is_branch() || is_int_mem(op) || is_priv_mem(op) || !crate::hand::lowered(op, mode) {
             continue;
         }
         match by_op.iter_mut().find(|(o, _)| *o == op) {
@@ -3303,4 +3311,301 @@ fn hand_integer_ops_match_interpreter_on_random_states() {
             assert_eq!(format!("{cpu_i:?}"), format!("{cpu_j:?}"), "CPU state differs for {what}");
         }
     }
+}
+
+/// The hand-written backend's memory set is exactly inline.rs's: every load and store without an
+/// FPU register that `inline::plan` runs inline, in every mode, is one the hand backend emits inline
+/// too (the privileged system moves only in privileged mode), and every memory instruction the hand
+/// backend emits inline is one `inline::supported` admits in that mode.
+#[test]
+fn hand_lowers_every_memory_op_plan_inlines() {
+    use std::collections::BTreeSet;
+
+    use sh4::decode::{Group, Op, decode};
+
+    use crate::inline::{Mode, is_int_mem, is_priv_mem, supported};
+
+    let ops: Vec<Op> = {
+        let mut seen = Vec::new();
+        for raw in 0..=u16::MAX {
+            let op = decode(raw);
+            if !seen.contains(&op) {
+                seen.push(op);
+            }
+        }
+        seen
+    };
+    let mut missing = BTreeSet::new();
+    let mut extra = BTreeSet::new();
+    let mut checked = 0;
+    for bits in 0..128u8 {
+        let mode = Mode::of(Key::from_bits(bits));
+        for &op in ops.iter().filter(|&&op| (is_int_mem(op) || is_priv_mem(op)) && op.group() != Group::Fpu) {
+            let lowered = crate::hand::lowered(op, mode);
+            if supported(op, mode) {
+                checked += 1;
+                if !lowered {
+                    missing.insert(format!("{op:?} with MD {}", mode.md));
+                }
+            } else if lowered {
+                extra.insert(format!("{op:?} with MD {}", mode.md));
+            }
+        }
+    }
+    assert!(checked > 0);
+    assert!(missing.is_empty(), "memory ops inline.rs runs inline but the hand backend does not: {missing:?}");
+    assert!(extra.is_empty(), "memory ops the hand backend lowers but inline.rs does not run inline: {extra:?}");
+}
+
+/// Data area of the memory differential test, in a 1 MiB chunk without code.
+const MEM_DATA: u32 = 0x0020_0000;
+/// A page in the chunk of the test code that holds no code: stores there take the code-page check
+/// and stay inline.
+const MEM_CODED: u32 = 0x0018_0000;
+/// A page whose block is compiled before every run: stores there run on the helper.
+const MEM_VICTIM: u32 = 0x0019_0000;
+/// Where the victim block starts, past every address the test's stores reach in its page.
+const MEM_VICTIM_CODE: u32 = MEM_VICTIM + 0xF00;
+/// The exception handler (VBR + 0x100 holds a branch to itself).
+const MEM_VBR: u32 = 0x0017_0000;
+
+/// A register value for the memory differential test: mostly a base address (aligned or not) in
+/// clean RAM, a P1/P2/P3 alias of it, outside the RAM bank (the bus mirrors it there), the code
+/// chunk's code-free page, the compiled victim page or the store queue (P4), and otherwise an edge
+/// value of the integer test (whose sums with the bases stay clear of the test code).
+fn mem_value(rng: &mut Rng) -> u32 {
+    let word = |rng: &mut Rng, base: u32| base + 4 * rng.below(0x100) as u32;
+    match rng.below(16) {
+        0..=3 => word(rng, MEM_DATA),
+        4 => word(rng, MEM_DATA) + 1 + rng.below(3) as u32,
+        5 => word(rng, MEM_DATA) | [0x8000_0000, 0xA000_0000, 0xC000_0000][rng.below(3) as usize],
+        6 => word(rng, MEM_DATA) + 0x0100_0000,
+        7 => word(rng, MEM_CODED),
+        8 => word(rng, MEM_CODED) + 2 * rng.below(2) as u32 + 1,
+        9 => word(rng, MEM_VICTIM),
+        10 => word(rng, 0xE000_0000),
+        _ => INT_EDGES[rng.below(INT_EDGES.len() as u64) as usize],
+    }
+}
+
+/// A random state for the memory differential test: as `random_int_state`, with registers and GBR
+/// from [`mem_value`] and the exception vector at [`MEM_VBR`].
+fn random_mem_state(rng: &mut Rng, pc: u32) -> Cpu {
+    let mut cpu = random_int_state(rng, pc);
+    for r in &mut cpu.r {
+        *r = mem_value(rng);
+    }
+    cpu.gbr = mem_value(rng);
+    cpu.vbr = MEM_VBR;
+    cpu
+}
+
+/// Where an instruction sits in the memory differential test: the contexts of the integer test, and
+/// the slot of BRAF Rn (with Rn the instruction's own n field).
+fn mem_contexts(raw: u16) -> [(Vec<u16>, u64); 6] {
+    let braf = 0x0023 | (raw & 0x0F00);
+    let [alone, bsr, bt_s, jsr, rts] = int_contexts(raw);
+    [alone, bsr, bt_s, jsr, rts, (vec![braf, raw, 0xAFFE, NOP], 1)]
+}
+
+/// The instruction words the memory differential test runs for each memory instruction the hand
+/// backend lowers: up to `same` words whose n and m fields are equal and `extra` others, at random.
+fn mem_samples(rng: &mut Rng, same: usize, extra: usize) -> Vec<u16> {
+    use sh4::decode::{Op, decode};
+
+    use crate::inline::{is_int_mem, is_priv_mem};
+
+    let mode = crate::inline::Mode::of(Key::of(sr::MD, 0));
+    let mut by_op: Vec<(Op, Vec<u16>)> = Vec::new();
+    for raw in 0..=u16::MAX {
+        let op = decode(raw);
+        if !(is_int_mem(op) || is_priv_mem(op)) || !crate::hand::lowered(op, mode) {
+            continue;
+        }
+        match by_op.iter_mut().find(|(o, _)| *o == op) {
+            Some((_, raws)) => raws.push(raw),
+            None => by_op.push((op, vec![raw])),
+        }
+    }
+    let mut out = Vec::new();
+    for (_, raws) in by_op {
+        let (mut eq, mut other): (Vec<u16>, Vec<u16>) = raws.into_iter().partition(|r| (r >> 8) & 15 == (r >> 4) & 15);
+        for (pool, k) in [(&mut eq, same), (&mut other, extra)] {
+            for _ in 0..k.min(pool.len()) {
+                let i = rng.below(pool.len() as u64) as usize;
+                out.push(pool.swap_remove(i));
+            }
+        }
+    }
+    out
+}
+
+/// Every memory instruction the hand backend lowers, alone and in each kind of delay slot, on random
+/// states whose registers and GBR point into clean RAM, its aliases, outside the RAM bank, a code
+/// chunk's free page, a compiled page and the store queue, aligned or not: hits run inline, and
+/// misses (outside RAM, misaligned, a store to compiled code, P4) run the whole step on the helper
+/// from the state before it. After each run the whole CPU state, cycles and steps equal the
+/// interpreter's, as do the bytes the interpreter wrote and the data area; at the end all of RAM.
+#[test]
+fn hand_memory_ops_match_interpreter_on_random_states() {
+    const BASE: u32 = 0x0010_0000;
+    const STATES: usize = 8;
+    let mut rng = Rng(0x3E30_5EED_0B5E_55ED);
+    let raws = mem_samples(&mut rng, 16, 16);
+    let mut bus_i = TestBus::new();
+    let mut host = TestHost { bus: TestBus::new(), advances: Vec::new() };
+    let mut jit = Jit::with_backend(Backend::Hand).expect("hand backend");
+    jit.set_region_hot(0);
+    let data: Vec<u8> = (0..0x4000).map(|_| rng.next() as u8).collect();
+    for bus in [&mut bus_i, &mut host.bus] {
+        for base in [MEM_DATA, MEM_CODED, MEM_VICTIM, 0, 0x00FF_C000] {
+            let at = TestBus::idx(base);
+            bus.mem[at..at + data.len()].copy_from_slice(&data);
+        }
+        bus.load(MEM_VICTIM_CODE, &[0xAFFE, NOP]);
+        bus.load(MEM_VBR + 0x100, &[0xAFFE, NOP]);
+    }
+    let mut places = Vec::new();
+    for (i, &raw) in raws.iter().enumerate() {
+        for (c, (code, steps)) in mem_contexts(raw).into_iter().enumerate() {
+            let pc = BASE + 16 * (6 * i + c) as u32;
+            bus_i.load(pc, &code);
+            host.bus.load(pc, &code);
+            places.push((raw, c, pc, steps));
+        }
+    }
+    assert!(BASE + 16 * places.len() as u32 <= MEM_VBR, "the test code overlaps its data");
+    for &(raw, c, pc, steps) in &places {
+        for k in 0..STATES {
+            let start = random_mem_state(&mut rng, pc);
+            let what = format!("{raw:04x} ({:?}) in context {c}, state {k}: {start:?}", sh4::decode::decode(raw));
+            // The victim page holds compiled code again (a store there invalidated it).
+            let victim = jit.lookup(&mut host.bus, MEM_VICTIM_CODE, Key::of_cpu(&start));
+            assert!(victim.is_some(), "no victim block");
+            bus_i.log = Some(Vec::new());
+            let mut cpu_i = start.clone();
+            let totals_i = run_interpreter(&mut cpu_i, &mut bus_i, steps);
+            let mut cpu_j = start;
+            assert!(jit.lookup(&mut host.bus, pc, Key::of_cpu(&cpu_j)).is_some(), "no block for {what}");
+            let totals_j = run_jit(&mut cpu_j, &mut host, &mut jit, steps);
+            assert_eq!(totals_i, totals_j, "cycles and steps differ for {what}");
+            assert_eq!(format!("{cpu_i:?}"), format!("{cpu_j:?}"), "CPU state differs for {what}");
+            for a in bus_i.log.take().unwrap_or_default() {
+                let at = TestBus::idx(a & !3);
+                assert_eq!(bus_i.mem[at..at + 4], host.bus.mem[at..at + 4], "RAM at {a:#x} differs for {what}");
+            }
+            let at = TestBus::idx(MEM_DATA);
+            assert!(bus_i.mem[at..at + 0x1400] == host.bus.mem[at..at + 0x1400], "data area differs for {what}");
+        }
+    }
+    assert!(bus_i.mem == host.bus.mem, "RAM differs at the end");
+    assert!(jit.stats.invalidated > 0, "no store reached compiled code");
+}
+
+/// A memory slot whose access misses (misaligned, outside RAM or a store to compiled code) runs the
+/// whole branch step on the helper from its start: `cpu.pc` is still the branch's and PR the old
+/// one, though the branch's target and PR are emitted before the slot's access. Each step plan is
+/// inline; the hits run inline.
+#[test]
+fn hand_delay_slot_memory_miss_runs_the_whole_step_on_the_helper() {
+    use crate::hand::lower::hand_plan;
+    use crate::inline::Plan;
+
+    // Each branch goes to 0x10020, with r3 its register operand.
+    let branches: [(u16, &str, u32); 5] = [
+        (0xB00E, "bsr", 0),
+        (0x430B, "jsr @r3", 0x0001_0020),
+        (0x0303, "bsrf r3", 0x1C),
+        (0x0323, "braf r3", 0x1C),
+        (RTS, "rts", 0),
+    ];
+    let slots: [(u16, &str); 6] = [
+        (0x6542, "mov.l @r4,r5"),
+        (0x6446, "mov.l @r4+,r4"),
+        (0x2452, "mov.l r5,@r4"),
+        (0x4426, "lds.l @r4+,pr"),
+        (0x4422, "sts.l pr,@-r4"),
+        (0x8144, "mov.w r0,@(8,r4)"),
+    ];
+    // r4: RAM, misaligned, outside the RAM bank, the code page itself (a store there misses).
+    let bases = [0x0020_0100u32, 0x0020_0101, 0x0120_0100, 0x0001_0040];
+    for (br, bname, r3) in branches {
+        for (slot, sname) in slots {
+            let step = crate::StepInfo { pc: 0x0001_0000, raw: br, slot, delayed: true };
+            let key = Key::of(sr::MD, 0);
+            assert!(
+                matches!(hand_plan(step, key), Some(Plan::Branch { slot: Some(_), .. })),
+                "{bname} with {sname} is not inline"
+            );
+            for r4 in bases {
+                let handler = vec![0xAFFE, NOP];
+                let code = vec![br, slot, 0xAFFE, NOP];
+                let (cpu, _) = compare(
+                    &[(0x1_0000, code), (0x100, handler), (0x1_0020, vec![0xAFFE, NOP])],
+                    |cpu, bus| {
+                        cpu.r[0] = 0x1234_5678;
+                        cpu.r[3] = r3;
+                        cpu.r[4] = r4;
+                        cpu.r[5] = 0xCAFE_F00D;
+                        cpu.pr = 0x0001_0020;
+                        bus.load(0x0020_0100, &[0x1111, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666]);
+                    },
+                    40,
+                );
+                assert!(cpu.retired > 0, "{bname} with {sname}, r4 = {r4:#x}");
+            }
+        }
+    }
+}
+
+/// Literal-pool loads (MOV.L and MOV.W @(disp,PC)) in a loop that becomes a region read the pool's
+/// values folded into the code, and a store into the pool's page drops the region, so the next pass
+/// reads the new value.
+#[test]
+fn literal_pool_loads_in_regions_match_interpreter() {
+    let code = vec![
+        0xD105, // mov.l @(20,pc),r1     0x10000 -> 0x10018
+        0x9209, // mov.w @(18,pc),r2     0x10002 -> 0x10018 (low half)
+        0x9309, // mov.w @(18,pc),r3     0x10004 -> 0x1001A (high half)
+        0x301C, // add r1,r0             0x10006
+        0x4710, // dt r7                 0x10008
+        0x8BF9, // bf 0x10000            0x1000A
+        0x2852, // mov.l r5,@r8          0x1000C (r8 = 0x10018: rewrites the pool)
+        0xAFF7, // bra 0x10000           0x1000E
+        0xE704, // mov #4,r7 (slot)      0x10010
+        NOP,    //                       0x10012
+        NOP,    //                       0x10014
+        NOP,    //                       0x10016
+        0x4321, // pool: 0x8765_4321     0x10018 (little-endian: the low half first)
+        0x8765, //                       0x1001A
+    ];
+    for backend in [Backend::Cranelift, Backend::Hand] {
+        let (cpu_i, bus_i, totals_i) = interpret_with(&[(0x1_0000, code.clone())], 400, set_pool_regs);
+        let (mut cpu_j, bus_j) = start_state(&[(0x1_0000, code.clone())], &set_pool_regs);
+        let mut host = TestHost { bus: bus_j, advances: Vec::new() };
+        let mut jit = Jit::with_backend(backend).expect("JIT");
+        jit.set_region_hot(TEST_REGION_HOT);
+        let totals_j = run_jit(&mut cpu_j, &mut host, &mut jit, 400);
+        assert_eq!(totals_i, totals_j, "{backend:?}");
+        assert_eq!(format!("{cpu_i:?}"), format!("{cpu_j:?}"), "{backend:?}");
+        assert!(bus_i.mem == host.bus.mem, "{backend:?}: RAM differs");
+        assert!(jit.stats.regions_formed > 0, "{backend:?}: no region");
+    }
+}
+
+fn set_pool_regs(cpu: &mut Cpu, _bus: &mut TestBus) {
+    cpu.r[5] = 0x0102_0304;
+    cpu.r[7] = 4;
+    cpu.r[8] = 0x0001_0018;
+}
+
+/// The interpreter's run of `program` from `start_state` with `setup`.
+fn interpret_with(
+    program: &[(u32, Vec<u16>)],
+    steps: u64,
+    setup: impl Fn(&mut Cpu, &mut TestBus),
+) -> (Cpu, TestBus, Totals) {
+    let (mut cpu, mut bus) = start_state(program, &setup);
+    let totals = run_interpreter(&mut cpu, &mut bus, steps);
+    (cpu, bus, totals)
 }

@@ -19,11 +19,14 @@
 
 use dynasmrt::x64::X64Relocation;
 use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
+use sh4::cpu::jit_layout as cpu_off;
 
 use super::emit::{
-    Alu, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_RAM_MAP, CTX_STEPS, Cond, Emit, Label, Un, V, V64,
+    Alu, CTX_CODE_BITS, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_RAM_MAP, CTX_STEPS, CTX_WRITE_MAP, Cond, Emit,
+    Label, Un, V, V64,
 };
 use super::regmap::{CPU, CTX, CYCLES, FPSCR, FPSCR_FR_SHIFT, FR, Gr, Home, RAM_MAP, SCRATCH, SR, STEPS, fr_home, home};
+use crate::runtime::{RAM_MAP_CODE, RAM_MAP_INVALID};
 
 macro_rules! x64 {
     ($ops:expr ; $($t:tt)*) => {
@@ -101,16 +104,28 @@ impl Loc {
     }
 }
 
+/// The out-of-line part of a store's RAM check (see [`Emit::access`]), placed after the fragment:
+/// entered at `at` when the write map's test fails (the address in ecx, the pointer in rdx), it
+/// jumps to `miss` unless only the chunk's code flag was set and the address's own page holds no
+/// compiled code, in which case it clears the flag in the pointer and returns to `back`.
+struct CodeCheck {
+    at: Label,
+    back: Label,
+    miss: Label,
+    width: u8,
+}
+
 /// The x86-64 fragment emitter.
 pub(crate) struct X64 {
     ops: VecAssembler<X64Relocation>,
     fr_bank: u8,
     err: Option<String>,
+    code_checks: Vec<CodeCheck>,
 }
 
 impl X64 {
     pub(crate) fn new() -> Self {
-        Self { ops: VecAssembler::new(0), fr_bank: 0, err: None }
+        Self { ops: VecAssembler::new(0), fr_bank: 0, err: None, code_checks: Vec::new() }
     }
 
     fn fail(&mut self, what: String) {
@@ -559,6 +574,55 @@ impl X64 {
         }
     }
 
+    /// The helper call of [`Emit::call_helper`]: the step's PC is `pc`, or the one in `cpu.pc`.
+    fn helper(&mut self, pc: Option<u32>) {
+        self.store_guest(RAX);
+        self.store_counters();
+        x64!(self.ops ; mov rdi, Rq(CTX));
+        if let Some(pc) = pc {
+            x64!(self.ops ; mov esi, pc as i32);
+        } else {
+            x64!(self.ops ; mov esi, DWORD [Rq(CPU) + cpu_off::PC as i32]);
+        }
+        x64!(self.ops ; call QWORD [Rq(CTX) + CTX_HELPER]);
+        self.load_counters();
+        self.load_guest(RCX);
+    }
+
+    /// The out-of-line part of a store check (see [`CodeCheck`]). The physical page
+    /// `(addr & 0x1FFF_FFFF) >> 12` is bit `page & 7` of byte `page >> 3` of the little-endian
+    /// `code_bits` words.
+    fn code_check(&mut self, c: &CodeCheck) {
+        let (miss, back) = (c.miss, c.back);
+        self.bind(c.at);
+        x64!(self.ops
+            ; test rdx, rdx
+            ; js =>miss
+        );
+        if c.width > 1 {
+            x64!(self.ops
+                ; test dl, (c.width - 1) as i8
+                ; jnz =>miss
+            );
+        }
+        x64!(self.ops
+            ; and ecx, 0x1FFF_FFFF
+            ; shr ecx, 12
+            ; mov eax, ecx
+            ; shr eax, 3
+            ; add rax, QWORD [Rq(CTX) + CTX_CODE_BITS]
+            ; movzx eax, BYTE [rax]
+            ; and ecx, 7
+            ; shr eax, cl
+            ; test al, 1
+            ; jnz =>miss
+            // Bits 62 (the code flag) and 63 (clear, tested above) of the pointer.
+            ; shl rdx, 2
+            ; shr rdx, 2
+            ; jmp =>back
+        );
+    }
+
     /// The entry stub (see `stubs`): a `BlockFn` that saves the callee-saved registers, loads the
     /// pinned state, calls `ctx.entry`, stores the pinned state back and returns 0.
     pub(crate) fn entry_stub() -> Result<Vec<u8>, String> {
@@ -904,15 +968,96 @@ impl Emit for X64 {
     }
 
     fn call_helper(&mut self, pc: u32) {
-        self.store_guest(RAX);
-        self.store_counters();
+        self.helper(Some(pc));
+    }
+
+    fn call_helper_at_cpu_pc(&mut self) {
+        self.helper(None);
+    }
+
+    fn access(&mut self, width: u8, write: bool, addr: V, miss: Label) {
+        if !matches!(width, 1 | 2 | 4 | 8) {
+            self.fail(format!("access of {width} bytes"));
+            return;
+        }
+        // The zero-extended address in rcx (kept for the out-of-line page check), the map entry's
+        // index in rax, the pointer in rdx.
+        match self.loc(addr) {
+            Loc::R(RCX) => x64!(self.ops ; mov ecx, ecx),
+            a => self.ld(RCX, a),
+        }
+        if write {
+            x64!(self.ops
+                ; mov rdx, QWORD [Rq(CTX) + CTX_WRITE_MAP]
+                ; mov eax, ecx
+                ; shr eax, 20
+                ; mov rdx, QWORD [rdx + rax * 8]
+            );
+        } else {
+            x64!(self.ops
+                ; mov eax, ecx
+                ; shr eax, 24
+                ; mov rdx, QWORD [Rq(RAM_MAP) + rax * 8]
+            );
+        }
+        let code = if write { RAM_MAP_CODE } else { 0 };
+        let mask = RAM_MAP_INVALID | code | u64::from(width - 1);
         x64!(self.ops
-            ; mov rdi, Rq(CTX)
-            ; mov esi, pc as i32
-            ; call QWORD [Rq(CTX) + CTX_HELPER]
+            ; add rdx, rcx
+            ; mov rax, QWORD mask as i64
+            ; test rdx, rax
         );
-        self.load_counters();
-        self.load_guest(RCX);
+        if write {
+            let (at, back) = (self.label(), self.label());
+            x64!(self.ops ; jnz =>at);
+            self.bind(back);
+            self.code_checks.push(CodeCheck { at, back, miss, width });
+        } else {
+            x64!(self.ops ; jnz =>miss);
+        }
+    }
+
+    fn load_ptr(&mut self, width: u8, signed: bool, dst: V) {
+        let Some(d) = self.dst(dst) else { return };
+        if d == Loc::R(RDX) {
+            self.fail(format!("load into the pointer register {dst:?}"));
+            return;
+        }
+        let r = if let Loc::R(r) = d { r } else { RAX };
+        match (width, signed) {
+            (1, true) => x64!(self.ops ; movsx Rd(r), BYTE [rdx]),
+            (1, false) => x64!(self.ops ; movzx Rd(r), BYTE [rdx]),
+            (2, true) => x64!(self.ops ; movsx Rd(r), WORD [rdx]),
+            (2, false) => x64!(self.ops ; movzx Rd(r), WORD [rdx]),
+            (4, _) => x64!(self.ops ; mov Rd(r), DWORD [rdx]),
+            _ => self.fail(format!("load of {width} bytes")),
+        }
+        if d != Loc::R(r) {
+            self.st(d, r);
+        }
+    }
+
+    fn store_ptr(&mut self, width: u8, val: V) {
+        let s = match self.loc(val) {
+            Loc::R(RDX) => {
+                self.fail(format!("store of the pointer register {val:?}"));
+                return;
+            }
+            m @ Loc::M(..) => {
+                self.ld(RAX, m);
+                Loc::R(RAX)
+            }
+            s => s,
+        };
+        match (width, s) {
+            (1, Loc::R(r)) => x64!(self.ops ; mov BYTE [rdx], Rb(r)),
+            (2, Loc::R(r)) => x64!(self.ops ; mov WORD [rdx], Rw(r)),
+            (4, Loc::R(r)) => x64!(self.ops ; mov DWORD [rdx], Rd(r)),
+            (1, Loc::I(v)) => x64!(self.ops ; mov BYTE [rdx], v as i8),
+            (2, Loc::I(v)) => x64!(self.ops ; mov WORD [rdx], v as i16),
+            (4, Loc::I(v)) => x64!(self.ops ; mov DWORD [rdx], v as i32),
+            _ => self.fail(format!("store of {width} bytes from {s:?}")),
+        }
     }
 
     fn leave(&mut self) {
@@ -931,7 +1076,10 @@ impl Emit for X64 {
         self.ops.offset().0
     }
 
-    fn finish(self) -> Result<Vec<u8>, String> {
+    fn finish(mut self) -> Result<Vec<u8>, String> {
+        for c in std::mem::take(&mut self.code_checks) {
+            self.code_check(&c);
+        }
         if let Some(err) = self.err {
             return Err(err);
         }

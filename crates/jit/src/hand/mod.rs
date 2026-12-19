@@ -10,6 +10,8 @@ pub(crate) mod emit;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) mod lower;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) mod lower_mem;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod region;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) mod regmap;
@@ -28,10 +30,13 @@ pub(crate) use stubs::Stubs;
 use crate::inline::Mode;
 
 /// Whether the hand-written backend emits `op` inline in `mode`: the branches (BT, BF, BT/S, BF/S,
-/// BRA, BSR, BRAF, BSRF, JMP, JSR, RTS), and the integer instructions without a memory access that
-/// `inline::plan` runs inline (STC SR only in privileged mode, where it does not raise). A step
+/// BRA, BSR, BRAF, BSRF, JMP, JSR, RTS), the integer instructions without a memory access that
+/// `inline::plan` runs inline (STC SR only in privileged mode, where it does not raise), and its
+/// integer loads and stores (the SSR, SPC, VBR, DBR and SGR moves only in privileged mode). A step
 /// whose plan holds any other instruction runs on the helper. `lower::simple` has an arm for every
-/// instruction here that is not a branch.
+/// instruction here that is neither a branch nor a memory instruction, and `lower_mem` for every
+/// memory instruction.
+#[allow(clippy::too_many_lines, reason = "flat opcode list; the arms are the table")]
 pub(crate) fn lowered(op: Op, mode: Mode) -> bool {
     match op {
         Op::Bt
@@ -105,8 +110,57 @@ pub(crate) fn lowered(op: Op, mode: Mode) -> bool {
         | Op::LdsPr
         | Op::StsMach
         | Op::StsMacl
-        | Op::StsPr => true,
-        Op::StcSr => mode.md,
+        | Op::StsPr
+        | Op::MovLPc
+        | Op::MovWPc
+        | Op::MovBLoad
+        | Op::MovWLoad
+        | Op::MovLLoad
+        | Op::MovBLoadDisp
+        | Op::MovWLoadDisp
+        | Op::MovLLoadDisp
+        | Op::MovBLoadR0
+        | Op::MovWLoadR0
+        | Op::MovLLoadR0
+        | Op::MovBLoadGbr
+        | Op::MovWLoadGbr
+        | Op::MovLLoadGbr
+        | Op::MovBStore
+        | Op::MovWStore
+        | Op::MovLStore
+        | Op::MovBStoreDisp
+        | Op::MovWStoreDisp
+        | Op::MovLStoreDisp
+        | Op::MovBStoreR0
+        | Op::MovWStoreR0
+        | Op::MovLStoreR0
+        | Op::MovBStoreGbr
+        | Op::MovWStoreGbr
+        | Op::MovLStoreGbr
+        | Op::MovBPush
+        | Op::MovWPush
+        | Op::MovLPush
+        | Op::MovBPop
+        | Op::MovWPop
+        | Op::MovLPop
+        | Op::LdsLPr
+        | Op::StsLPr
+        | Op::LdsLMach
+        | Op::LdsLMacl
+        | Op::StsLMach
+        | Op::StsLMacl
+        | Op::LdcLGbr
+        | Op::StcLGbr => true,
+        Op::StcSr
+        | Op::LdcLSsr
+        | Op::LdcLSpc
+        | Op::LdcLVbr
+        | Op::LdcLDbr
+        | Op::StcLSsr
+        | Op::StcLSpc
+        | Op::StcLVbr
+        | Op::StcLDbr
+        | Op::StcLSgr => mode.md,
         _ => false,
     }
 }

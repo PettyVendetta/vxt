@@ -1410,6 +1410,7 @@ mod tests {
             include_str!("hand/stubs.rs"),
             include_str!("hand/region.rs"),
             include_str!("hand/lower.rs"),
+            include_str!("hand/lower_mem.rs"),
         ];
         let listed: HashSet<&str> = layout_offsets().iter().map(|(name, _)| *name).collect();
         let markers = [

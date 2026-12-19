@@ -770,4 +770,176 @@ mod tests {
             }
         }
     }
+
+    /// Where [`access_case`] puts its data: plain RAM, in a page and chunk with no code.
+    const DATA: u32 = 0x0020_0100;
+    /// A page of the chunk at `0x0010_0000` marked as holding compiled code; the chunk's other pages
+    /// are clean.
+    const CODE_PAGE: u32 = 0x0010_4000;
+
+    /// What a guest access at `addr` of `width` bytes does: `None` when it misses (outside the RAM
+    /// bank, misaligned, or a store to [`CODE_PAGE`]), else the host offset into the test RAM.
+    fn access_case(addr: u32, width: u8, write: bool) -> Option<usize> {
+        let phys = addr & 0x1FFF_FFFF;
+        let code = write && phys >> 12 == CODE_PAGE >> 12;
+        let plain = addr < 0xE000_0000 && phys < 0x0100_0000;
+        (plain && addr.is_multiple_of(u32::from(width)) && !code).then_some(phys as usize)
+    }
+
+    /// Guest addresses for the memory-access tests: hits in a clean chunk and its P1/P2/P3 aliases,
+    /// in a clean page of a chunk with code, and misses outside the RAM bank, misaligned, in P4,
+    /// and (stores only) in the code page itself.
+    const ADDRS: [u32; 10] = [
+        DATA,
+        DATA + 6,
+        DATA | 0x8000_0000,
+        DATA | 0xA000_0000,
+        DATA + 0x0100_0000,
+        DATA + 1,
+        DATA + 2,
+        0xE000_0100,
+        CODE_PAGE + 0x1000 + 0x40,
+        CODE_PAGE + 0x40,
+    ];
+
+    /// Address operand shapes: pinned and (on x86-64) memory guest registers, every scratch register
+    /// and a constant. The register shapes take the address; a scratch shape is loaded first.
+    fn addr_shapes(addr: u32) -> [V; 9] {
+        let r = |n| V::G(Gr::R(n));
+        [r(4), r(2), r(0), r(13), V::S(0), V::S(1), V::S(2), V::S(3), V::Imm(addr)]
+    }
+
+    /// `load` of every width, signed and not, from every address operand shape into every
+    /// destination shape: a hit leaves the value in the destination and every other register as it
+    /// was (the scratch registers the check does not use included), a miss jumps to the label with
+    /// nothing changed.
+    #[test]
+    fn loads_check_ram_like_inline_rs_for_every_operand_shape() {
+        let mut rig = Rig::new();
+        let r = |n| V::G(Gr::R(n));
+        for width in [1u8, 2, 4] {
+            for signed in [false, true] {
+                for addr in ADDRS {
+                    for a in addr_shapes(addr) {
+                        for dst in [r(1), r(4), r(5), r(0), V::S(0), V::S(1), V::S(3), a] {
+                            if matches!(dst, V::S(2) | V::Imm(_)) {
+                                continue;
+                            }
+                            let mut cpu = patterned_cpu(0, false, false);
+                            let mut h = host();
+                            for (i, b) in h.bus.mem[(DATA & 0xFF_FFFF) as usize..][..16].iter_mut().enumerate() {
+                                *b = 0x81u8.wrapping_add(0x11 * i as u8);
+                            }
+                            if let V::G(Gr::R(n)) = a {
+                                cpu.r[usize::from(n)] = addr;
+                            }
+                            let ws: Vec<u8> = [3u8].into_iter().filter(|&n| ![a, dst].contains(&V::S(n))).collect();
+                            let mut expect = cpu.clone();
+                            expect_witnesses(&mut expect, &ws);
+                            match access_case(addr, width, false) {
+                                Some(at) => {
+                                    let bytes = &h.bus.mem[at..at + usize::from(width)];
+                                    let mut v = 0u32;
+                                    for (i, b) in bytes.iter().enumerate() {
+                                        v |= u32::from(*b) << (8 * i);
+                                    }
+                                    let bits = 8 * u32::from(width);
+                                    if signed && bits < 32 {
+                                        v = ((v << (32 - bits)) as i32 >> (32 - bits)) as u32;
+                                    }
+                                    expect_result(&mut expect, dst, v);
+                                }
+                                None => expect.r[10] = 0xBAD,
+                            }
+                            let code = Rig::build(0, |e| {
+                                set_witnesses(e, &ws);
+                                if let V::S(_) = a {
+                                    e.mov(a, V::Imm(addr));
+                                }
+                                let miss = e.label();
+                                e.load(width, signed, dst, a, miss);
+                                check_witnesses(e, &ws);
+                                if let V::S(_) = dst {
+                                    e.mov(r(9), dst);
+                                }
+                                e.leave();
+                                e.bind(miss);
+                                check_witnesses(e, &ws);
+                                e.mov(r(10), V::Imm(0xBAD));
+                                e.leave();
+                            });
+                            rig.run(&code, &mut cpu, &mut h, FREE);
+                            same(&cpu, &expect, &format!("load{width} signed={signed} {dst:?} @{a:?} = {addr:#x}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `store` of every width from every value shape to every address operand shape, with the code
+    /// page marked: a hit writes exactly the value's low bytes and changes no register but the
+    /// check's scratch registers; a miss (the code page included, though its chunk's other pages
+    /// hit) jumps to the label with RAM unchanged.
+    #[test]
+    fn stores_check_ram_and_code_pages_like_inline_rs_for_every_operand_shape() {
+        let mut rig = Rig::new();
+        let r = |n| V::G(Gr::R(n));
+        for width in [1u8, 2, 4] {
+            for addr in ADDRS {
+                for a in addr_shapes(addr) {
+                    for val in [r(1), r(4), r(5), r(0), V::S(3), V::Imm(0), V::Imm(0x8899_AABB), a] {
+                        if matches!(val, V::S(0..=2)) {
+                            continue;
+                        }
+                        let mut cpu = patterned_cpu(0, false, false);
+                        let mut h = host();
+                        h.bus.mark_code_page(CODE_PAGE);
+                        if let V::G(Gr::R(n)) = a {
+                            cpu.r[usize::from(n)] = addr;
+                        }
+                        let value = match val {
+                            _ if val == a => addr,
+                            V::Imm(x) => x,
+                            V::S(3) => 0xC3D4_E5F6,
+                            V::G(Gr::R(n)) => cpu.r[usize::from(n)],
+                            _ => unreachable!(),
+                        };
+                        let ws: Vec<u8> = [3u8].into_iter().filter(|&n| ![a, val].contains(&V::S(n))).collect();
+                        let mut expect = cpu.clone();
+                        expect_witnesses(&mut expect, &ws);
+                        let mut ram = h.bus.mem.clone();
+                        match access_case(addr, width, true) {
+                            Some(at) => {
+                                ram[at..at + usize::from(width)]
+                                    .copy_from_slice(&value.to_le_bytes()[..usize::from(width)]);
+                            }
+                            None => expect.r[10] = 0xBAD,
+                        }
+                        let code = Rig::build(0, |e| {
+                            set_witnesses(e, &ws);
+                            if let V::S(_) = a {
+                                e.mov(a, V::Imm(addr));
+                            }
+                            if val == V::S(3) && a != val {
+                                e.mov(val, V::Imm(value));
+                            }
+                            let miss = e.label();
+                            e.store(width, a, val, miss);
+                            check_witnesses(e, &ws);
+                            e.leave();
+                            e.bind(miss);
+                            check_witnesses(e, &ws);
+                            e.mov(r(10), V::Imm(0xBAD));
+                            e.leave();
+                        });
+                        rig.run(&code, &mut cpu, &mut h, FREE);
+                        let what = format!("store{width} {val:?} @{a:?} = {addr:#x}");
+                        same(&cpu, &expect, &what);
+                        assert!(h.bus.mem == ram, "RAM differs after {what}");
+                    }
+                }
+            }
+        }
+    }
 }

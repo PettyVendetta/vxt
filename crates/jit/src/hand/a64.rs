@@ -14,13 +14,16 @@
     reason = "dynasm! expansions and register-level operand names"
 )]
 
-use dynasmrt::aarch64::{Aarch64Relocation, encode_logical_immediate_32bit};
+use dynasmrt::aarch64::{Aarch64Relocation, encode_logical_immediate_32bit, encode_logical_immediate_64bit};
 use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
+use sh4::cpu::jit_layout as cpu_off;
 
 use super::emit::{
-    Alu, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_RAM_MAP, CTX_STEPS, Cond, Emit, Label, Un, V, V64,
+    Alu, CTX_CODE_BITS, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_RAM_MAP, CTX_STEPS, CTX_WRITE_MAP, Cond, Emit,
+    Label, Un, V, V64,
 };
 use super::regmap::{CPU, CTX, CYCLES, FPSCR, FPSCR_FR_SHIFT, FR, Gr, Home, RAM_MAP, SCRATCH, SR, STEPS, fr_home, home};
+use crate::runtime::{RAM_MAP_CODE, RAM_MAP_INVALID};
 
 macro_rules! a64 {
     ($ops:expr ; $($t:tt)*) => {
@@ -53,16 +56,30 @@ enum Op {
     I(u32),
 }
 
+/// The out-of-line part of a store's RAM check (see [`Emit::access`]), placed after the fragment:
+/// entered at `at` when the write map's test fails, it jumps to `miss` unless only the chunk's
+/// code flag was set and the address's own page holds no compiled code, in which case it clears
+/// the flag in the pointer and returns to `back`.
+struct CodeCheck {
+    at: Label,
+    back: Label,
+    miss: Label,
+    width: u8,
+    /// The register holding the guest address (32 bits).
+    addr: u8,
+}
+
 /// The arm64 fragment emitter.
 pub(crate) struct A64 {
     ops: VecAssembler<Aarch64Relocation>,
     fr_bank: u8,
     err: Option<String>,
+    code_checks: Vec<CodeCheck>,
 }
 
 impl A64 {
     pub(crate) fn new() -> Self {
-        Self { ops: VecAssembler::new(0), fr_bank: 0, err: None }
+        Self { ops: VecAssembler::new(0), fr_bank: 0, err: None, code_checks: Vec::new() }
     }
 
     fn fail(&mut self, what: String) {
@@ -405,6 +422,62 @@ impl A64 {
             a64!(self.ops ; add X(r), X(r), X(t));
             self.give_back(t);
         }
+    }
+
+    /// `tst X(r), mask` for a 64-bit mask that is a logical immediate.
+    fn test64(&mut self, r: u8, mask: u64) {
+        if encode_logical_immediate_64bit(mask).is_some() {
+            a64!(self.ops ; tst X(r), mask);
+        } else {
+            self.fail(format!("mask {mask:#x} is not a logical immediate"));
+        }
+    }
+
+    /// The helper call of [`Emit::call_helper`]: the step's PC is `pc`, or the one in `cpu.pc`.
+    fn helper(&mut self, pc: Option<u32>) {
+        self.store_guest(SCRATCH[0]);
+        self.store_counters();
+        a64!(self.ops ; mov x0, X(CTX));
+        match pc {
+            Some(pc) => self.mov_imm(SCRATCH[1], pc),
+            None => a64!(self.ops ; ldr W(SCRATCH[1]), [XSP(CPU), cpu_off::PC as u32]),
+        }
+        a64!(self.ops
+            ; ldr X(SCRATCH[2]), [XSP(CTX), CTX_HELPER as u32]
+            ; str x30, [sp, #-16]!
+            ; blr X(SCRATCH[2])
+            ; ldr x30, [sp], #16
+        );
+        self.load_counters();
+        self.load_guest(SCRATCH[1]);
+    }
+
+    /// The out-of-line part of a store check (see [`CodeCheck`]). The pointer is in `S(2)`; the
+    /// physical page `(addr & 0x1FFF_FFFF) >> 12` is bit `page & 7` of byte `page >> 3` of the
+    /// little-endian `code_bits` words.
+    #[allow(
+        clippy::eq_op,
+        clippy::absurd_extreme_comparisons,
+        reason = "dynasm!'s range checks of the constant ubfx operands"
+    )]
+    fn code_check(&mut self, c: &CodeCheck) {
+        let (s0, s1, p) = (SCRATCH[0], SCRATCH[1], SCRATCH[2]);
+        let (miss, back, a) = (c.miss, c.back, c.addr);
+        self.bind(c.at);
+        self.test64(p, RAM_MAP_INVALID | u64::from(c.width - 1));
+        a64!(self.ops
+            ; b.ne =>miss
+            ; ubfx W(s0), W(a), 12, 17
+            ; ldr X(s1), [XSP(CTX), CTX_CODE_BITS as u32]
+            ; add X(s1), X(s1), X(s0), lsr #3
+            ; ldrb W(s1), [XSP(s1)]
+            ; and WSP(s0), W(s0), 7
+            ; lsr W(s1), W(s1), W(s0)
+            ; tst W(s1), 1
+            ; b.ne =>miss
+            ; and XSP(p), X(p), !RAM_MAP_CODE
+            ; b =>back
+        );
     }
 
     /// The entry stub (see `stubs`): a `BlockFn` that saves the callee-saved registers, loads the
@@ -774,18 +847,92 @@ impl Emit for A64 {
     }
 
     fn call_helper(&mut self, pc: u32) {
-        self.store_guest(SCRATCH[0]);
-        self.store_counters();
-        a64!(self.ops ; mov x0, X(CTX));
-        self.mov_imm(SCRATCH[1], pc);
-        a64!(self.ops
-            ; ldr X(SCRATCH[2]), [XSP(CTX), CTX_HELPER as u32]
-            ; str x30, [sp, #-16]!
-            ; blr X(SCRATCH[2])
-            ; ldr x30, [sp], #16
-        );
-        self.load_counters();
-        self.load_guest(SCRATCH[1]);
+        self.helper(Some(pc));
+    }
+
+    fn call_helper_at_cpu_pc(&mut self) {
+        self.helper(None);
+    }
+
+    fn access(&mut self, width: u8, write: bool, addr: V, miss: Label) {
+        if !matches!(width, 1 | 2 | 4 | 8) {
+            self.fail(format!("access of {width} bytes"));
+            return;
+        }
+        let (s0, s1, p) = (SCRATCH[0], SCRATCH[1], SCRATCH[2]);
+        // The address stays in `a` (a guest register or S(1)) for the out-of-line page check.
+        let a = match self.op(addr) {
+            Op::R(r) if r == s0 || r == p => {
+                self.mov_reg(s1, r);
+                s1
+            }
+            Op::R(r) => r,
+            Op::I(x) => {
+                self.mov_imm(s1, x);
+                s1
+            }
+        };
+        let none = 0u32;
+        if write {
+            a64!(self.ops
+                ; ldr X(p), [XSP(CTX), CTX_WRITE_MAP as u32]
+                ; lsr W(s0), W(a), 20
+                ; ldr X(p), [XSP(p), X(s0), lsl #3]
+                ; add XSP(p), XSP(p), W(a), uxtw none
+            );
+            self.test64(p, RAM_MAP_INVALID | RAM_MAP_CODE | u64::from(width - 1));
+            let (at, back) = (self.label(), self.label());
+            a64!(self.ops ; b.ne =>at);
+            self.bind(back);
+            self.code_checks.push(CodeCheck { at, back, miss, width, addr: a });
+        } else {
+            a64!(self.ops
+                ; lsr W(s0), W(a), 24
+                ; ldr X(p), [XSP(RAM_MAP), X(s0), lsl #3]
+                ; add XSP(p), XSP(p), W(a), uxtw none
+            );
+            self.test64(p, RAM_MAP_INVALID | u64::from(width - 1));
+            a64!(self.ops ; b.ne =>miss);
+        }
+    }
+
+    fn load_ptr(&mut self, width: u8, signed: bool, dst: V) {
+        let d = self.dst(dst);
+        let p = SCRATCH[2];
+        if d == p {
+            self.fail(format!("load into the pointer register {dst:?}"));
+            return;
+        }
+        match (width, signed) {
+            (1, true) => a64!(self.ops ; ldrsb W(d), [XSP(p)]),
+            (1, false) => a64!(self.ops ; ldrb W(d), [XSP(p)]),
+            (2, true) => a64!(self.ops ; ldrsh W(d), [XSP(p)]),
+            (2, false) => a64!(self.ops ; ldrh W(d), [XSP(p)]),
+            (4, _) => a64!(self.ops ; ldr W(d), [XSP(p)]),
+            _ => self.fail(format!("load of {width} bytes")),
+        }
+    }
+
+    fn store_ptr(&mut self, width: u8, val: V) {
+        let p = SCRATCH[2];
+        let r = match self.op(val) {
+            Op::R(r) if r == p => {
+                self.fail(format!("store of the pointer register {val:?}"));
+                return;
+            }
+            Op::R(r) => r,
+            Op::I(0) => 31,
+            Op::I(x) => {
+                self.mov_imm(SCRATCH[0], x);
+                SCRATCH[0]
+            }
+        };
+        match width {
+            1 => a64!(self.ops ; strb W(r), [XSP(p)]),
+            2 => a64!(self.ops ; strh W(r), [XSP(p)]),
+            4 => a64!(self.ops ; str W(r), [XSP(p)]),
+            _ => self.fail(format!("store of {width} bytes")),
+        }
     }
 
     fn leave(&mut self) {
@@ -801,7 +948,10 @@ impl Emit for A64 {
         self.ops.offset().0
     }
 
-    fn finish(self) -> Result<Vec<u8>, String> {
+    fn finish(mut self) -> Result<Vec<u8>, String> {
+        for c in std::mem::take(&mut self.code_checks) {
+            self.code_check(&c);
+        }
         if let Some(err) = self.err {
             return Err(err);
         }

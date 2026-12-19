@@ -1,9 +1,10 @@
 //! The SH-4 instructions the hand-written backend emits inline, with the semantics of `inline.rs`
 //! and the interpreter. So far: the branches (BT, BF, BT/S, BF/S, BRA, BSR, BRAF, BSRF, JMP, JSR,
-//! RTS) and the integer instructions without a memory access that `inline::plan` runs inline (moves,
+//! RTS), the integer instructions without a memory access that `inline::plan` runs inline (moves,
 //! ALU, compares, shifts and rotates, multiplies, extensions, SWAP/XTRCT, the MACH/MACL/PR moves,
-//! MOVT, MOVA and, in privileged mode, STC SR). Every other step runs on the helper (see
-//! `region`). The `LDC Rm,SR` fast path is the region's (`region::Gen::ldc_sr_fast`).
+//! MOVT, MOVA and, in privileged mode, STC SR) here, and the integer loads and stores in
+//! `lower_mem`. Every other step runs on the helper (see `region`). The `LDC Rm,SR` fast path is
+//! the region's (`region::Gen::ldc_sr_fast`).
 //!
 //! T lives in its home as 0 or 1: every instruction that sets it leaves exactly 0 or 1. On x86-64
 //! most guest registers live in `Cpu`; when both operands of an instruction would be memory words,
@@ -19,7 +20,8 @@ use std::mem::offset_of;
 use sh4::cpu::jit_layout as cpu_off;
 use sh4::decode::{Op, m, n, s8imm, u8imm};
 
-use super::emit::{Alu, Cond, Emit, Un, V};
+use super::emit::{Alu, Cond, Emit, Label, Un, V};
+use super::lower_mem;
 use super::lowered;
 use super::regmap::Gr;
 use crate::Key;
@@ -96,9 +98,9 @@ fn un(e: &mut impl Emit, op: Un, dst: V, src: V) {
 
 /// Emit the effect of the non-branch instruction `op` (raw `raw` at `pc`) on the guest state, as
 /// `inline::effect` gives it. Only instructions [`lowered`] accepts reach here, and every one of
-/// them has an arm below (the branches are emitted by the region's control flow, never here):
-/// widening `lowered` without an arm here panics when the guest code is compiled instead of
-/// emitting nothing. Every scratch register may change.
+/// them has an arm below (the branches are emitted by the region's control flow, the memory
+/// instructions by `lower_mem`, never here): widening `lowered` without an arm here panics when the
+/// guest code is compiled instead of emitting nothing. Every scratch register may change.
 #[allow(clippy::too_many_lines, reason = "flat opcode dispatch; the arms are the table")]
 pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, pc: u32) {
     let rn = V::G(Gr::R(n(raw) as u8));
@@ -272,6 +274,7 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, pc: u32) {
         Op::Bt | Op::Bf | Op::BtS | Op::BfS | Op::Bra | Op::Bsr | Op::Braf | Op::Bsrf | Op::Jmp | Op::Jsr | Op::Rts => {
             unreachable!("{op:?} is a branch: the region emits it, not lower::simple")
         }
+        _ if lower_mem::is_mem(op) => unreachable!("{op:?} accesses memory: lower_mem emits it, not lower::simple"),
         _ => unreachable!("{op:?} is not lowered: lower::simple has no arm for it"),
     }
 }
@@ -289,12 +292,21 @@ pub(crate) enum Target {
 /// read first (a register target goes to `cpu.pc` before the slot runs, as the interpreter reads
 /// it before the slot), then a call sets PR to the return point, then the slot runs.
 ///
-/// A slot whose own inline check fails must run the whole step on the helper from its start, so
-/// it must store `cpu.pc = step.pc` first (memory slots are not lowered yet).
-pub(crate) fn delayed(e: &mut impl Emit, step: StepInfo, op: Op, slot: Op) -> Target {
+/// A memory slot (`lower_mem`) runs its RAM check before all of that, as `inline.rs` does: when the
+/// access is not plain RAM it jumps to `miss` with nothing of the step done (`cpu.pc` and PR as
+/// before the step), and the region runs the whole step on the helper. Between the check and the
+/// access only `S(0)` is used, so the host pointer stays in `S(2)`. `miss` is needed only for a
+/// memory slot.
+pub(crate) fn delayed(e: &mut impl Emit, step: StepInfo, op: Op, slot: Op, miss: Option<Label>) -> Target {
     let pc = step.pc;
+    let slot_pc = pc.wrapping_add(2);
     let rn = V::G(Gr::R(n(step.raw) as u8));
     let pc_off = cpu_off::PC as i32;
+    let memory = lower_mem::is_mem(slot);
+    if memory {
+        let miss = miss.expect("a memory slot needs a miss label");
+        lower_mem::check(e, slot, step.slot, slot_pc, miss);
+    }
     let target = match op {
         Op::Bra | Op::Bsr => Target::Const(branch_target(pc, step.raw, true)),
         Op::Braf | Op::Bsrf => {
@@ -315,6 +327,10 @@ pub(crate) fn delayed(e: &mut impl Emit, step: StepInfo, op: Op, slot: Op) -> Ta
     if matches!(op, Op::Bsr | Op::Jsr | Op::Bsrf) {
         e.mov(V::G(Gr::Pr), V::Imm(pc.wrapping_add(4)));
     }
-    simple(e, slot, step.slot, pc.wrapping_add(2));
+    if memory {
+        lower_mem::effect(e, slot, step.slot);
+    } else {
+        simple(e, slot, step.slot, slot_pc);
+    }
     target
 }
