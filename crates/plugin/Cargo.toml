@@ -63,7 +63,8 @@ clap-wrapper = { version = "0.18.0", default-features = false, features = ["auv2
 windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 
 [dev-dependencies]
-assert_no_alloc = "1.1"
+# The fork nih-plug uses, so the guard nih-plug installs as the global allocator is the one these tests check.
+assert_no_alloc = { git = "https://github.com/robbert-vdh/rust-assert-no-alloc.git", branch = "feature/nested-permit-forbid" }
 # Writes the PNG previews of the unit tests and the ignored visual-check tests.
 png = "0.17"
 # The unload smoke host (examples/unload_smoke.rs): loads the built CLAP binary and unloads it. The

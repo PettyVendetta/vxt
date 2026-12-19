@@ -2,9 +2,14 @@
 //! plugin's final output (after the output gain) while the editor holds a lease; the editor reads
 //! the copy at its own pace.
 //!
-//! The audio thread never locks, waits or allocates. With no lease held, [`Tap::write`] is one
-//! atomic load and a compare. The editor renews the lease each time it reads, so the copy stops
-//! once the editor stops asking.
+//! The audio thread never locks, waits or allocates. With no lease held, [`Tap::write`] loads the
+//! lease end and the frames-written count (both Relaxed) and returns: two loads and a compare, with
+//! no store. The editor renews the lease each time it reads, so the copy stops once the editor
+//! stops asking.
+//!
+//! A run starts again (a restart marker) when the lease is renewed after it ran out, and when the
+//! rate changes. A reader behind the marker gets an overrun and no frame from before it, so a
+//! stall or a rate change is never played back as live audio.
 //!
 //! A frame lives in the slot of its index modulo [`CAPACITY`]. The writer stores a chunk of at most
 //! [`PUBLISH_CHUNK`] frames and then publishes the frames-written count. A reader drops the frames
@@ -30,6 +35,9 @@ pub(crate) struct Tap {
     lease_end: AtomicU64,
     /// The host sample rate, as f32 bits. Zero until the plugin is initialised.
     rate: AtomicU32,
+    /// Frames written when the current run began: the last lapse of the lease or rate change. A
+    /// reader behind it gets no frame before it.
+    restart: AtomicU64,
 }
 
 /// What a read found. The frames it appended are intact in both cases; `Overrun` means some frames
@@ -48,10 +56,14 @@ impl Tap {
             written: AtomicU64::new(0),
             lease_end: AtomicU64::new(0),
             rate: AtomicU32::new(0),
+            restart: AtomicU64::new(0),
         }
     }
 
+    /// Sets the sample rate and starts a new run. Called by the audio thread (in `initialize`),
+    /// before the frames it applies to are written, so a reader that sees those frames sees this.
     pub(crate) fn set_rate(&self, hz: f32) {
+        self.restart.store(self.written.load(Ordering::Relaxed), Ordering::Relaxed);
         self.rate.store(hz.to_bits(), Ordering::Relaxed);
     }
 
@@ -83,23 +95,32 @@ impl Tap {
         reason = "the frame count is a non-negative product of seconds and rate, rounded down"
     )]
     #[allow(dead_code, reason = "the editor renews the lease from the HD ANALYZER page (Task 5)")]
+    /// Called by the editor, on the thread that reads, so its own reads see the new run. A lease
+    /// renewed after it ran out starts a new run here.
     pub(crate) fn renew_lease(&self, seconds: f32) {
         let rate = f32::from_bits(self.rate.load(Ordering::Relaxed));
         let frames = (f64::from(seconds) * f64::from(rate)).max(0.0) as u64;
         let now = self.written.load(Ordering::Acquire);
+        if now >= self.lease_end.load(Ordering::Relaxed) {
+            self.restart.store(now, Ordering::Relaxed);
+        }
         self.lease_end.store(now + frames, Ordering::Relaxed);
     }
 
     /// Appends every frame from `cursor` to the newest to `out`, then moves `cursor` to the newest.
-    /// Frames the writer may have overwritten during the copy are dropped, and so are frames more
-    /// than [`CAPACITY`] old. Either makes the read an overrun.
+    /// Frames from before the current run are skipped, as are frames the writer may have
+    /// overwritten during the copy and frames more than [`CAPACITY`] old. Any of these makes the
+    /// read an overrun.
     #[allow(dead_code, reason = "the editor reads the copy from the HD ANALYZER page (Task 5)")]
     pub(crate) fn read_since(&self, cursor: &mut u64, out: &mut Vec<[f32; 2]>) -> Read {
-        let rate = f32::from_bits(self.rate.load(Ordering::Relaxed));
         let newest = self.written.load(Ordering::Acquire);
+        let rate = f32::from_bits(self.rate.load(Ordering::Relaxed));
+        let restart = self.restart.load(Ordering::Relaxed);
         let capacity = CAPACITY as u64;
-        let lapped = newest.saturating_sub(*cursor) > capacity;
-        let first = (*cursor).max(newest.saturating_sub(capacity));
+        let behind_run = *cursor < restart;
+        let from = (*cursor).max(restart);
+        let lapped = newest.saturating_sub(from) > capacity;
+        let first = from.max(newest.saturating_sub(capacity));
         let start = out.len();
         for index in first..newest {
             let slot = slot(index);
@@ -117,7 +138,7 @@ impl Tap {
         let dropped = usize::try_from(unsafe_below.min(newest).saturating_sub(first)).unwrap_or(usize::MAX);
         out.drain(start..start + dropped);
         *cursor = newest;
-        if lapped || dropped > 0 {
+        if behind_run || lapped || dropped > 0 {
             Read::Overrun { rate }
         } else {
             Read::Fresh { rate }
@@ -211,5 +232,74 @@ mod tests {
         assert_no_alloc(|| tap.write(&block));
         tap.renew_lease(1.0);
         assert_no_alloc(|| tap.write(&block));
+    }
+
+    #[test]
+    fn a_stall_past_the_lease_reads_no_stale_frames() {
+        let tap = Tap::new();
+        tap.set_rate(RATE);
+        tap.renew_lease(0.5);
+        tap.write(&numbered(0, 24_000));
+        // The editor stalls: the lease runs out with 24 000 frames written, then it renews.
+        tap.renew_lease(0.5);
+        tap.write(&numbered(1_000_000, 1000));
+        let mut cursor = 0;
+        let mut out = Vec::new();
+        assert!(matches!(tap.read_since(&mut cursor, &mut out), Read::Overrun { .. }));
+        assert_eq!(out, numbered(1_000_000, 1000));
+    }
+
+    #[test]
+    fn a_new_reader_after_a_lapse_gets_no_old_frames() {
+        let tap = Tap::new();
+        tap.set_rate(RATE);
+        tap.renew_lease(0.5);
+        tap.write(&numbered(0, 24_000));
+        tap.renew_lease(0.5);
+        tap.write(&numbered(500_000, 24_000));
+        tap.renew_lease(0.5);
+        tap.write(&numbered(900_000, 1000));
+        let mut cursor = 0;
+        let mut out = Vec::new();
+        assert!(matches!(tap.read_since(&mut cursor, &mut out), Read::Overrun { .. }));
+        assert_eq!(out, numbered(900_000, 1000));
+    }
+
+    #[test]
+    fn a_rate_change_starts_a_fresh_run() {
+        let tap = Tap::new();
+        tap.set_rate(RATE);
+        tap.renew_lease(0.5);
+        tap.write(&numbered(0, 1000));
+        tap.set_rate(44_100.0);
+        tap.renew_lease(0.5);
+        tap.write(&numbered(5000, 500));
+        let mut cursor = 0;
+        let mut out = Vec::new();
+        assert!(matches!(tap.read_since(&mut cursor, &mut out), Read::Overrun { .. }));
+        assert_eq!(out, numbered(5000, 500));
+    }
+
+    const PROBE_ENV: &str = "VXT_ANALYZER_ALLOC_PROBE";
+
+    /// The guard aborts the process on an allocation rather than panicking, so the probe runs in a
+    /// child process of this test binary and the child must fail.
+    #[test]
+    fn an_allocation_inside_the_guard_is_fatal() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "analyzer::tap::tests::alloc_probe", "--nocapture"])
+            .env(PROBE_ENV, "1")
+            .status()
+            .unwrap();
+        assert!(!status.success(), "the guard let an allocation through");
+    }
+
+    /// Allocates inside the guard when run by the test above; does nothing otherwise.
+    #[test]
+    fn alloc_probe() {
+        if std::env::var_os(PROBE_ENV).is_none() {
+            return;
+        }
+        assert_no_alloc(|| std::hint::black_box(vec![1u8; 1000]).len());
     }
 }
