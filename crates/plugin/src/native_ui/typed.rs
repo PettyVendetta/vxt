@@ -171,7 +171,8 @@ pub(crate) fn entry(
         e.fresh = false;
     }
     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    // Taken here, so nothing drawn after the field sees the Escape that closes it.
+    let escape = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     let (mut picked, mut keep) = (None, true);
     if enter {
         picked = read(&e.text);
@@ -191,8 +192,7 @@ pub(crate) fn entry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_ui::card::{Param, vc1::params as vc1p, vc2::params as vc2p};
-    use crate::native_ui::{ActivePicker, NativeUiState};
+    use crate::native_ui::card::{vc1::params as vc1p, vc2::params as vc2p};
     use nih_plug_egui::egui::{CentralPanel, Event, Key, Modifiers, PointerButton, Pos2, RawInput};
 
     fn plain(v: i32) -> String {
@@ -256,159 +256,9 @@ mod tests {
         assert_eq!(read("  ", 0, 3, &words), None);
     }
 
-    /// Every card `Param` of the VC-1 editor's parameter tables.
-    const VC1: &[Param] = &[
-        vc1p::STRUCTURE,
-        vc1p::P_COARSE,
-        vc1p::P_FINE,
-        vc1p::P_KEYFOLLOW,
-        vc1p::P_LFO_MODE,
-        vc1p::P_ENV_MODE,
-        vc1p::P_BENDER_MODE,
-        vc1p::P_WAVE,
-        vc1p::P_PCM,
-        vc1p::P_PW,
-        vc1p::P_PW_VELO,
-        vc1p::P_PW_LFO_SEL,
-        vc1p::P_PW_LFO_DEPTH,
-        vc1p::P_PW_AFT,
-        vc1p::P_CUTOFF,
-        vc1p::P_RESO,
-        vc1p::P_TVF_KF,
-        vc1p::P_TVF_BIAS_PT,
-        vc1p::P_TVF_BIAS_LV,
-        vc1p::P_TVF_ENV_DEPTH,
-        vc1p::P_TVF_ENV_VELO,
-        vc1p::P_TVF_DEPTH_KF,
-        vc1p::P_TVF_TIME_KF,
-        vc1p::P_TVF_SUSTAIN,
-        vc1p::P_TVF_END,
-        vc1p::P_TVF_LFO_SEL,
-        vc1p::P_TVF_LFO_DEPTH,
-        vc1p::P_TVF_AFT,
-        vc1p::P_LEVEL,
-        vc1p::P_VELO,
-        vc1p::P_TVA_BIAS_PT,
-        vc1p::P_TVA_BIAS_LV,
-        vc1p::P_TVA_SUSTAIN,
-        vc1p::P_TVA_END,
-        vc1p::P_TVA_VELO_FOLLOW,
-        vc1p::P_TVA_TIME_KF,
-        vc1p::P_TVA_LFO_SEL,
-        vc1p::P_TVA_LFO_DEPTH,
-        vc1p::P_TVA_AFT,
-        vc1p::C_STRUCTURE,
-        vc1p::C_PENV_VELO,
-        vc1p::C_PENV_TIME_KF,
-        vc1p::C_PENV_SUSTAIN,
-        vc1p::C_PENV_END,
-        vc1p::C_PITCH_LFO_DEPTH,
-        vc1p::C_LEVER,
-        vc1p::C_AFT,
-        vc1p::C_LFO1_WAVE,
-        vc1p::C_LFO1_RATE,
-        vc1p::C_LFO1_DELAY,
-        vc1p::C_LFO1_SYNC,
-        vc1p::C_EQ_LOW_FREQ,
-        vc1p::C_EQ_LOW_GAIN,
-        vc1p::C_EQ_HIGH_FREQ,
-        vc1p::C_EQ_HIGH_Q,
-        vc1p::C_EQ_HIGH_GAIN,
-        vc1p::C_CHORUS_TYPE,
-        vc1p::C_CHORUS_RATE,
-        vc1p::C_CHORUS_DEPTH,
-        vc1p::C_CHORUS_BALANCE,
-        vc1p::C_PARTIAL_MUTE,
-        vc1p::C_PARTIAL_BALANCE,
-        vc1p::K_KEY_MODE,
-        vc1p::K_SPLIT,
-        vc1p::K_PORTA_MODE,
-        vc1p::K_HOLD_MODE,
-        vc1p::K_U_SHIFT,
-        vc1p::K_L_SHIFT,
-        vc1p::K_U_FINE,
-        vc1p::K_L_FINE,
-        vc1p::K_BENDER_RANGE,
-        vc1p::K_AFT_BEND,
-        vc1p::K_PORTA_TIME,
-        vc1p::K_OUTPUT_MODE,
-        vc1p::K_REVERB_TYPE,
-        vc1p::K_REVERB_BAL,
-        vc1p::K_TOTAL_VOL,
-        vc1p::K_TONE_BAL,
-        vc1p::K_CHASE_MODE,
-        vc1p::K_CHASE_LEVEL,
-        vc1p::K_CHASE_TIME,
-        vc1p::K_CHASE_SW,
-        vc1p::K_PORTA_SW,
-    ];
-    /// Every card `Param` of the VC-2 editor's parameter tables.
-    const VC2: &[Param] = &[
-        vc2p::ALGORITHM,
-        vc2p::MFX_SW,
-        vc2p::CHO_SW,
-        vc2p::REV_SW,
-        vc2p::MFX_TYPE,
-        vc2p::MFX_LEVEL,
-        vc2p::MFX_CHO_SEND,
-        vc2p::MFX_REV_SEND,
-        vc2p::CHO_TYPE,
-        vc2p::CHO_LEVEL,
-        vc2p::CHO_REV_SEND,
-        vc2p::REV_TYPE,
-        vc2p::REV_LEVEL,
-        vc2p::PORTA_SW,
-        vc2p::PORTA_MODE,
-        vc2p::PORTA_TYPE,
-        vc2p::PORTA_TIME,
-        vc2p::MONO_POLY,
-        vc2p::BENDER_RANGE,
-        vc2p::GLIDE_TIME,
-        vc2p::VIB_TYPE,
-        vc2p::VIB_RATE,
-        vc2p::GROWL_SW,
-        vc2p::GROWL_INTENSITY,
-        vc2p::GROWL_SPEED,
-        vc2p::GROWL_INTENSITY_MOD,
-        vc2p::GROWL_SPEED_MOD,
-        vc2p::EQ1_FREQ,
-        vc2p::EQ1_Q,
-        vc2p::EQ1_GAIN,
-        vc2p::EQ2_FREQ,
-        vc2p::EQ2_Q,
-        vc2p::EQ2_GAIN,
-        vc2p::TVA_LEVEL,
-        vc2p::TVA_VELO,
-        vc2p::TVA_ATTACK,
-        vc2p::TVA_ATTACK_VELO,
-        vc2p::TVA_RELEASE,
-        vc2p::TVA_PAN,
-        vc2p::MOD_KEY_MODE,
-        vc2p::MOD_PITCH,
-        vc2p::MOD_TIME,
-        vc2p::MOD_FORMANT,
-        vc2p::MOD_SYNC,
-        vc2p::MOD_LEVEL,
-        vc2p::MOD_PITCH_DEPTH,
-        vc2p::MOD_TIME_DEPTH,
-        vc2p::MOD_FORMANT_DEPTH,
-        vc2p::MOD_LEVEL_DEPTH,
-        vc2p::VOC_NATURAL,
-        vc2p::VOC_NATURAL_REVERB,
-        vc2p::VOC_LEVEL,
-        vc2p::VOC_ATTACK,
-        vc2p::VOC_RELEASE,
-        vc2p::VOC_AUTO_NOTE_ON,
-        vc2p::VOC_HOLD,
-        vc2p::VOC_UNVOICE_DETECT,
-        vc2p::VOC_UNVOICE_LEVEL,
-        vc2p::VOC_FORMANT_TYPE,
-        vc2p::VOC_TONE,
-    ];
-
     #[test]
     fn every_card_label_reads_back() {
-        for p in VC1.iter().chain(VC2) {
+        for p in vc1p::all().into_iter().chain(vc2p::all()) {
             let (lo, hi) = (i32::from(p.min), i32::from(p.max));
             let label = |v: i32| p.show.text(v);
             for v in lo..=hi {
@@ -445,14 +295,13 @@ mod tests {
             Self { ctx, time: 0.0 }
         }
 
-        fn frame(
+        /// One frame with `events`; `body` draws into the frame's root `Ui`.
+        fn run(
             &mut self,
-            key: egui::Id,
             events: Vec<Event>,
             modifiers: Modifiers,
-            open: Option<&str>,
-            read: &dyn Fn(&str) -> Option<i32>,
-        ) -> Option<i32> {
+            mut body: impl FnMut(&mut egui::Ui),
+        ) {
             let raw = RawInput {
                 time: Some(self.time),
                 modifiers,
@@ -461,12 +310,24 @@ mod tests {
                 ..RawInput::default()
             };
             self.time += 0.05;
+            let _ = self.ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| body(ui));
+            });
+        }
+
+        /// One frame with the field for `key`, opened with `open` if given; returns the value entered.
+        fn frame(
+            &mut self,
+            key: egui::Id,
+            events: Vec<Event>,
+            modifiers: Modifiers,
+            open: Option<&str>,
+            read: &dyn Fn(&str) -> Option<i32>,
+        ) -> Option<i32> {
             let open = open.map(str::to_owned);
             let mut picked = None;
-            let _ = self.ctx.run(raw, |ctx| {
-                CentralPanel::default().show(ctx, |ui| {
-                    picked = entry(ui, key, open.clone(), field_at(), read);
-                });
+            self.run(events, modifiers, |ui| {
+                picked = entry(ui, key, open.clone(), field_at(), read);
             });
             picked
         }
@@ -587,27 +448,21 @@ mod tests {
     }
 
     #[test]
-    fn escape_in_the_field_leaves_an_open_picker_open() {
-        let st = NativeUiState {
-            picker: Some(ActivePicker::MfxType),
-            ..NativeUiState::default()
-        };
+    fn escape_in_the_field_is_consumed_so_later_handlers_do_not_see_it() {
         let mut s = Screen::new();
         let k = field_key();
         s.frame(k, vec![], Modifiers::NONE, Some("64"), &plain_read);
         assert!(is_open(&s.ctx, k));
-        s.frame(
-            k,
-            vec![key_press(Key::Escape)],
-            Modifiers::NONE,
-            None,
-            &plain_read,
-        );
+        let (mut picked, mut escape_after) = (Some(0), true);
+        s.run(vec![key_press(Key::Escape)], Modifiers::NONE, |ui| {
+            picked = entry(ui, k, None, field_at(), &plain_read);
+            escape_after = ui.input(|i| i.key_pressed(Key::Escape));
+        });
+        assert_eq!(picked, None, "Escape takes no value");
         assert!(!is_open(&s.ctx, k), "the field closes");
-        assert_eq!(
-            st.picker,
-            Some(ActivePicker::MfxType),
-            "the picker is unchanged"
+        assert!(
+            !escape_after,
+            "a handler drawn after the field sees no Escape"
         );
     }
 
