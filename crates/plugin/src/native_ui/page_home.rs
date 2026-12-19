@@ -21,7 +21,7 @@ use vxt_engine::synth_state::{
 use super::kit::{self, RingSize, RingSpec};
 use super::random_run::{Progress, RunKind};
 use super::theme::{self, font_mono, font_ui_bold};
-use super::{CosmSel, NativeAction, NativeUiState, OscSel, Page};
+use super::{CosmSel, NativeAction, NativeUiState, OscSel, Page, page_amp, typed};
 
 /// One of the eight E1–E8 controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,8 +226,25 @@ pub fn draw(
         }
     }
 
-    ui.painter().text(Pos2::new(num_x, num_cy), Align2::LEFT_CENTER, &num_text, num_font, theme::INK);
-    let num_resp = ui.interact(num_r, ui.id().with("home_num"), Sense::hover());
+    let num_resp = ui.interact(num_r, ui.id().with("home_num"), Sense::click());
+    let num_at = kit::numeral_rect(ui.painter(), Pos2::new(num_x, num_cy), Align2::LEFT_CENTER, &num_text, 96.0);
+    let num_double = num_resp.double_clicked() && !ui.input(|i| i.modifiers.alt);
+    let typed_patch = page_amp::numeral_entry(
+        ui,
+        "home_patch",
+        num_at,
+        i32::from(state.local.patch_num),
+        (0, 511),
+        &|v| format!("{:03}", v + 1),
+        num_double,
+    );
+    let patch_open = typed::is_open(ui.ctx(), page_amp::drag_key(ui, "home_patch"));
+    if !patch_open {
+        ui.painter().text(Pos2::new(num_x, num_cy), Align2::LEFT_CENTER, &num_text, num_font, theme::INK);
+    }
+    if let Some(patch) = typed_patch {
+        state.select_patch(actions, patch as u16, catalog);
+    }
 
     // The name column sits on the 8 px grid, right of the largest (3-digit) number and its chevrons.
     let name_x = left + 272.0;
@@ -252,7 +269,7 @@ pub fn draw(
         state.page = Page::Patches;
         state.picker = None;
     }
-    if num_resp.hovered() || name_resp.hovered() {
+    if !patch_open && (num_resp.hovered() || name_resp.hovered()) {
         let scroll = ui.input_mut(|i| {
             let s = i.smooth_scroll_delta.y;
             if s.abs() > 0.01 {
@@ -647,5 +664,44 @@ mod tests {
         assert_eq!(st.local.zones[0].osc1.time, 12, "the ring is back on the loaded value");
         let sent = dt1_biased(addr_zone(0, 0x34), 12, 64);
         assert!(actions.iter().any(|a| matches!(a, NativeAction::MidiRaw(b) if *b == sent)), "the loaded value is sent: {actions:?}");
+    }
+
+    /// One frame of HOME on `s`: the actions it sent, and the id of the frame's root `Ui`.
+    fn home_frame(
+        s: &mut crate::native_ui::typed::harness::Screen,
+        st: &mut NativeUiState,
+        rect: Rect,
+        events: Vec<nih_plug_egui::egui::Event>,
+        modifiers: nih_plug_egui::egui::Modifiers,
+    ) -> (Vec<NativeAction>, egui::Id) {
+        let (mut actions, mut root) = (Vec::new(), None);
+        s.frame(events, modifiers, |ui| {
+            root = Some(ui.id());
+            draw(ui, rect, st, None, &mut actions);
+        });
+        (actions, root.expect("the frame drew HOME"))
+    }
+
+    /// Typing a patch number on HOME selects that patch, and sends nothing else.
+    #[test]
+    fn typing_a_patch_number_selects_it() {
+        use crate::native_ui::typed::{self, harness::{Screen, click, enter, text}};
+        use nih_plug_egui::egui::Modifiers;
+        use vxt_engine::synth_state::midi_select_patch;
+
+        let rect = Rect::from_min_size(Pos2::new(24.0, 24.0), Vec2::new(592.0, 416.0));
+        let mut st = NativeUiState::default();
+        let mut s = Screen::new();
+        let root = home_frame(&mut s, &mut st, rect, vec![], Modifiers::NONE).1;
+        let at = s.ctx.read_response(root.with("home_num")).expect("HOME laid out").rect.center();
+        home_frame(&mut s, &mut st, rect, click(at, Modifiers::NONE), Modifiers::NONE);
+        let (opened, _) = home_frame(&mut s, &mut st, rect, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(opened.is_empty(), "the double-click sends nothing: {opened:?}");
+        assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("001"), "the field opens on the patch as shown");
+        home_frame(&mut s, &mut st, rect, vec![text("7")], Modifiers::NONE);
+        let (sent, _) = home_frame(&mut s, &mut st, rect, vec![enter()], Modifiers::NONE);
+        assert_eq!(st.local.patch_num, 6, "patch 007 is number 6");
+        assert_eq!(sent.len(), 1, "only the patch select is sent: {sent:?}");
+        assert!(matches!(&sent[0], NativeAction::MidiRaw(b) if *b == midi_select_patch(6)), "{sent:?}");
     }
 }

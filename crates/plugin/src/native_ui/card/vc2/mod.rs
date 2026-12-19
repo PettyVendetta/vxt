@@ -24,7 +24,7 @@ use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
 use super::{BODY_MARGIN, CardUiState, Param, STATUS_GAP};
 use crate::native_ui::kit::{self, RingSize};
 use crate::native_ui::theme::{self, font_mono};
-use crate::native_ui::NativeAction;
+use crate::native_ui::{NativeAction, stepper_entry, stepper_item, tenths_text, typed, typing_key};
 
 /// The navigation words, in order: the page index is the position here.
 const PAGES: [&str; 7] = ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX"];
@@ -73,8 +73,8 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut
     }
 }
 
-/// Status line: `ALGO ‹ 01 ›`, the MONO / POLY segment and `BPM` (drag or scroll), with the LCD
-/// switch at the right end.
+/// Status line: `ALGO ‹ 01 ›`, the MONO / POLY segment and `BPM` (drag or scroll, double-click to
+/// type), with the LCD switch at the right end.
 fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>) {
     let painter = ui.painter().clone();
     painter.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0_f32, theme::HAIRLINE));
@@ -82,69 +82,54 @@ fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mu
     let mut x = rect.left() + BODY_MARGIN;
 
     let algo = i32::from(st.value(&params::ALGORITHM));
-    let (step, end) = status_stepper(ui, rect, x, "vc2_algo", "ALGO", &format!("{:02}", algo + 1));
-    if step != 0 {
-        st.set(actions, params::ALGORITHM.offset, (algo + step).rem_euclid(12) as u8);
+    let algo_txt = format!("{:02}", algo + 1);
+    let algo_item = stepper_item(ui, rect, x, "vc2_algo", "ALGO", &algo_txt, true);
+    let typed_algo = stepper_entry(ui, "vc2_algo", &algo_item, &algo_txt, (0, 11), &|v| format!("{:02}", v + 1));
+    if algo_item.step != 0 {
+        st.set(actions, params::ALGORITHM.offset, (algo + algo_item.step).rem_euclid(12) as u8);
+    } else if let Some(a) = typed_algo {
+        st.set(actions, params::ALGORITHM.offset, a as u8);
     }
-    x = end + STATUS_GAP;
+    x = algo_item.end + STATUS_GAP;
 
     x += super::words(ui, "vc2_status_mono_poly", Pos2::new(x, cy), 9.0, st, actions, &params::MONO_POLY) + STATUS_GAP;
 
     let bpm = params::tempo_x10(st);
     let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "BPM", 7.5, 1.0, theme::INK_SEC);
     let font = font_mono(&painter, 9.5);
-    let txt = format!("{:.1}", bpm as f32 / 10.0);
+    let txt = tenths_text(bpm);
     let val_x = x + cap + 6.0;
     let val_w = kit::text_width(&painter, &font, &txt);
     let tempo_r = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(val_x + val_w + 2.0, rect.bottom()));
     let resp = ui.interact(tempo_r, ui.id().with("vc2_status_tempo"), Sense::click_and_drag());
-    if resp.dragged() {
-        let d = resp.drag_delta();
-        let step = ((d.x - d.y) * 2.0).round() as i32;
-        if step != 0 {
-            params::set_tempo(st, actions, bpm + step);
-        }
-    } else if resp.hovered() {
-        let s = scroll_step(ui);
-        if s != 0 {
-            params::set_tempo(st, actions, bpm + 10 * s);
+    let key = typing_key(ui, "vc2_status_tempo");
+    if typed::alt_clicked(ui, &resp) {
+        params::set_tempo(st, actions, 1200);
+    } else if !typed::is_open(ui.ctx(), key) {
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            let step = ((d.x - d.y) * 2.0).round() as i32;
+            if step != 0 {
+                params::set_tempo(st, actions, bpm + step);
+            }
+        } else if resp.hovered() {
+            let s = scroll_step(ui);
+            if s != 0 {
+                params::set_tempo(st, actions, bpm + 10 * s);
+            }
         }
     }
+    let value_r = kit::numeral_rect(&painter, Pos2::new(val_x, cy), Align2::LEFT_CENTER, &txt, 9.5);
+    let open = (resp.double_clicked() && !ui.input(|i| i.modifiers.alt)).then(|| txt.clone());
+    if let Some(v) = typed::entry(ui, key, open, value_r, &|t: &str| typed::read(t, params::TEMPO_RANGE.0, params::TEMPO_RANGE.1, &tenths_text)) {
+        params::set_tempo(st, actions, v);
+    }
     let hot = resp.hovered() || resp.dragged();
-    painter.text(Pos2::new(val_x, cy), Align2::LEFT_CENTER, txt, font, if hot { theme::ACCENT } else { theme::INK });
+    if !typed::is_open(ui.ctx(), key) {
+        painter.text(Pos2::new(val_x, cy), Align2::LEFT_CENTER, txt, font, if hot { theme::ACCENT } else { theme::INK });
+    }
 
     super::system_keys(ui, rect, st, actions);
-}
-
-/// A tiny `CAPTION ‹ value ›` stepper for the status line. Returns the step (`-1`, `0` or `1`) and
-/// the x where the item ends.
-fn status_stepper(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, caption: &str, value: &str) -> (i32, f32) {
-    let painter = ui.painter().clone();
-    let cy = rect.center().y;
-    let cap_w = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, caption, 7.5, 1.0, theme::INK_SEC);
-    let font = font_mono(&painter, 9.5);
-    let val_w = kit::text_width(&painter, &font, value);
-    let dec_r = Rect::from_min_size(Pos2::new(x + cap_w + 6.0, rect.top()), Vec2::new(9.0, rect.height()));
-    let val_x = dec_r.right() + 3.0;
-    let inc_r = Rect::from_min_size(Pos2::new(val_x + val_w + 3.0, rect.top()), Vec2::new(9.0, rect.height()));
-    let dec = ui.interact(dec_r, ui.id().with((id, "dec")), Sense::click());
-    let inc = ui.interact(inc_r, ui.id().with((id, "inc")), Sense::click());
-    let area = ui.interact(Rect::from_min_max(dec_r.min, inc_r.max), ui.id().with((id, "area")), Sense::hover());
-
-    kit::draw_chevron(&painter, dec_r.center(), 3.5, -1, if dec.hovered() { theme::INK } else { theme::INK_SEC });
-    kit::draw_chevron(&painter, inc_r.center(), 3.5, 1, if inc.hovered() { theme::INK } else { theme::INK_SEC });
-    painter.text(Pos2::new(val_x, cy), Align2::LEFT_CENTER, value, font, theme::ACCENT);
-
-    let step = if dec.clicked() {
-        -1
-    } else if inc.clicked() {
-        1
-    } else if area.hovered() {
-        scroll_step(ui)
-    } else {
-        0
-    };
-    (step, inc_r.right())
 }
 
 /// One step of the mouse wheel over the hovered control: `1`, `-1` or `0`. The wheel's delta is
@@ -363,5 +348,44 @@ mod tests {
         let labels = crate::native_ui::nav_labels(&PAGES);
         assert_eq!(labels, ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX", "SETUP"]);
         assert!(crate::native_ui::kit::nav_labels_fit(&labels, 640.0, crate::native_ui::BODY_MARGIN));
+    }
+
+    /// One frame of the status line on `s`: the actions it sent, and the id of the frame's root `Ui`.
+    fn status_frame(s: &mut crate::native_ui::typed::harness::Screen, st: &mut CardUiState, events: Vec<egui::Event>, modifiers: egui::Modifiers) -> (Vec<NativeAction>, egui::Id) {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, crate::native_ui::STATUS_H));
+        let (mut actions, mut root) = (Vec::new(), None);
+        s.frame(events, modifiers, |ui| {
+            root = Some(ui.id());
+            draw_status(ui, rect, st, &mut actions);
+        });
+        (actions, root.expect("the frame drew the status line"))
+    }
+
+    /// Opens the typed field over the status widget `id` (two clicks, the second a double-click) and
+    /// types `typed` with Enter; the widget is laid out first.
+    fn type_over_status(s: &mut crate::native_ui::typed::harness::Screen, st: &mut CardUiState, widget: impl std::hash::Hash, typed: &str) {
+        use crate::native_ui::typed::harness::{click, enter, text};
+        let root = status_frame(s, st, vec![], egui::Modifiers::NONE).1;
+        let at = s.ctx.read_response(root.with(widget)).expect("laid out").rect.center();
+        status_frame(s, st, click(at, egui::Modifiers::NONE), egui::Modifiers::NONE);
+        status_frame(s, st, click(at, egui::Modifiers::NONE), egui::Modifiers::NONE);
+        status_frame(s, st, vec![text(typed)], egui::Modifiers::NONE);
+        status_frame(s, st, vec![enter()], egui::Modifiers::NONE);
+    }
+
+    #[test]
+    fn typing_algo_sets_it() {
+        let mut st = sample_card();
+        let mut s = crate::native_ui::typed::harness::Screen::new();
+        type_over_status(&mut s, &mut st, ("vc2_algo", "value"), "5");
+        assert_eq!(st.value(&params::ALGORITHM), 4, "ALGO 05 is algorithm 4");
+    }
+
+    #[test]
+    fn typing_the_card_tempo_sets_it() {
+        let mut st = sample_card();
+        let mut s = crate::native_ui::typed::harness::Screen::new();
+        type_over_status(&mut s, &mut st, "vc2_status_tempo", "128.5");
+        assert_eq!(params::tempo_x10(&st), 1285);
     }
 }

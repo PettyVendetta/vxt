@@ -559,11 +559,14 @@ fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, ac
 
     // Zone: `ZONE ‹ Z01 ›`, the chevrons or the scroll wheel step through the 16 zones
     let zone_val = format!("Z{:02}", z_idx + 1);
-    let (step, nx) = stepper_item(ui, rect, x, "status_zone", "ZONE", &zone_val, true);
-    if step != 0 {
-        state.step_zone(step);
+    let zone = stepper_item(ui, rect, x, "status_zone", "ZONE", &zone_val, true);
+    if zone.step != 0 {
+        state.step_zone(zone.step);
     }
-    x = nx + STATUS_GAP;
+    if let Some(z) = stepper_entry(ui, "status_zone", &zone, &zone_val, (0, 15), &|v| format!("Z{:02}", v + 1)) {
+        state.step_zone(z - i32::from(z_idx));
+    }
+    x = zone.end + STATUS_GAP;
 
     // Structure: `STRUCT 1 2 3`
     let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "STRUCT", 7.5, 1.0, theme::INK_SEC);
@@ -585,56 +588,76 @@ fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, ac
 
     // Tempo: drag or scroll over `BPM 120.0`
     let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "BPM", 7.5, 1.0, theme::INK_SEC);
-    let tempo_txt = format!("{:.1}", f32::from(state.local.tempo_x10) / 10.0);
+    let tempo_txt = tenths_text(i32::from(state.local.tempo_x10));
     let val_font = font_mono(&painter, 9.5);
     let val_x = x + cap + 6.0;
     let val_w = kit::text_width(&painter, &val_font, &tempo_txt);
     let tempo_r = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(val_x + val_w + 2.0, rect.bottom()));
     let tempo_resp = ui.interact(tempo_r, ui.id().with("status_tempo"), Sense::click_and_drag());
-    if tempo_resp.drag_started() {
-        ui.ctx().data_mut(|m| m.insert_temp(ui.id().with("status_tempo_acc"), 0.0_f32));
-    }
-    if tempo_resp.dragged() {
-        // Sub-step movement is kept in egui memory, so slow drags add up like `value_ring` does.
-        let acc_id = ui.id().with("status_tempo_acc");
-        let d = tempo_resp.drag_delta();
-        let acc = ui.ctx().data_mut(|m| m.get_temp::<f32>(acc_id).unwrap_or(0.0)) + (d.x - d.y) * 2.0;
-        let step = acc.trunc() as i32;
-        ui.ctx().data_mut(|m| m.insert_temp(acc_id, acc - step as f32));
-        if step != 0 {
-            set_tempo(state, actions, i32::from(state.local.tempo_x10) + step);
+    let tempo_key = typing_key(ui, "status_tempo");
+    if typed::alt_clicked(ui, &tempo_resp) {
+        set_tempo(state, actions, 1200);
+    } else if !typed::is_open(ui.ctx(), tempo_key) {
+        if tempo_resp.drag_started() {
+            ui.ctx().data_mut(|m| m.insert_temp(ui.id().with("status_tempo_acc"), 0.0_f32));
         }
-    } else if tempo_resp.hovered() {
-        let scroll = ui.input_mut(|i| {
-            let s = i.smooth_scroll_delta.y;
-            if s.abs() > 0.01 {
-                i.smooth_scroll_delta.y = 0.0;
+        if tempo_resp.dragged() {
+            // Sub-step movement is kept in egui memory, so slow drags add up like `value_ring` does.
+            let acc_id = ui.id().with("status_tempo_acc");
+            let d = tempo_resp.drag_delta();
+            let acc = ui.ctx().data_mut(|m| m.get_temp::<f32>(acc_id).unwrap_or(0.0)) + (d.x - d.y) * 2.0;
+            let step = acc.trunc() as i32;
+            ui.ctx().data_mut(|m| m.insert_temp(acc_id, acc - step as f32));
+            if step != 0 {
+                set_tempo(state, actions, i32::from(state.local.tempo_x10) + step);
             }
-            s
-        });
-        if scroll.abs() > 0.5 {
-            set_tempo(state, actions, i32::from(state.local.tempo_x10) + if scroll > 0.0 { 10 } else { -10 });
+        } else if tempo_resp.hovered() {
+            let scroll = ui.input_mut(|i| {
+                let s = i.smooth_scroll_delta.y;
+                if s.abs() > 0.01 {
+                    i.smooth_scroll_delta.y = 0.0;
+                }
+                s
+            });
+            if scroll.abs() > 0.5 {
+                set_tempo(state, actions, i32::from(state.local.tempo_x10) + if scroll > 0.0 { 10 } else { -10 });
+            }
         }
+    }
+    let tempo_value_r = kit::numeral_rect(&painter, Pos2::new(val_x, cy), Align2::LEFT_CENTER, &tempo_txt, 9.5);
+    let open = (tempo_resp.double_clicked() && !ui.input(|i| i.modifiers.alt)).then(|| tempo_txt.clone());
+    if let Some(v) = typed::entry(ui, tempo_key, open, tempo_value_r, &|t| typed::read(t, 200, 2500, &tenths_text)) {
+        set_tempo(state, actions, v);
     }
     let tempo_hot = tempo_resp.hovered() || tempo_resp.dragged();
-    painter.text(
-        Pos2::new(val_x, cy),
-        Align2::LEFT_CENTER,
-        tempo_txt,
-        val_font,
-        if tempo_hot { theme::ACCENT } else { theme::INK },
-    );
+    if !typed::is_open(ui.ctx(), tempo_key) {
+        painter.text(
+            Pos2::new(val_x, cy),
+            Align2::LEFT_CENTER,
+            tempo_txt,
+            val_font,
+            if tempo_hot { theme::ACCENT } else { theme::INK },
+        );
+    }
     x = tempo_r.right() + STATUS_GAP;
 
     // Octave shift: `OCT ‹ +0 ›` (wraps at -3 and +3 like the old stepper)
     let oct_txt = format!("{:+}", state.local.octave_shift);
-    let (step, nx) = stepper_item(ui, rect, x, "status_oct", "OCT", &oct_txt, false);
-    if step != 0 {
-        let oct = (i32::from(state.local.octave_shift) + 3 + step).rem_euclid(7) - 3;
-        state.local.octave_shift = oct as i8;
-        state.emit(actions, dt1_biased([0x10, 0x00, 0x00, 0x0F], oct, 4));
+    let oct = stepper_item(ui, rect, x, "status_oct", "OCT", &oct_txt, false);
+    let cur = i32::from(state.local.octave_shift);
+    let typed_oct = stepper_entry(ui, "status_oct", &oct, &oct_txt, (-3, 3), &|v| format!("{v:+}"));
+    let next_oct = if oct.alt_clicked {
+        Some(0)
+    } else if oct.step != 0 {
+        Some((cur + 3 + oct.step).rem_euclid(7) - 3)
+    } else {
+        typed_oct
+    };
+    if let Some(next) = next_oct.filter(|&o| o != cur) {
+        state.local.octave_shift = next as i8;
+        state.emit(actions, dt1_biased([0x10, 0x00, 0x00, 0x0F], next, 4));
     }
-    x = nx + STATUS_GAP;
+    x = oct.end + STATUS_GAP;
 
     // ARP and PORTA: text switches like the segments around them, orange when on. Outlined
     // capsules would not leave room for the level rings.
@@ -756,8 +779,14 @@ fn compiling_pill(ui: &mut egui::Ui, keys: Rect, percent: f32) {
     ui.interact(rect, ui.id().with("compiling_pill"), Sense::hover()).on_hover_text(crate::skin::COMPILING_TIP);
 }
 
+/// A level in tenths of a dB as the typed field shows it: `-3.5`, `+1.5`, `0.0` for zero.
+fn db_text(tenths: i32) -> String {
+    format!("{:+.1}", tenths as f32 / 10.0).replace("+0.0", "0.0")
+}
+
 /// The `IN` and `OUT` level rings, ending at `right`: each a label and a ring that shows the
-/// knob's position. Drag or scroll turns the level, and a double-click returns it to 0 dB.
+/// knob's position. Drag or scroll turns the level, a double-click opens a field to type it in dB,
+/// and Alt-click returns it to 0 dB.
 fn level_rings(ui: &mut egui::Ui, right: f32, cy: f32, levels: &[Level; 2], actions: &mut Vec<NativeAction>) {
     let painter = ui.painter().clone();
     let keys = [(Gain::Input, "key_in", "IN"), (Gain::Output, "key_out", "OUT")];
@@ -765,8 +794,17 @@ fn level_rings(ui: &mut egui::Ui, right: f32, cy: f32, levels: &[Level; 2], acti
     for (((g, salt, label), level), w) in keys.into_iter().zip(levels).zip(LEVEL_CELL_W) {
         let cell = Rect::from_min_size(Pos2::new(x, cy - LEVEL_CELL_H / 2.0), Vec2::new(w, LEVEL_CELL_H));
         let resp = ui.interact(cell, ui.id().with(salt), Sense::click_and_drag());
+        let key = typing_key(ui, salt);
         let mut edits = Vec::new();
-        gain::interact(ui, &resp, g, level.normalized, level.default, &mut edits);
+        if !typed::is_open(ui.ctx(), key) {
+            gain::interact(ui, &resp, g, level.normalized, level.default, &mut edits);
+        }
+        let double_clicked = resp.double_clicked() && !ui.input(|i| i.modifiers.alt);
+        let open = double_clicked.then(|| db_text((gain::db_of(level.normalized) * 10.0).round() as i32));
+        let read = |t: &str| typed::read(t, -120, 120, &db_text);
+        if let Some(tenths) = typed::entry(ui, key, open, cell, &read) {
+            gain::set_gesture(ui, resp.id, g, gain::normalized_of(tenths as f32 / 10.0), &mut edits);
+        }
         actions.extend(edits.into_iter().map(NativeAction::Gain));
 
         let hot = resp.hovered() || resp.dragged();
@@ -787,7 +825,7 @@ fn level_rings(ui: &mut egui::Ui, right: f32, cy: f32, levels: &[Level; 2], acti
         let tip = ring_point(centre, LEVEL_RING_R - 1.0, gain::degrees(shown));
         painter.line_segment([centre, tip], Stroke::new(1.0_f32, theme::INK));
 
-        resp.on_hover_text(format!("{label} {} · drag or scroll, double-click for 0 dB", level.text));
+        resp.on_hover_text(format!("{label} {} · drag or scroll, double-click to type, Alt-click for 0 dB", level.text));
         x += w + LEVEL_CELL_GAP;
     }
 }
@@ -822,9 +860,39 @@ fn ring_arc(centre: Pos2, r: f32, from: f32, to: f32) -> Vec<Pos2> {
     (0..=STEPS).map(|i| ring_point(centre, r, from + (to - from) * f32::from(i) / f32::from(STEPS))).collect()
 }
 
-/// Tiny stepper for the status line: `CAPTION ‹ value ›`. A chevron click or a scroll step returns
-/// `-1` or `1`; `0` means no change. Also returns the x where the item ends.
-fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, caption: &str, value: &str, accent: bool) -> (i32, f32) {
+/// One `CAPTION ‹ value ›` stepper as drawn this frame. `step` is what a chevron click or a scroll
+/// asked for (`-1`, `0` or `1`), and `end` is where the item ends. `value` is the value's own area,
+/// which senses the double-click that opens the typed-value field and the Alt-click that resets.
+pub(crate) struct Stepper {
+    pub step: i32,
+    pub end: f32,
+    pub value: Rect,
+    pub double_clicked: bool,
+    pub alt_clicked: bool,
+}
+
+/// The key of the typed-value field of the control `id`, the same for every frame of it.
+pub(crate) fn typing_key(ui: &egui::Ui, id: &str) -> egui::Id {
+    ui.id().with((id, "typed"))
+}
+
+/// A level in tenths of a BPM as the tempo shows it: `120.0`.
+pub(crate) fn tenths_text(x10: i32) -> String {
+    format!("{:.1}", x10 as f32 / 10.0)
+}
+
+/// Runs the typed-value field of the stepper `id` over its value. It opens on the double-click frame
+/// showing `shown`, and returns the value Enter read.
+pub(crate) fn stepper_entry(ui: &mut egui::Ui, id: &str, s: &Stepper, shown: &str, range: (i32, i32), label: &dyn Fn(i32) -> String) -> Option<i32> {
+    let key = typing_key(ui, id);
+    let open = s.double_clicked.then(|| shown.to_owned());
+    let read = |t: &str| typed::read(t, range.0, range.1, label);
+    typed::entry(ui, key, open, s.value, &read)
+}
+
+/// Tiny stepper for the status line and the VC-2 card: `CAPTION ‹ value ›`. A chevron click or a
+/// scroll step is reported as `-1` or `1`. Nothing steps while the value's field is open.
+pub(crate) fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, caption: &str, value: &str, accent: bool) -> Stepper {
     let painter = ui.painter().clone();
     let cy = rect.center().y;
     let cap_w = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, caption, 7.5, 1.0, theme::INK_SEC);
@@ -833,26 +901,34 @@ fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, caption: &str, 
     let dec_r = Rect::from_min_size(Pos2::new(x + cap_w + 6.0, rect.top()), Vec2::new(9.0, rect.height()));
     let val_x = dec_r.right() + 3.0;
     let inc_r = Rect::from_min_size(Pos2::new(val_x + val_w + 3.0, rect.top()), Vec2::new(9.0, rect.height()));
+    let value_r = kit::numeral_rect(&painter, Pos2::new(val_x, cy), Align2::LEFT_CENTER, value, 9.5);
     let dec = ui.interact(dec_r, ui.id().with((id, "dec")), Sense::click());
     let inc = ui.interact(inc_r, ui.id().with((id, "inc")), Sense::click());
     let area = ui.interact(Rect::from_min_max(dec_r.min, inc_r.max), ui.id().with((id, "area")), Sense::hover());
+    let value_resp = ui.interact(value_r, ui.id().with((id, "value")), Sense::click());
+    let alt_clicked = typed::alt_clicked(ui, &value_resp);
+    let double_clicked = value_resp.double_clicked() && !alt_clicked;
+    let open = typed::is_open(ui.ctx(), typing_key(ui, id));
 
     kit::draw_chevron(&painter, dec_r.center(), 3.5, -1, if dec.hovered() { theme::INK } else { theme::INK_SEC });
     kit::draw_chevron(&painter, inc_r.center(), 3.5, 1, if inc.hovered() { theme::INK } else { theme::INK_SEC });
-    painter.text(
-        Pos2::new(val_x, cy),
-        Align2::LEFT_CENTER,
-        value,
-        font,
-        if accent { theme::ACCENT } else { theme::INK },
-    );
+    if !open {
+        painter.text(
+            Pos2::new(val_x, cy),
+            Align2::LEFT_CENTER,
+            value,
+            font,
+            if accent { theme::ACCENT } else { theme::INK },
+        );
+    }
 
+    // While the field is open it takes the value: no chevron click or wheel step until it closes.
     let mut step = 0;
-    if dec.clicked() {
+    if !open && dec.clicked() {
         step = -1;
-    } else if inc.clicked() {
+    } else if !open && inc.clicked() {
         step = 1;
-    } else if area.hovered() {
+    } else if !open && area.hovered() {
         let scroll = ui.input_mut(|i| {
             let s = i.smooth_scroll_delta.y;
             if s.abs() > 0.01 {
@@ -864,7 +940,7 @@ fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, caption: &str, 
             step = if scroll > 0.0 { 1 } else { -1 };
         }
     }
-    (step, inc_r.right())
+    Stepper { step, end: inc_r.right(), value: value_r, double_clicked, alt_clicked }
 }
 
 /// Set the tempo (`20.0..250.0` BPM, stored ×10) and emit it when it changed.
@@ -891,6 +967,8 @@ fn draw_nav(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, setup: boo
 pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
+    use nih_plug_egui::egui::{Event, Modifiers};
+    use crate::native_ui::typed::{self, harness::{Screen, click, enter, text}};
     use vxt_engine::synth_state::{MATRIX_SLOTS, MatrixSlot, PatchEntry, WaveEntry};
 
     pub(crate) fn sample_state() -> (NativeUiState, SynthCatalog) {
@@ -1560,5 +1638,132 @@ pub(crate) mod tests {
         assert!(matches!(nav_click(2, true), (Some(2), Some(NativeAction::SetSetup(false)))));
         assert!(matches!(nav_click(2, false), (Some(2), None)));
         assert!(matches!(nav_click(SETUP_ITEM, false), (None, Some(NativeAction::SetSetup(true)))));
+    }
+
+    /// One frame of the status line on `s`: the actions it sent, and the id of the frame's root `Ui`
+    /// (the widgets' ids hang off it).
+    fn status_frame(s: &mut Screen, st: &mut NativeUiState, events: Vec<Event>, modifiers: Modifiers) -> (Vec<NativeAction>, egui::Id) {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, STATUS_H));
+        let (mut actions, mut root) = (Vec::new(), None);
+        s.frame(events, modifiers, |ui| {
+            root = Some(ui.id());
+            draw_status_line(ui, rect, st, &mut actions);
+        });
+        (actions, root.expect("the frame drew the status line"))
+    }
+
+    /// One frame of the `IN` and `OUT` rings on `s`, at the status line's right end.
+    fn level_frame(s: &mut Screen, levels: &[Level; 2], events: Vec<Event>, modifiers: Modifiers) -> (Vec<NativeAction>, egui::Id) {
+        let (mut actions, mut root) = (Vec::new(), None);
+        s.frame(events, modifiers, |ui| {
+            root = Some(ui.id());
+            level_rings(ui, 600.0, STATUS_H / 2.0, levels, &mut actions);
+        });
+        (actions, root.expect("the frame drew the rings"))
+    }
+
+    /// The centre of the widget `id`, as the last frame laid it out.
+    fn centre(s: &Screen, id: egui::Id) -> Pos2 {
+        s.ctx.read_response(id).expect("the widget was laid out").rect.center()
+    }
+
+    /// A status line drawn once with nothing sent, so its widgets have places to click.
+    fn laid_out(s: &mut Screen, st: &mut NativeUiState) -> egui::Id {
+        status_frame(s, st, vec![], Modifiers::NONE).1
+    }
+
+    /// Two clicks at `at`, the second a double-click; returns what the second frame sent.
+    fn double_click_status(s: &mut Screen, st: &mut NativeUiState, at: Pos2) -> Vec<NativeAction> {
+        status_frame(s, st, click(at, Modifiers::NONE), Modifiers::NONE);
+        status_frame(s, st, click(at, Modifiers::NONE), Modifiers::NONE).0
+    }
+
+    /// Types `typed` into the open field and presses Enter; returns what the Enter frame sent.
+    fn type_and_enter(s: &mut Screen, st: &mut NativeUiState, typed: &str) -> Vec<NativeAction> {
+        status_frame(s, st, vec![text(typed)], Modifiers::NONE);
+        status_frame(s, st, vec![enter()], Modifiers::NONE).0
+    }
+
+    fn gain_edits(actions: &[NativeAction]) -> Vec<GainEdit> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                NativeAction::Gain(e) => Some(*e),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn level(normalized: f32) -> Level {
+        Level { normalized, default: 0.5, text: String::new() }
+    }
+
+    #[test]
+    fn typing_bpm_sets_the_tempo() {
+        let mut st = NativeUiState::default();
+        st.local.tempo_x10 = 1200;
+        let mut s = Screen::new();
+        let root = laid_out(&mut s, &mut st);
+        let at = centre(&s, root.with("status_tempo"));
+        let opened = double_click_status(&mut s, &mut st, at);
+        assert!(opened.is_empty(), "the double-click sends nothing: {opened:?}");
+        assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("120.0"), "the field opens on the value as shown");
+        let sent = type_and_enter(&mut s, &mut st, "128.5");
+        assert_eq!(st.local.tempo_x10, 1285);
+        assert!(!sent.is_empty(), "the typed tempo is sent");
+    }
+
+    #[test]
+    fn alt_click_resets_bpm_to_120() {
+        let mut st = NativeUiState::default();
+        st.local.tempo_x10 = 1500;
+        let mut s = Screen::new();
+        let root = laid_out(&mut s, &mut st);
+        let at = centre(&s, root.with("status_tempo"));
+        let (sent, _) = status_frame(&mut s, &mut st, click(at, Modifiers::ALT), Modifiers::ALT);
+        assert_eq!(st.local.tempo_x10, 1200);
+        assert!(sent.iter().any(|a| matches!(a, NativeAction::MidiRaw(_))), "the reset is sent: {sent:?}");
+    }
+
+    #[test]
+    fn typing_a_zone_selects_it() {
+        let mut st = NativeUiState::default();
+        let mut s = Screen::new();
+        let root = laid_out(&mut s, &mut st);
+        let at = centre(&s, root.with(("status_zone", "value")));
+        let opened = double_click_status(&mut s, &mut st, at);
+        assert!(opened.is_empty(), "the double-click selects nothing yet: {opened:?}");
+        type_and_enter(&mut s, &mut st, "3");
+        assert_eq!(st.active_zone, 2);
+    }
+
+    #[test]
+    fn typing_an_output_level_sends_one_gesture() {
+        let mut s = Screen::new();
+        let levels = [level(0.5), level(0.5)];
+        let root = level_frame(&mut s, &levels, vec![], Modifiers::NONE).1;
+        let at = centre(&s, root.with("key_out"));
+        level_frame(&mut s, &levels, click(at, Modifiers::NONE), Modifiers::NONE);
+        let (opened, _) = level_frame(&mut s, &levels, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(opened.is_empty(), "the double-click sends nothing: {opened:?}");
+        assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("0.0"), "the field opens on 0.0");
+        level_frame(&mut s, &levels, vec![text("-3.5")], Modifiers::NONE);
+        let (sent, _) = level_frame(&mut s, &levels, vec![enter()], Modifiers::NONE);
+        let edits = gain_edits(&sent);
+        assert_eq!(edits.len(), 3, "one gesture: {edits:?}");
+        assert_eq!(edits[0], GainEdit::Begin(Gain::Output));
+        assert_eq!(edits[2], GainEdit::End(Gain::Output));
+        let GainEdit::Set(Gain::Output, v) = edits[1] else { panic!("the level is set: {edits:?}") };
+        assert!((v - 8.5 / 24.0).abs() < 1e-4, "-3.5 dB is {v} normalized");
+    }
+
+    #[test]
+    fn alt_click_resets_the_output_level() {
+        let mut s = Screen::new();
+        let levels = [level(0.5), level(0.8)];
+        let root = level_frame(&mut s, &levels, vec![], Modifiers::NONE).1;
+        let at = centre(&s, root.with("key_out"));
+        let (sent, _) = level_frame(&mut s, &levels, click(at, Modifiers::ALT), Modifiers::ALT);
+        assert_eq!(gain_edits(&sent), vec![GainEdit::Begin(Gain::Output), GainEdit::Set(Gain::Output, 0.5), GainEdit::End(Gain::Output)]);
     }
 }
