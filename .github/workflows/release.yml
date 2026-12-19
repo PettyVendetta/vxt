@@ -91,6 +91,10 @@ jobs:
       - name: Test engine
         run: cargo test -p vxt-engine --lib
 
+      # Debug build, so Cranelift's builder assertions run. Release tests skip them.
+      - name: Test JIT
+        run: cargo test -p sh4-jit --lib
+
       # The JIT code cache's tests: its file format, its writer and the saved code. The filters select
       # these modules only, not the whole sh4-jit suite.
       - name: Test JIT code cache
