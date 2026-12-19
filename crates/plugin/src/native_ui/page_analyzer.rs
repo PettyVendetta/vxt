@@ -157,6 +157,9 @@ pub(crate) fn draw(ui: &mut egui::Ui, rect: Rect, analyzer: &mut Analyzer, page:
 
 /// The sample rate as the page's rate label: `44.1K`, `48K`, `192K`.
 pub(crate) fn rate_label(rate: f32) -> String {
+    if rate <= 0.0 {
+        return "\u{2014}".to_owned();
+    }
     let khz = rate / 1000.0;
     if (khz - khz.round()).abs() < 0.05 {
         format!("{khz:.0}K")
@@ -307,9 +310,7 @@ fn option(
     on: bool,
 ) -> bool {
     let resp = ui.interact(hit, ui.id().with(key), Sense::click());
-    let color = if on {
-        theme::INK
-    } else if resp.hovered() {
+    let color = if on || resp.hovered() {
         theme::INK
     } else {
         theme::INK_SEC
@@ -433,10 +434,16 @@ fn fft_curve(painter: &Painter, area: Rect, view: &View) {
         } else {
             format!("{hz:.0} HZ")
         };
+        // The label sits just right of the line, or left of it near the box's right edge.
+        let (anchor, label_x) = if x < area.right() - 70.0 {
+            (Align2::LEFT_CENTER, x + 6.0)
+        } else {
+            (Align2::RIGHT_CENTER, x - 6.0)
+        };
         let _ = kit::spaced_label(
             painter,
-            Pos2::new(x, area.top() - 7.0),
-            Align2::CENTER_CENTER,
+            Pos2::new(label_x, area.top() - 7.0),
+            anchor,
             &label,
             7.5,
             1.0,
@@ -444,7 +451,7 @@ fn fft_curve(painter: &Painter, area: Rect, view: &View) {
         );
         let dashes = Shape::dashed_line(
             &[Pos2::new(x, area.top()), Pos2::new(x, area.bottom())],
-            Stroke::new(1.0_f32, theme::ACCENT),
+            Stroke::new(1.0_f32, theme::INK_MUTED),
             3.0,
             3.0,
         );
@@ -456,11 +463,16 @@ fn fft_curve(painter: &Painter, area: Rect, view: &View) {
 fn thirds_bars(painter: &Painter, area: Rect, view: &View) {
     spectrum_frame(painter, area);
     let half_step = 2f32.powf(1.0 / 6.0);
-    for ((&centre, &db), &hold) in CENTRES
+    for (((&centre, &db), &hold), &active) in CENTRES
         .iter()
         .zip(view.bands.iter())
         .zip(view.band_hold.iter())
+        .zip(view.band_active.iter())
     {
+        // A band past the rate's usable range is drawn absent: no bar and no hold tick.
+        if !active {
+            continue;
+        }
         let left = freq_x(area, centre / half_step) + 0.75;
         let right = freq_x(area, centre * half_step) - 0.75;
         let top = spec_y(area, db);
@@ -559,7 +571,12 @@ fn meters(painter: &Painter, rect: Rect, view: &View) {
             theme::INK
         };
         painter.circle_filled(at(rect, meter_x(meter.peak_db), y), 2.6, peak_color);
-        let value = format!("{:.1} DB", meter.rms_db);
+        // At the floor the readout is "-INF DB", which keeps clear of the track's end.
+        let value = if meter.rms_db <= -119.5 {
+            "-INF DB".to_owned()
+        } else {
+            format!("{:.1} DB", meter.rms_db)
+        };
         let _ = kit::spaced_label(
             painter,
             at(rect, WIDTH, y),
@@ -762,6 +779,14 @@ mod tests {
 
     fn click_centre(rect: Rect) -> Pos2 {
         rect.center()
+    }
+
+    /// The sample rate reads as a dash until a rate is set, and as kilohertz after.
+    #[test]
+    fn the_rate_label_reads_a_dash_when_idle() {
+        assert_eq!(rate_label(0.0), "\u{2014}");
+        assert_eq!(rate_label(48_000.0), "48K");
+        assert_eq!(rate_label(44_100.0), "44.1K");
     }
 
     #[test]
