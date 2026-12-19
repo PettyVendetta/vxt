@@ -1,7 +1,7 @@
 //! Executable-memory arena for the hand-written backend.
 //!
 //! Write protection differs per OS. arm64 macOS uses one `MAP_JIT` mapping whose write access is
-//! toggled per thread (`W^X` per thread). x86_64 macOS uses a plain RWX `MAP_JIT` mapping. Linux and
+//! toggled per thread (write xor execute, per thread). x86_64 macOS uses a plain RWX `MAP_JIT` mapping. Linux and
 //! Windows map the same pages twice, a writable view and an executable view. In every case
 //! publishing a block never changes the protection of memory other threads are running. One
 //! thread owns the arena at a time; every thread can run what it published.
