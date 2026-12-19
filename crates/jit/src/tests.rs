@@ -109,9 +109,9 @@ impl Bus for TestBus {
 }
 
 /// The host of a block run on the test bus. Device advancement is recorded, not simulated.
-struct TestHost {
-    bus: TestBus,
-    advances: Vec<(u64, u64)>,
+pub(crate) struct TestHost {
+    pub(crate) bus: TestBus,
+    pub(crate) advances: Vec<(u64, u64)>,
 }
 
 impl JitHost for TestHost {

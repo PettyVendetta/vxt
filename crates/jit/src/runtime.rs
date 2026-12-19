@@ -312,6 +312,12 @@ pub struct BlockCtx {
     /// PC is a loop head the dispatcher must see, so chains and native loops into it leave the run.
     /// Hashed: a shared bit only costs an extra return to the dispatcher.
     pub stops: *const u8,
+    /// The first fragment of the run for the hand-written backend (the entry stub calls it), or
+    /// zero for Cranelift blocks.
+    pub entry: usize,
+    /// The address of [`jit_step`], which the hand-written backend's code calls through this field
+    /// so that it holds no absolute addresses.
+    pub helper: usize,
 }
 
 /// Entries of [`BlockCtx::ram_map`]: one per 16 MiB of the 32-bit address space (`addr >> 24`).
@@ -640,7 +646,8 @@ pub unsafe extern "C" fn jit_step(ctx: *mut BlockCtx, pc: u32) -> u32 {
 /// compiled blocks reachable through `links` while `chain` allows.
 ///
 /// `ram_map` is the RAM map of the bus `host` runs on (see [`ram_map`]); the caller keeps it valid
-/// for the call.
+/// for the call. `entry` is the first fragment when `func` is the hand-written backend's entry stub,
+/// zero otherwise.
 #[allow(clippy::too_many_arguments, reason = "the run's function, state, host, budgets and the tables it reads")]
 pub fn execute<H: JitHost>(
     func: BlockFn,
@@ -654,6 +661,7 @@ pub fn execute<H: JitHost>(
     write_map: *const [u64; WRITE_MAP_LEN],
     stops: *const u8,
     hw_dn_scoped: bool,
+    entry: usize,
 ) -> RunOutcome {
     let cpu_ptr = std::ptr::from_mut(cpu);
     let code_bits = host.bus().code_page_bits().as_ptr();
@@ -672,6 +680,8 @@ pub fn execute<H: JitHost>(
         write_map,
         code_bits,
         stops,
+        entry,
+        helper: jit_step as *const () as usize,
     };
     let dn = cpu.fpscr & sh4::cpu::fpscr::DN != 0;
     let _dn_guard = if hw_dn_scoped { None } else { Some(HwDnGuard::enter(dn)) };

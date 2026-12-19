@@ -1,0 +1,213 @@
+//! The emitter interface the hand-written backend's lowering is written against, implemented once
+//! per host architecture (`a64.rs`, `x64.rs`).
+//!
+//! Operands are 32-bit guest values ([`V`]): a guest register wherever its home is, a scratch
+//! register, or a constant. The run counters are 64-bit and are named with [`V64`]. Every method
+//! accepts every operand combination unless its documentation says otherwise; a combination the
+//! host cannot encode directly borrows a scratch register through the stack and gives it back, so
+//! no operand that the method does not write ever changes. Operations the emitter cannot encode
+//! (an unknown scratch index, a constant destination) make [`Emit::finish`] fail.
+
+use std::mem::offset_of;
+
+use super::regmap::Gr;
+use crate::runtime::BlockCtx;
+
+/// A dynamic label of the emitted code.
+pub(crate) type Label = dynasmrt::DynamicLabel;
+
+/// A 32-bit operand: a guest register, scratch register `S(0..=3)` (`S(0)` also holds the helper's
+/// result) or a constant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum V {
+    G(Gr),
+    S(u8),
+    Imm(u32),
+}
+
+/// A 64-bit operand for compares: a run counter, a scratch register or a zero-extended constant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum V64 {
+    Cycles,
+    Steps,
+    S(u8),
+    Imm(u32),
+}
+
+/// A two-operand integer operation on 32-bit values. Shift counts are taken modulo 32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Alu {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Sar,
+}
+
+impl Alu {
+    #[cfg(test)]
+    pub(crate) const ALL: [Alu; 8] = [Alu::Add, Alu::Sub, Alu::And, Alu::Or, Alu::Xor, Alu::Shl, Alu::Shr, Alu::Sar];
+
+    /// The result of `a op b`.
+    pub(crate) fn eval(self, a: u32, b: u32) -> u32 {
+        match self {
+            Alu::Add => a.wrapping_add(b),
+            Alu::Sub => a.wrapping_sub(b),
+            Alu::And => a & b,
+            Alu::Or => a | b,
+            Alu::Xor => a ^ b,
+            Alu::Shl => a << (b & 31),
+            Alu::Shr => a >> (b & 31),
+            Alu::Sar => ((a as i32) >> (b & 31)) as u32,
+        }
+    }
+
+    /// Whether `a op b == b op a`.
+    pub(crate) fn commutes(self) -> bool {
+        matches!(self, Alu::Add | Alu::And | Alu::Or | Alu::Xor)
+    }
+}
+
+/// A comparison of `a` with `b`, unsigned (`U*`) or signed (`S*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cond {
+    Eq,
+    Ne,
+    Ult,
+    Ule,
+    Ugt,
+    Uge,
+    Slt,
+    Sle,
+    Sgt,
+    Sge,
+}
+
+impl Cond {
+    #[cfg(test)]
+    pub(crate) const ALL: [Cond; 10] =
+        [Cond::Eq, Cond::Ne, Cond::Ult, Cond::Ule, Cond::Ugt, Cond::Uge, Cond::Slt, Cond::Sle, Cond::Sgt, Cond::Sge];
+
+    /// The condition with its operands exchanged: `a c b == b c.swap() a`.
+    pub(crate) fn swap(self) -> Cond {
+        match self {
+            Cond::Eq => Cond::Eq,
+            Cond::Ne => Cond::Ne,
+            Cond::Ult => Cond::Ugt,
+            Cond::Ule => Cond::Uge,
+            Cond::Ugt => Cond::Ult,
+            Cond::Uge => Cond::Ule,
+            Cond::Slt => Cond::Sgt,
+            Cond::Sle => Cond::Sge,
+            Cond::Sgt => Cond::Slt,
+            Cond::Sge => Cond::Sle,
+        }
+    }
+
+    /// Whether `a c b` holds for 32-bit operands.
+    pub(crate) fn eval(self, a: u32, b: u32) -> bool {
+        self.eval64(u64::from(a), u64::from(b), a as i32 as i64, b as i32 as i64)
+    }
+
+    /// Whether `a c b` holds for 64-bit operands given unsigned (`a`, `b`) and signed (`sa`, `sb`).
+    pub(crate) fn eval64(self, a: u64, b: u64, sa: i64, sb: i64) -> bool {
+        match self {
+            Cond::Eq => a == b,
+            Cond::Ne => a != b,
+            Cond::Ult => a < b,
+            Cond::Ule => a <= b,
+            Cond::Ugt => a > b,
+            Cond::Uge => a >= b,
+            Cond::Slt => sa < sb,
+            Cond::Sle => sa <= sb,
+            Cond::Sgt => sa > sb,
+            Cond::Sge => sa >= sb,
+        }
+    }
+}
+
+/// Offsets of the `BlockCtx` fields the stubs and helper calls use.
+pub(crate) const CTX_CPU: i32 = offset_of!(BlockCtx, cpu) as i32;
+pub(crate) const CTX_RAM_MAP: i32 = offset_of!(BlockCtx, ram_map) as i32;
+pub(crate) const CTX_CYCLES: i32 = offset_of!(BlockCtx, cycles) as i32;
+pub(crate) const CTX_STEPS: i32 = offset_of!(BlockCtx, steps) as i32;
+pub(crate) const CTX_ENTRY: i32 = offset_of!(BlockCtx, entry) as i32;
+pub(crate) const CTX_HELPER: i32 = offset_of!(BlockCtx, helper) as i32;
+
+/// Code generation for one fragment. Fragments run between the entry stub's call and their `leave`;
+/// see `regmap` for where every register lives and `stubs` for the calling convention.
+pub(crate) trait Emit {
+    /// A new, unbound label.
+    fn label(&mut self) -> Label;
+    /// Bind `l` to the current position.
+    fn bind(&mut self, l: Label);
+    /// Jump to `l`.
+    fn jump(&mut self, l: Label);
+    /// Jump to `l` if `a c b` (32-bit).
+    fn branch(&mut self, c: Cond, a: V, b: V, l: Label);
+    /// Jump to `l` if `a c b` (64-bit).
+    fn branch64(&mut self, c: Cond, a: V64, b: V64, l: Label);
+    /// `dst = src`.
+    fn mov(&mut self, dst: V, src: V);
+    /// `dst = a op b`.
+    fn alu(&mut self, op: Alu, dst: V, a: V, b: V);
+    /// `dst = (a c b) as u32`.
+    fn set_cond(&mut self, c: Cond, dst: V, a: V, b: V);
+    /// `dst = *(ctx + off) as u32`.
+    fn load_ctx(&mut self, dst: V, off: i32);
+    /// `*(ctx + off) as u32 = src`.
+    fn store_ctx(&mut self, off: i32, src: V);
+    /// 64-bit load of a `BlockCtx` field into scratch register `dst`.
+    fn load_ctx64(&mut self, dst: V, off: i32);
+    /// 64-bit store of scratch register (or zero-extended constant) `src` into a `BlockCtx` field.
+    fn store_ctx64(&mut self, off: i32, src: V);
+    /// `dst = *(cpu + off) as u32`.
+    fn load_cpu(&mut self, dst: V, off: i32);
+    /// `*(cpu + off) as u32 = src`.
+    fn store_cpu(&mut self, off: i32, src: V);
+    /// `*(cpu + off) as u8 = src as u8`.
+    fn store_cpu8(&mut self, off: i32, src: V);
+    /// Set the FR bank the block runs in (the key's `FPSCR.FR`): it places FR registers whose home
+    /// is in `Cpu`. FRCHG inside a block changes it.
+    fn set_fr_bank(&mut self, bank: u8);
+    /// `dst = bits of FRn` (visible bank).
+    fn fr_bits(&mut self, dst: V, n: u8);
+    /// `FRn = bits of src` (visible bank).
+    fn set_fr_bits(&mut self, n: u8, src: V);
+    /// Add `n` to the run's cycle counter.
+    fn add_cycles(&mut self, n: u32);
+    /// Add `n` to the run's step counter.
+    fn add_steps(&mut self, n: u32);
+    /// The run's cycle counter, as a compare operand.
+    fn cycles(&self) -> V64 {
+        V64::Cycles
+    }
+    /// The run's step counter, as a compare operand.
+    fn steps(&self) -> V64 {
+        V64::Steps
+    }
+    /// Run the step at `pc` on the interpreter: store every pinned guest register (T into `sr`, the
+    /// FR registers into the bank `cpu.fpscr` selects) and the run counters into `ctx.cycles` /
+    /// `ctx.steps`, call `ctx.helper(ctx, pc)`, then reload all of them (FR from the bank
+    /// `cpu.fpscr` selects after the step). The packed result `(cycles << 1) | exit` is left in
+    /// `S(0)`; the other scratch registers are clobbered.
+    fn call_helper(&mut self, pc: u32);
+    /// Leave the run: return to the entry stub, which stores the pinned state.
+    fn leave(&mut self);
+    /// Jump to the fragment whose address is in scratch register `target` (64-bit).
+    fn jump_to(&mut self, target: V);
+    /// The fragment's bytes (position-independent), or what went wrong.
+    fn finish(self) -> Result<Vec<u8>, String>
+    where
+        Self: Sized;
+}
+
+/// The emitter of the host architecture.
+#[cfg(target_arch = "aarch64")]
+pub(crate) type HostEmitter = super::a64::A64;
+/// The emitter of the host architecture.
+#[cfg(target_arch = "x86_64")]
+pub(crate) type HostEmitter = super::x64::X64;

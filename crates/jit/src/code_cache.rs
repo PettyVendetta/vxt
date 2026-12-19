@@ -134,8 +134,8 @@ pub fn layout_fingerprint() -> Vec<u8> {
 
 /// Every offset the code generator reads or writes directly, by name: `Cpu.*` for `sh4::Cpu` fields,
 /// `jit_layout::*` for the constants of `sh4::cpu::jit_layout`, and `BlockCtx.*` and `Link.*` for the
-/// runtime's structs. Codegen (`codegen.rs`, `inline.rs`, `regcache.rs`) takes its offsets from these
-/// same `offset_of!` expressions. A new offset there must be added here: the test
+/// runtime's structs. Codegen (`codegen.rs`, `inline.rs`, `regcache.rs` and the `hand/` sources) takes
+/// its offsets from these same `offset_of!` expressions. A new offset there must be added here: the test
 /// `layout_offsets_cover_codegen` fails until it is.
 fn layout_offsets() -> Vec<(&'static str, usize)> {
     use std::mem::offset_of;
@@ -175,6 +175,8 @@ fn layout_offsets() -> Vec<(&'static str, usize)> {
         ("BlockCtx.stops", offset_of!(BlockCtx, stops)),
         ("BlockCtx.links", offset_of!(BlockCtx, links)),
         ("BlockCtx.link_hits", offset_of!(BlockCtx, link_hits)),
+        ("BlockCtx.entry", offset_of!(BlockCtx, entry)),
+        ("BlockCtx.helper", offset_of!(BlockCtx, helper)),
         ("Link.pc", offset_of!(Link, pc)),
         ("Link.key_steps", offset_of!(Link, key_steps)),
         ("Link.func", offset_of!(Link, func)),
@@ -1360,7 +1362,18 @@ mod tests {
 
     #[test]
     fn layout_offsets_cover_codegen() {
-        let sources = [include_str!("codegen.rs"), include_str!("inline.rs"), include_str!("regcache.rs")];
+        let sources = [
+            include_str!("codegen.rs"),
+            include_str!("inline.rs"),
+            include_str!("regcache.rs"),
+            include_str!("hand/mod.rs"),
+            include_str!("hand/arena.rs"),
+            include_str!("hand/regmap.rs"),
+            include_str!("hand/emit.rs"),
+            include_str!("hand/a64.rs"),
+            include_str!("hand/x64.rs"),
+            include_str!("hand/stubs.rs"),
+        ];
         let listed: HashSet<&str> = layout_offsets().iter().map(|(name, _)| *name).collect();
         let markers = [
             ("offset_of!(sh4::Cpu, ", "Cpu."),

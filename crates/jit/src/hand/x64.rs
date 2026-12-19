@@ -1,0 +1,736 @@
+//! The x86-64 emitter of the hand-written backend, and its entry stub. SSE2 only; System V on every
+//! OS (the `BlockFn` and `jit_step` convention).
+//!
+//! Most guest registers live in `Cpu` and are used as memory operands (see `regmap`). Where an
+//! instruction cannot take its operands as they are (two memory operands, a shift count that is not
+//! in `cl`), the emitter pushes rax (and rcx), works in them and pops them, so no value the caller
+//! holds is lost. Inside a fragment rsp is 16-byte aligned (the entry stub arranges it), so helper
+//! calls need no adjustment; `S(3)` is the frame slot at `[rsp + S3_SLOT]`.
+
+// dynasm! expands each dynamic operand into `let _dyn_reg: u8 = expr.into();` and similar
+// statements carrying our spans, which these lints flag; register code uses one-letter operand names.
+#![allow(
+    clippy::used_underscore_binding,
+    clippy::useless_conversion,
+    clippy::unnecessary_semicolon,
+    clippy::many_single_char_names,
+    reason = "dynasm! expansions and register-level operand names"
+)]
+
+use dynasmrt::x64::X64Relocation;
+use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
+
+use super::emit::{
+    Alu, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_RAM_MAP, CTX_STEPS, Cond, Emit, Label, V, V64,
+};
+use super::regmap::{CPU, CTX, CYCLES, FPSCR, FPSCR_FR_SHIFT, FR, Gr, Home, RAM_MAP, SCRATCH, SR, STEPS, fr_home, home};
+
+macro_rules! x64 {
+    ($ops:expr ; $($t:tt)*) => {
+        dynasm!($ops ; .arch x64 ; $($t)*)
+    };
+}
+
+/// `$mn r32, loc` for a register, memory or constant source.
+macro_rules! op_rl {
+    ($ops:expr, $mn:ident, $r:expr, $s:expr) => {
+        match $s {
+            Loc::R(x) => x64!($ops ; $mn Rd($r), Rd(x)),
+            Loc::M(b, o) => x64!($ops ; $mn Rd($r), DWORD [Rq(b) + o]),
+            Loc::I(v) => x64!($ops ; $mn Rd($r), v as i32),
+        }
+    };
+}
+
+/// `$mn dword [b + o], src` for a register or constant source.
+macro_rules! op_ml {
+    ($ops:expr, $mn:ident, $b:expr, $o:expr, $s:expr) => {
+        match $s {
+            Loc::R(x) => x64!($ops ; $mn DWORD [Rq($b) + $o], Rd(x)),
+            Loc::I(v) => x64!($ops ; $mn DWORD [Rq($b) + $o], v as i32),
+            Loc::M(..) => unreachable!("memory source of a memory destination"),
+        }
+    };
+}
+
+/// Emit a conditional instruction for each [`Cond`]: `$mac` gets the mnemonic suffix.
+macro_rules! by_cond {
+    ($c:expr, $mac:ident) => {
+        match $c {
+            Cond::Eq => $mac!(e),
+            Cond::Ne => $mac!(ne),
+            Cond::Ult => $mac!(b),
+            Cond::Ule => $mac!(be),
+            Cond::Ugt => $mac!(a),
+            Cond::Uge => $mac!(ae),
+            Cond::Slt => $mac!(l),
+            Cond::Sle => $mac!(le),
+            Cond::Sgt => $mac!(g),
+            Cond::Sge => $mac!(ge),
+        }
+    };
+}
+
+const RAX: u8 = 0;
+const RCX: u8 = 1;
+const RSP: u8 = 4;
+
+/// Offset of the `S(3)` slot from rsp inside a fragment: the entry stub's frame, above the return
+/// address the stub's call pushed.
+pub(crate) const S3_SLOT: i32 = 8;
+/// Bytes the entry stub reserves below its saved registers (the `S(3)` slot and a spare one). With
+/// the six pushes and the call's return address it leaves rsp 16-byte aligned inside fragments.
+const FRAME: i32 = 16;
+
+/// A resolved operand: a host register, a memory word `[base + disp]`, or a constant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Loc {
+    R(u8),
+    M(u8, i32),
+    I(u32),
+}
+
+impl Loc {
+    /// The operand after `pushed` bytes were pushed: rsp-relative slots move up.
+    fn shifted(self, pushed: i32) -> Loc {
+        match self {
+            Loc::M(RSP, d) => Loc::M(RSP, d + pushed),
+            l => l,
+        }
+    }
+}
+
+/// The x86-64 fragment emitter.
+pub(crate) struct X64 {
+    ops: VecAssembler<X64Relocation>,
+    fr_bank: u8,
+    err: Option<String>,
+}
+
+impl X64 {
+    pub(crate) fn new() -> Self {
+        Self { ops: VecAssembler::new(0), fr_bank: 0, err: None }
+    }
+
+    fn fail(&mut self, what: String) {
+        self.err.get_or_insert(what);
+    }
+
+    fn loc(&mut self, v: V) -> Loc {
+        match v {
+            V::G(g) => match home(g) {
+                Home::Host(r) => Loc::R(r),
+                Home::Cpu(off) => Loc::M(CPU, off),
+            },
+            V::S(3) => Loc::M(RSP, S3_SLOT),
+            V::S(n) => {
+                if let Some(&r) = SCRATCH.get(usize::from(n)) {
+                    Loc::R(r)
+                } else {
+                    self.fail(format!("no scratch register S({n})"));
+                    Loc::R(RAX)
+                }
+            }
+            V::Imm(x) => Loc::I(x),
+        }
+    }
+
+    /// A destination operand (not a constant).
+    fn dst(&mut self, v: V) -> Option<Loc> {
+        let l = self.loc(v);
+        if let Loc::I(_) = l {
+            self.fail(format!("constant destination {v:?}"));
+            return None;
+        }
+        Some(l)
+    }
+
+    /// A 64-bit scratch operand.
+    fn scratch64(&mut self, v: V) -> Option<Loc> {
+        if let V::S(_) = v {
+            self.dst(v)
+        } else {
+            self.fail(format!("64-bit operand {v:?} is not a scratch register"));
+            None
+        }
+    }
+
+    fn push(&mut self, r: u8) {
+        x64!(self.ops ; push Rq(r));
+    }
+
+    fn pop(&mut self, r: u8) {
+        x64!(self.ops ; pop Rq(r));
+    }
+
+    /// `r = s` (32-bit).
+    fn ld(&mut self, r: u8, s: Loc) {
+        match s {
+            Loc::R(x) if x == r => {}
+            Loc::R(x) => x64!(self.ops ; mov Rd(r), Rd(x)),
+            Loc::M(b, o) => x64!(self.ops ; mov Rd(r), DWORD [Rq(b) + o]),
+            Loc::I(v) => x64!(self.ops ; mov Rd(r), v as i32),
+        }
+    }
+
+    /// `d = r` (32-bit).
+    fn st(&mut self, d: Loc, r: u8) {
+        match d {
+            Loc::R(x) if x == r => {}
+            Loc::R(x) => x64!(self.ops ; mov Rd(x), Rd(r)),
+            Loc::M(b, o) => x64!(self.ops ; mov DWORD [Rq(b) + o], Rd(r)),
+            Loc::I(_) => self.fail("constant destination".to_owned()),
+        }
+    }
+
+    /// `d = s` (32-bit), any operands.
+    fn mov_loc(&mut self, d: Loc, s: Loc) {
+        match (d, s) {
+            (Loc::I(_), _) => self.fail("constant destination".to_owned()),
+            (Loc::R(r), s) => self.ld(r, s),
+            (d, Loc::R(r)) => self.st(d, r),
+            (Loc::M(b, o), Loc::I(v)) => x64!(self.ops ; mov DWORD [Rq(b) + o], v as i32),
+            (d, s) if d == s => {}
+            (d, s) => {
+                self.push(RAX);
+                self.ld(RAX, s.shifted(8));
+                self.st(d.shifted(8), RAX);
+                self.pop(RAX);
+            }
+        }
+    }
+
+    /// `r = s` (64-bit; a constant is zero-extended).
+    fn ld64(&mut self, r: u8, s: Loc) {
+        match s {
+            Loc::R(x) if x == r => {}
+            Loc::R(x) => x64!(self.ops ; mov Rq(r), Rq(x)),
+            Loc::M(b, o) => x64!(self.ops ; mov Rq(r), QWORD [Rq(b) + o]),
+            Loc::I(v) => x64!(self.ops ; mov Rd(r), v as i32),
+        }
+    }
+
+    /// `d = s` (64-bit), any operands.
+    fn mov_loc64(&mut self, d: Loc, s: Loc) {
+        match (d, s) {
+            (Loc::I(_), _) => self.fail("constant destination".to_owned()),
+            (Loc::R(r), s) => self.ld64(r, s),
+            (Loc::M(b, o), Loc::R(r)) => x64!(self.ops ; mov QWORD [Rq(b) + o], Rq(r)),
+            (Loc::M(b, o), Loc::I(v)) if i32::try_from(v).is_ok() => x64!(self.ops ; mov QWORD [Rq(b) + o], v as i32),
+            (d, s) if d == s => {}
+            (d, s) => {
+                self.push(RAX);
+                self.ld64(RAX, s.shifted(8));
+                self.mov_loc64(d.shifted(8), Loc::R(RAX));
+                self.pop(RAX);
+            }
+        }
+    }
+
+    /// `r = r op s` for the non-shift operations.
+    fn op_reg(&mut self, op: Alu, r: u8, s: Loc) {
+        match op {
+            Alu::Add => op_rl!(self.ops, add, r, s),
+            Alu::Sub => op_rl!(self.ops, sub, r, s),
+            Alu::And => op_rl!(self.ops, and, r, s),
+            Alu::Or => op_rl!(self.ops, or, r, s),
+            Alu::Xor => op_rl!(self.ops, xor, r, s),
+            Alu::Shl | Alu::Shr | Alu::Sar => self.fail("shift through op_reg".to_owned()),
+        }
+    }
+
+    /// `[b + o] = [b + o] op s` for the non-shift operations; `s` is a register or a constant.
+    fn op_mem(&mut self, op: Alu, b: u8, o: i32, s: Loc) {
+        match op {
+            Alu::Add => op_ml!(self.ops, add, b, o, s),
+            Alu::Sub => op_ml!(self.ops, sub, b, o, s),
+            Alu::And => op_ml!(self.ops, and, b, o, s),
+            Alu::Or => op_ml!(self.ops, or, b, o, s),
+            Alu::Xor => op_ml!(self.ops, xor, b, o, s),
+            Alu::Shl | Alu::Shr | Alu::Sar => self.fail("shift through op_mem".to_owned()),
+        }
+    }
+
+    /// `d = d shift n` with a constant count `1..=31`; `d` is a register or a memory word.
+    fn shift_imm(&mut self, op: Alu, d: Loc, n: i8) {
+        match (op, d) {
+            (Alu::Shl, Loc::R(r)) => x64!(self.ops ; shl Rd(r), n),
+            (Alu::Shr, Loc::R(r)) => x64!(self.ops ; shr Rd(r), n),
+            (Alu::Sar, Loc::R(r)) => x64!(self.ops ; sar Rd(r), n),
+            (Alu::Shl, Loc::M(b, o)) => x64!(self.ops ; shl DWORD [Rq(b) + o], n),
+            (Alu::Shr, Loc::M(b, o)) => x64!(self.ops ; shr DWORD [Rq(b) + o], n),
+            (Alu::Sar, Loc::M(b, o)) => x64!(self.ops ; sar DWORD [Rq(b) + o], n),
+            _ => self.fail(format!("shift_imm {op:?} {d:?}")),
+        }
+    }
+
+    /// `r = r shift cl`.
+    fn shift_cl(&mut self, op: Alu, r: u8) {
+        match op {
+            Alu::Shl => x64!(self.ops ; shl Rd(r), cl),
+            Alu::Shr => x64!(self.ops ; shr Rd(r), cl),
+            Alu::Sar => x64!(self.ops ; sar Rd(r), cl),
+            _ => self.op_reg(op, r, Loc::R(RCX)),
+        }
+    }
+
+    /// `d = a op b` for any operands: in eax/ecx, with both saved around it.
+    fn alu_generic(&mut self, op: Alu, d: Loc, a: Loc, b: Loc) {
+        self.push(RAX);
+        self.push(RCX);
+        let (d, a, b) = (d.shifted(16), a.shifted(16), b.shifted(16));
+        // rax and rcx still hold their values; read `b` first, then `a` (from the saved rcx if
+        // `a` is rcx).
+        self.ld(RCX, b);
+        match a {
+            Loc::R(RCX) => x64!(self.ops ; mov eax, DWORD [rsp]),
+            a => self.ld(RAX, a),
+        }
+        self.shift_cl(op, RAX);
+        // Write the result where the saved register will be popped from, if `d` is one of them.
+        match d {
+            Loc::R(RAX) => x64!(self.ops ; mov QWORD [rsp + 8], rax),
+            Loc::R(RCX) => x64!(self.ops ; mov QWORD [rsp], rax),
+            d => self.st(d, RAX),
+        }
+        self.pop(RCX);
+        self.pop(RAX);
+    }
+
+    fn shift(&mut self, op: Alu, d: Loc, a: Loc, b: Loc) {
+        match (d, b) {
+            (_, Loc::I(y)) if y.trailing_zeros() >= 5 => self.mov_loc(d, a),
+            (Loc::R(r), Loc::I(y)) => {
+                self.ld(r, a);
+                self.shift_imm(op, d, (y & 31) as i8);
+            }
+            (Loc::M(..), Loc::I(y)) if a == d => self.shift_imm(op, d, (y & 31) as i8),
+            (Loc::M(..), Loc::I(y)) => {
+                self.push(RAX);
+                self.ld(RAX, a.shifted(8));
+                self.shift_imm(op, Loc::R(RAX), (y & 31) as i8);
+                self.st(d.shifted(8), RAX);
+                self.pop(RAX);
+            }
+            (Loc::R(r), Loc::R(RCX)) if r != RCX => {
+                self.ld(r, a);
+                self.shift_cl(op, r);
+            }
+            _ => self.alu_generic(op, d, a, b),
+        }
+    }
+
+    /// Set the flags for `a ? b` (32-bit). Returns the condition to test, or the answer when both
+    /// operands are constants.
+    fn cmp(&mut self, c: Cond, a: V, b: V) -> Result<Cond, bool> {
+        let (a, b) = (self.loc(a), self.loc(b));
+        let (c, a, b) = match (a, b) {
+            (Loc::I(x), Loc::I(y)) => return Err(c.eval(x, y)),
+            (Loc::I(_), _) => (c.swap(), b, a),
+            _ => (c, a, b),
+        };
+        match (a, b) {
+            (Loc::R(r), s) => op_rl!(self.ops, cmp, r, s),
+            (Loc::M(mb, mo), s @ (Loc::R(_) | Loc::I(_))) => op_ml!(self.ops, cmp, mb, mo, s),
+            (a, b) => {
+                self.push(RAX);
+                self.ld(RAX, a.shifted(8));
+                op_rl!(self.ops, cmp, RAX, b.shifted(8));
+                self.pop(RAX);
+            }
+        }
+        Ok(c)
+    }
+
+    fn loc64(&mut self, v: V64) -> Loc {
+        match v {
+            V64::Cycles => Loc::R(CYCLES),
+            V64::Steps => Loc::R(STEPS),
+            V64::S(n) => self.scratch64(V::S(n)).unwrap_or(Loc::R(RAX)),
+            V64::Imm(x) => Loc::I(x),
+        }
+    }
+
+    /// `cmp a, b` (64-bit) for the forms that encode directly; false otherwise.
+    fn cmpq(&mut self, a: Loc, b: Loc) -> bool {
+        let small = |v: u32| i32::try_from(v).is_ok();
+        match (a, b) {
+            (Loc::R(r), Loc::R(x)) => x64!(self.ops ; cmp Rq(r), Rq(x)),
+            (Loc::R(r), Loc::M(mb, mo)) => x64!(self.ops ; cmp Rq(r), QWORD [Rq(mb) + mo]),
+            (Loc::M(mb, mo), Loc::R(x)) => x64!(self.ops ; cmp QWORD [Rq(mb) + mo], Rq(x)),
+            (Loc::R(r), Loc::I(v)) if small(v) => x64!(self.ops ; cmp Rq(r), v as i32),
+            (Loc::M(mb, mo), Loc::I(v)) if small(v) => x64!(self.ops ; cmp QWORD [Rq(mb) + mo], v as i32),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Set the flags for `a ? b` (64-bit), as [`X64::cmp`].
+    fn cmp64(&mut self, c: Cond, a: V64, b: V64) -> Result<Cond, bool> {
+        let (a, b) = (self.loc64(a), self.loc64(b));
+        let (c, a, b) = match (a, b) {
+            (Loc::I(x), Loc::I(y)) => {
+                return Err(c.eval64(u64::from(x), u64::from(y), i64::from(x), i64::from(y)));
+            }
+            (Loc::I(_), _) => (c.swap(), b, a),
+            _ => (c, a, b),
+        };
+        if !self.cmpq(a, b) {
+            // A constant above i32::MAX (sign-extended by cmp) or two memory operands.
+            let t = if a == Loc::R(RAX) { RCX } else { RAX };
+            self.push(t);
+            let (a, b) = (a.shifted(8), b.shifted(8));
+            if let Loc::I(v) = b {
+                x64!(self.ops ; mov Rd(t), v as i32);
+                self.cmpq(a, Loc::R(t));
+            } else {
+                self.ld64(t, a);
+                self.cmpq(Loc::R(t), b);
+            }
+            self.pop(t);
+        }
+        Ok(c)
+    }
+
+    fn branch_on(&mut self, c: Result<Cond, bool>, l: Label) {
+        match c {
+            Err(true) => self.jump(l),
+            Err(false) => {}
+            Ok(c) => {
+                macro_rules! j {
+                    (e) => { x64!(self.ops ; je =>l) };
+                    (ne) => { x64!(self.ops ; jne =>l) };
+                    (b) => { x64!(self.ops ; jb =>l) };
+                    (be) => { x64!(self.ops ; jbe =>l) };
+                    (a) => { x64!(self.ops ; ja =>l) };
+                    (ae) => { x64!(self.ops ; jae =>l) };
+                    (l) => { x64!(self.ops ; jl =>l) };
+                    (le) => { x64!(self.ops ; jle =>l) };
+                    (g) => { x64!(self.ops ; jg =>l) };
+                    (ge) => { x64!(self.ops ; jge =>l) };
+                }
+                by_cond!(c, j);
+            }
+        }
+    }
+
+    /// `setcc r8` for condition `c`.
+    fn setcc(&mut self, c: Cond, r: u8) {
+        macro_rules! set {
+            (e) => { x64!(self.ops ; sete Rb(r)) };
+            (ne) => { x64!(self.ops ; setne Rb(r)) };
+            (b) => { x64!(self.ops ; setb Rb(r)) };
+            (be) => { x64!(self.ops ; setbe Rb(r)) };
+            (a) => { x64!(self.ops ; seta Rb(r)) };
+            (ae) => { x64!(self.ops ; setae Rb(r)) };
+            (l) => { x64!(self.ops ; setl Rb(r)) };
+            (le) => { x64!(self.ops ; setle Rb(r)) };
+            (g) => { x64!(self.ops ; setg Rb(r)) };
+            (ge) => { x64!(self.ops ; setge Rb(r)) };
+        }
+        by_cond!(c, set);
+    }
+
+    /// Point `t` at the visible row of `Cpu::fr` (`cpu.fpscr` selects it now).
+    fn fr_row(&mut self, t: u8) {
+        x64!(self.ops
+            ; mov Rd(t), DWORD [Rq(CPU) + FPSCR]
+            ; shr Rd(t), FPSCR_FR_SHIFT as i8
+            ; and Rd(t), 1
+            ; shl Rd(t), 6
+            ; lea Rq(t), [Rq(CPU) + Rq(t) + FR]
+        );
+    }
+
+    /// Store every pinned guest register to `Cpu` (T into `sr`, FR into the row `cpu.fpscr` selects).
+    /// Uses `t` as a temporary.
+    fn store_guest(&mut self, t: u8) {
+        for g in Gr::ALL {
+            match (g, home(g)) {
+                (Gr::T, Home::Host(r)) => x64!(self.ops
+                    ; and DWORD [Rq(CPU) + SR], -2
+                    ; or DWORD [Rq(CPU) + SR], Rd(r)
+                ),
+                (_, Home::Host(r)) => x64!(self.ops ; mov DWORD [Rq(CPU) + g.cpu_off()], Rd(r)),
+                (_, Home::Cpu(_)) => {}
+            }
+        }
+        self.fr_row(t);
+        for n in 0..16u8 {
+            if let Home::Host(x) = fr_home(n) {
+                x64!(self.ops ; movss DWORD [Rq(t) + 4 * i32::from(n)], Rx(x));
+            }
+        }
+    }
+
+    /// Load every pinned guest register from `Cpu` (T from `sr`, FR from the row `cpu.fpscr`
+    /// selects). Uses `t` as a temporary.
+    fn load_guest(&mut self, t: u8) {
+        for g in Gr::ALL {
+            match (g, home(g)) {
+                (Gr::T, Home::Host(r)) => x64!(self.ops
+                    ; mov Rd(r), DWORD [Rq(CPU) + SR]
+                    ; and Rd(r), 1
+                ),
+                (_, Home::Host(r)) => x64!(self.ops ; mov Rd(r), DWORD [Rq(CPU) + g.cpu_off()]),
+                (_, Home::Cpu(_)) => {}
+            }
+        }
+        self.fr_row(t);
+        for n in 0..16u8 {
+            if let Home::Host(x) = fr_home(n) {
+                x64!(self.ops ; movss Rx(x), DWORD [Rq(t) + 4 * i32::from(n)]);
+            }
+        }
+    }
+
+    fn store_counters(&mut self) {
+        x64!(self.ops
+            ; mov QWORD [Rq(CTX) + CTX_CYCLES], Rq(CYCLES)
+            ; mov QWORD [Rq(CTX) + CTX_STEPS], Rq(STEPS)
+        );
+    }
+
+    fn load_counters(&mut self) {
+        x64!(self.ops
+            ; mov Rq(CYCLES), QWORD [Rq(CTX) + CTX_CYCLES]
+            ; mov Rq(STEPS), QWORD [Rq(CTX) + CTX_STEPS]
+        );
+    }
+
+    fn add_counter(&mut self, r: u8, n: u32) {
+        if i32::try_from(n).is_ok() {
+            x64!(self.ops ; add Rq(r), n as i32);
+        } else {
+            self.push(RAX);
+            x64!(self.ops ; mov eax, n as i32 ; add Rq(r), rax);
+            self.pop(RAX);
+        }
+    }
+
+    /// The entry stub (see `stubs`): a `BlockFn` that saves the callee-saved registers, loads the
+    /// pinned state, calls `ctx.entry`, stores the pinned state back and returns 0.
+    pub(crate) fn entry_stub() -> Result<Vec<u8>, String> {
+        let mut e = Self::new();
+        x64!(e.ops
+            ; push rbx
+            ; push rbp
+            ; push r12
+            ; push r13
+            ; push r14
+            ; push r15
+            ; sub rsp, FRAME
+            ; mov Rq(CTX), rdi
+            ; mov Rq(CPU), QWORD [Rq(CTX) + CTX_CPU]
+            ; mov Rq(RAM_MAP), QWORD [Rq(CTX) + CTX_RAM_MAP]
+        );
+        e.load_counters();
+        e.load_guest(RAX);
+        x64!(e.ops ; call QWORD [Rq(CTX) + CTX_ENTRY]);
+        e.store_guest(RAX);
+        e.store_counters();
+        x64!(e.ops
+            ; add rsp, FRAME
+            ; pop r15
+            ; pop r14
+            ; pop r13
+            ; pop r12
+            ; pop rbp
+            ; pop rbx
+            ; xor eax, eax
+            ; ret
+        );
+        e.finish()
+    }
+}
+
+impl Emit for X64 {
+    fn label(&mut self) -> Label {
+        self.ops.new_dynamic_label()
+    }
+
+    fn bind(&mut self, l: Label) {
+        x64!(self.ops ; =>l);
+    }
+
+    fn jump(&mut self, l: Label) {
+        x64!(self.ops ; jmp =>l);
+    }
+
+    fn branch(&mut self, c: Cond, a: V, b: V, l: Label) {
+        let c = self.cmp(c, a, b);
+        self.branch_on(c, l);
+    }
+
+    fn branch64(&mut self, c: Cond, a: V64, b: V64, l: Label) {
+        let c = self.cmp64(c, a, b);
+        self.branch_on(c, l);
+    }
+
+    fn mov(&mut self, dst: V, src: V) {
+        if let Some(d) = self.dst(dst) {
+            let s = self.loc(src);
+            self.mov_loc(d, s);
+        }
+    }
+
+    fn alu(&mut self, op: Alu, dst: V, a: V, b: V) {
+        let Some(d) = self.dst(dst) else { return };
+        let (a, b) = (self.loc(a), self.loc(b));
+        if let (Loc::I(x), Loc::I(y)) = (a, b) {
+            return self.mov_loc(d, Loc::I(op.eval(x, y)));
+        }
+        if matches!(op, Alu::Shl | Alu::Shr | Alu::Sar) {
+            return self.shift(op, d, a, b);
+        }
+        let is_mem = |l: Loc| matches!(l, Loc::M(..));
+        match d {
+            Loc::R(r) if a == d => self.op_reg(op, r, b),
+            Loc::R(r) if b != d => {
+                self.ld(r, a);
+                self.op_reg(op, r, b);
+            }
+            Loc::R(r) if op.commutes() => self.op_reg(op, r, a),
+            Loc::M(mb, mo) if a == d && !is_mem(b) => self.op_mem(op, mb, mo, b),
+            Loc::M(mb, mo) if b == d && op.commutes() && !is_mem(a) => self.op_mem(op, mb, mo, a),
+            _ => self.alu_generic(op, d, a, b),
+        }
+    }
+
+    fn set_cond(&mut self, c: Cond, dst: V, a: V, b: V) {
+        let Some(d) = self.dst(dst) else { return };
+        match self.cmp(c, a, b) {
+            Err(hit) => self.mov_loc(d, Loc::I(u32::from(hit))),
+            Ok(c) => {
+                if let Loc::R(r) = d {
+                    self.setcc(c, r);
+                    x64!(self.ops ; movzx Rd(r), Rb(r));
+                } else {
+                    self.push(RAX);
+                    self.setcc(c, RAX);
+                    x64!(self.ops ; movzx eax, al);
+                    self.st(d.shifted(8), RAX);
+                    self.pop(RAX);
+                }
+            }
+        }
+    }
+
+    fn load_ctx(&mut self, dst: V, off: i32) {
+        if let Some(d) = self.dst(dst) {
+            self.mov_loc(d, Loc::M(CTX, off));
+        }
+    }
+
+    fn store_ctx(&mut self, off: i32, src: V) {
+        let s = self.loc(src);
+        self.mov_loc(Loc::M(CTX, off), s);
+    }
+
+    fn load_ctx64(&mut self, dst: V, off: i32) {
+        if let Some(d) = self.scratch64(dst) {
+            self.mov_loc64(d, Loc::M(CTX, off));
+        }
+    }
+
+    fn store_ctx64(&mut self, off: i32, src: V) {
+        let s = match src {
+            V::Imm(x) => Some(Loc::I(x)),
+            _ => self.scratch64(src),
+        };
+        if let Some(s) = s {
+            self.mov_loc64(Loc::M(CTX, off), s);
+        }
+    }
+
+    fn load_cpu(&mut self, dst: V, off: i32) {
+        if let Some(d) = self.dst(dst) {
+            self.mov_loc(d, Loc::M(CPU, off));
+        }
+    }
+
+    fn store_cpu(&mut self, off: i32, src: V) {
+        let s = self.loc(src);
+        self.mov_loc(Loc::M(CPU, off), s);
+    }
+
+    fn store_cpu8(&mut self, off: i32, src: V) {
+        match self.loc(src) {
+            Loc::R(r) => x64!(self.ops ; mov BYTE [Rq(CPU) + off], Rb(r)),
+            Loc::I(v) => x64!(self.ops ; mov BYTE [Rq(CPU) + off], v as i8),
+            s @ Loc::M(..) => {
+                self.push(RAX);
+                self.ld(RAX, s.shifted(8));
+                x64!(self.ops ; mov BYTE [Rq(CPU) + off], al);
+                self.pop(RAX);
+            }
+        }
+    }
+
+    fn set_fr_bank(&mut self, bank: u8) {
+        self.fr_bank = bank & 1;
+    }
+
+    fn fr_bits(&mut self, dst: V, n: u8) {
+        let Some(d) = self.dst(dst) else { return };
+        match (fr_home(n), d) {
+            (Home::Host(x), Loc::R(r)) => x64!(self.ops ; movd Rd(r), Rx(x)),
+            (Home::Host(x), Loc::M(b, o)) => x64!(self.ops ; movd DWORD [Rq(b) + o], Rx(x)),
+            (Home::Cpu(off), d) => self.mov_loc(d, Loc::M(CPU, FR + 64 * i32::from(self.fr_bank) + off)),
+            (Home::Host(_), Loc::I(_)) => {}
+        }
+    }
+
+    fn set_fr_bits(&mut self, n: u8, src: V) {
+        let s = self.loc(src);
+        match (fr_home(n), s) {
+            (Home::Host(x), Loc::R(r)) => x64!(self.ops ; movd Rx(x), Rd(r)),
+            (Home::Host(x), Loc::M(b, o)) => x64!(self.ops ; movd Rx(x), DWORD [Rq(b) + o]),
+            (Home::Host(x), Loc::I(v)) => {
+                self.push(RAX);
+                x64!(self.ops ; mov eax, v as i32 ; movd Rx(x), eax);
+                self.pop(RAX);
+            }
+            (Home::Cpu(off), s) => self.mov_loc(Loc::M(CPU, FR + 64 * i32::from(self.fr_bank) + off), s),
+        }
+    }
+
+    fn add_cycles(&mut self, n: u32) {
+        self.add_counter(CYCLES, n);
+    }
+
+    fn add_steps(&mut self, n: u32) {
+        self.add_counter(STEPS, n);
+    }
+
+    fn call_helper(&mut self, pc: u32) {
+        self.store_guest(RAX);
+        self.store_counters();
+        x64!(self.ops
+            ; mov rdi, Rq(CTX)
+            ; mov esi, pc as i32
+            ; call QWORD [Rq(CTX) + CTX_HELPER]
+        );
+        self.load_counters();
+        self.load_guest(RCX);
+    }
+
+    fn leave(&mut self) {
+        x64!(self.ops ; ret);
+    }
+
+    fn jump_to(&mut self, target: V) {
+        match self.scratch64(target) {
+            Some(Loc::R(r)) => x64!(self.ops ; jmp Rq(r)),
+            Some(Loc::M(b, o)) => x64!(self.ops ; jmp QWORD [Rq(b) + o]),
+            _ => {}
+        }
+    }
+
+    fn finish(self) -> Result<Vec<u8>, String> {
+        if let Some(err) = self.err {
+            return Err(err);
+        }
+        self.ops.finalize().map_err(|e| format!("x86-64 assembly failed: {e}"))
+    }
+}

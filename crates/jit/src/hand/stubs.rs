@@ -1,0 +1,546 @@
+//! The entry stub of the hand-written backend.
+//!
+//! A run is one native call: `runtime::execute` calls the entry stub as its `BlockFn`. The stub
+//! saves the host's callee-saved registers, sets up an aligned frame, loads the pinned
+//! infrastructure from `BlockCtx` and every pinned guest register from `Cpu` (T = `sr & 1`; FR from
+//! `fr[(fpscr >> 21) & 1]`), and **calls** `ctx.entry`, the run's first fragment.
+//!
+//! Fragments are not functions: they share the stub's frame and the fixed register assignment of
+//! `regmap`, chain to each other with indirect jumps (so the return address into the stub stays
+//! valid), and leave the run with `ret`. On x86-64 a fragment keeps rsp where the stub's call left it
+//! (16-byte aligned, return address at `[rsp]`); on arm64 x30 holds the return address and helper
+//! calls save it around the call.
+//!
+//! After the call the stub stores every pinned guest register back (`sr = sr & !1 | T`; FR into the
+//! bank `cpu.fpscr` selects), stores `ctx.cycles` / `ctx.steps`, restores the frame and returns 0,
+//! which ends `execute`'s loop.
+
+use super::arena::Arena;
+use super::emit::HostEmitter;
+
+/// The published stubs of an arena.
+pub(crate) struct Stubs {
+    /// The entry stub: a `BlockFn`.
+    pub entry: usize,
+}
+
+impl Stubs {
+    /// Assemble the stubs and publish them in `arena`.
+    pub(crate) fn new(arena: &mut Arena) -> Result<Stubs, String> {
+        let entry = arena.publish(&HostEmitter::entry_stub()?, 16)?;
+        Ok(Stubs { entry })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::offset_of;
+
+    use sh4::cpu::{fpscr, jit_layout as cpu_off, sr};
+    use sh4::{Bus, Cpu};
+
+    use super::Stubs;
+    use crate::hand::arena::Arena;
+    use crate::hand::emit::{Alu, Cond, Emit, HostEmitter, V, V64};
+    use crate::hand::regmap::Gr;
+    use crate::runtime::{self, BlockCtx, BlockFn, Link, STOP_BYTES};
+    use crate::tests::{TestBus, TestHost, start_state};
+    use crate::{Chain, JitHost, RunOutcome, Start};
+
+    /// An arena with the entry stub, for running hand-built fragments through `runtime::execute`.
+    struct Rig {
+        arena: Arena,
+        stubs: Stubs,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let mut arena = Arena::new().expect("arena");
+            let stubs = Stubs::new(&mut arena).expect("entry stub");
+            Self { arena, stubs }
+        }
+
+        /// Assemble a fragment compiled for FR bank `bank`.
+        fn build(bank: u8, body: impl FnOnce(&mut HostEmitter)) -> Vec<u8> {
+            let mut e = HostEmitter::new();
+            e.set_fr_bank(bank);
+            body(&mut e);
+            e.finish().expect("fragment assembles")
+        }
+
+        /// Publish `code` and run it as the first fragment of one run.
+        fn run<H: JitHost>(&mut self, code: &[u8], cpu: &mut Cpu, host: &mut H, chain: Chain) -> RunOutcome {
+            let fragment = self.arena.publish(code, 16).expect("publish fragment");
+            let regions = host.bus().ram_regions();
+            let map = runtime::ram_map(&regions);
+            let write_map = runtime::write_map(&regions, host.bus().code_page_bits());
+            let mut links = vec![Link::default(); 1];
+            let mut hits = vec![0u64; 1];
+            let stops = vec![0u8; STOP_BYTES];
+            // SAFETY: `stubs.entry` is the published entry stub, which has the `BlockFn` signature.
+            let entry = unsafe { std::mem::transmute::<usize, BlockFn>(self.stubs.entry) };
+            runtime::execute(
+                entry,
+                cpu,
+                host,
+                Start { cycles: 0, steps: 0 },
+                chain,
+                &mut links,
+                &mut hits,
+                &raw const map,
+                &raw const *write_map,
+                stops.as_ptr(),
+                false,
+                fragment,
+            )
+        }
+    }
+
+    const FREE: Chain = Chain { cycle_limit: u64::MAX, step_limit: u64::MAX };
+
+    fn host() -> TestHost {
+        TestHost { bus: TestBus::new(), advances: Vec::new() }
+    }
+
+    /// A CPU whose every register holds a distinct pattern; the FR banks include a signalling NaN,
+    /// a denormal and -0.0 in pinned and (on x86-64) memory homes of both banks.
+    fn patterned_cpu(fr_bank: u8, dn: bool, t: bool) -> Cpu {
+        let mut cpu = Cpu::new();
+        cpu.pc = 0x0001_0000;
+        cpu.set_sr(sr::MD | sr::RB | if t { sr::T } else { 0 });
+        for i in 0..16u32 {
+            cpu.r[i as usize] = 0x1357_9BDF ^ i.wrapping_mul(0x0101_0101) ^ (i << 28);
+        }
+        for i in 0..8u32 {
+            cpu.r_bank[i as usize] = 0xA5A5_0000 | i;
+        }
+        cpu.pr = 0x8C00_1234;
+        cpu.fpul = 0x4049_0FDB;
+        cpu.gbr = 0x0C00_0040;
+        cpu.mach = 0x0000_0012;
+        cpu.macl = 0x3456_789A;
+        for b in 0..2u32 {
+            for i in 0..16u32 {
+                cpu.fr[b as usize][i as usize] = 0x3F80_0000 + (b * 16 + i) * 0x1235;
+            }
+        }
+        cpu.fr[0][0] = 0x7F80_0001;
+        cpu.fr[0][1] = 0x0000_0001;
+        cpu.fr[0][2] = 0x8000_0000;
+        cpu.fr[0][13] = 0x7F80_0001;
+        cpu.fr[0][15] = 0x0000_0001;
+        cpu.fr[1][0] = 0x8000_0000;
+        cpu.fr[1][5] = 0x0000_0001;
+        cpu.fr[1][11] = 0x7F80_0001;
+        cpu.fr[1][12] = 0x8000_0000;
+        cpu.fr[1][14] = 0x0000_0001;
+        cpu.fpscr = (if fr_bank == 1 { fpscr::FR } else { 0 }) | if dn { fpscr::DN } else { 0 } | 1;
+        cpu
+    }
+
+    fn same(cpu: &Cpu, expect: &Cpu, what: &str) {
+        assert_eq!(format!("{cpu:?}"), format!("{expect:?}"), "{what}");
+    }
+
+    #[test]
+    fn pinned_registers_round_trip_bit_exact() {
+        let mut rig = Rig::new();
+        for bank in 0..2u8 {
+            for dn in [false, true] {
+                for t in [false, true] {
+                    let mut cpu = patterned_cpu(bank, dn, t);
+                    let expect = cpu.clone();
+                    let code = Rig::build(bank, Emit::leave);
+                    let out = rig.run(&code, &mut cpu, &mut host(), FREE);
+                    assert_eq!((out.steps, out.cycles), (0, 0));
+                    same(&cpu, &expect, &format!("bank {bank} dn {dn} t {t}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_pinned_register_maps_to_its_guest_register() {
+        let mut rig = Rig::new();
+        for g in Gr::ALL {
+            let mut cpu = patterned_cpu(0, false, false);
+            let mut expect = cpu.clone();
+            match g {
+                Gr::R(n) => expect.r[usize::from(n)] = expect.r[usize::from(n)].wrapping_add(1),
+                Gr::T => expect.sr |= sr::T,
+                Gr::Pr => expect.pr += 1,
+                Gr::Fpul => expect.fpul += 1,
+            }
+            let code = Rig::build(0, |e| {
+                e.alu(Alu::Add, V::G(g), V::G(g), V::Imm(1));
+                e.leave();
+            });
+            rig.run(&code, &mut cpu, &mut host(), FREE);
+            same(&cpu, &expect, &format!("{g:?}"));
+        }
+        for bank in 0..2u8 {
+            for n in 0..16u8 {
+                let mut cpu = patterned_cpu(bank, false, false);
+                let mut expect = cpu.clone();
+                let fr = &mut expect.fr[usize::from(bank)][usize::from(n)];
+                *fr = fr.wrapping_add(1);
+                let code = Rig::build(bank, |e| {
+                    e.fr_bits(V::S(0), n);
+                    e.alu(Alu::Add, V::S(0), V::S(0), V::Imm(1));
+                    e.set_fr_bits(n, V::S(0));
+                    e.leave();
+                });
+                rig.run(&code, &mut cpu, &mut host(), FREE);
+                same(&cpu, &expect, &format!("bank {bank} FR{n}"));
+            }
+        }
+    }
+
+    /// The stack pointer, read where the compiler guarantees a call-aligned stack (an `asm!` block
+    /// without `nostack`). It is misaligned there only when a caller broke the ABI alignment.
+    #[inline(never)]
+    fn stack_pointer() -> usize {
+        let sp: usize;
+        // SAFETY: reads the stack pointer into a register; touches no memory.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::asm!("mov {}, rsp", out(reg) sp);
+        }
+        // SAFETY: reads the stack pointer into a register; touches no memory.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            std::arch::asm!("mov {}, sp", out(reg) sp);
+        }
+        sp
+    }
+
+    /// A host that checks the stack alignment on every call. `set_position` is reached only from
+    /// a helper step that touches a device (a non-RAM address), so `synced` counts those.
+    struct AlignHost {
+        bus: TestBus,
+        synced: u32,
+        misaligned: u32,
+    }
+
+    impl AlignHost {
+        fn check(&mut self) {
+            if !stack_pointer().is_multiple_of(16) {
+                self.misaligned += 1;
+            }
+        }
+    }
+
+    impl JitHost for AlignHost {
+        type Bus = TestBus;
+        fn bus(&mut self) -> &mut TestBus {
+            self.check();
+            &mut self.bus
+        }
+        fn set_position(&mut self, _pc: u32, _step: u64) {
+            self.synced += 1;
+            self.check();
+        }
+        fn advance(&mut self, _from: u64, _to: u64) {
+            self.check();
+        }
+    }
+
+    #[test]
+    fn helper_sees_an_aligned_stack() {
+        let mut rig = Rig::new();
+        // mov.l @r1,r2 with R1 past the test bus's RAM: the helper syncs the devices.
+        let program = vec![0x6212, 0x6212];
+        let (mut cpu, bus) = start_state(&[(0x0001_0000, program)], &|cpu, _| cpu.r[1] = 0x0100_0000);
+        let mut host = AlignHost { bus, synced: 0, misaligned: 0 };
+        let code = Rig::build(0, |e| {
+            e.call_helper(0x0001_0000);
+            e.mov(V::S(3), V::S(0));
+            e.call_helper(0x0001_0002);
+            e.leave();
+        });
+        let out = rig.run(&code, &mut cpu, &mut host, FREE);
+        assert_eq!(out.steps, 2);
+        assert!(host.synced >= 2, "both helper steps reached the host");
+        assert_eq!(host.misaligned, 0, "the helper ran on a misaligned stack");
+    }
+
+    #[test]
+    fn helper_reloads_what_it_changed() {
+        let program = vec![
+            0xE37B, // mov #0x7b,r3
+            0xE0F1, // mov #-15,r0
+            0xEF40, // mov #0x40,r15
+            0x4E2A, // lds r14,pr
+            0x4D5A, // lds r13,fpul
+            0xF56C, // fmov fr6,fr5
+            0xFD6C, // fmov fr6,fr13
+            0x0018, // sett
+            0xFBFD, // frchg
+            0xF1AC, // fmov fr10,fr1 (in the other bank)
+            0xE57F, // mov #0x7f,r5
+        ];
+        let steps = program.len() as u32;
+        let setup = |cpu: &mut Cpu, _: &mut TestBus| {
+            let pattern = patterned_cpu(0, false, false);
+            cpu.r = pattern.r;
+            cpu.pr = pattern.pr;
+            cpu.fpul = pattern.fpul;
+            cpu.fr = pattern.fr;
+        };
+        let (mut cpu_i, mut bus_i) = start_state(&[(0x0001_0000, program.clone())], &setup);
+        let mut cycles_i = 0u64;
+        for _ in 0..steps {
+            cycles_i += u64::from(cpu_i.step(&mut bus_i));
+        }
+
+        let (mut cpu, bus) = start_state(&[(0x0001_0000, program)], &setup);
+        let mut host = TestHost { bus, advances: Vec::new() };
+        let mut rig = Rig::new();
+        let code = Rig::build(0, |e| {
+            for i in 0..steps {
+                e.call_helper(0x0001_0000 + 2 * i);
+            }
+            e.leave();
+        });
+        let out = rig.run(&code, &mut cpu, &mut host, FREE);
+        assert_eq!((out.steps, out.cycles), (u64::from(steps), cycles_i));
+        assert_eq!(cpu.fpscr & fpscr::FR, fpscr::FR, "FRCHG ran");
+        same(&cpu, &cpu_i, "after the helper steps");
+    }
+
+    /// Operand shapes for binary operations: `(dst, a, b)`. Each register operand gets its role's
+    /// value; when `a` and `b` name the same register both read `b`'s value.
+    fn shapes(a: u32, b: u32) -> Vec<(V, V, V)> {
+        use V::{G, Imm, S};
+        let r = |n| G(Gr::R(n));
+        vec![
+            (r(1), r(2), r(3)),
+            (r(2), r(2), r(3)),
+            (r(3), r(2), r(3)),
+            (r(0), r(4), r(5)),
+            (r(4), r(4), r(5)),
+            (r(5), r(4), r(5)),
+            (r(0), r(2), r(5)),
+            (r(1), r(4), r(3)),
+            (r(6), r(6), r(6)),
+            (r(7), r(7), r(7)),
+            (S(0), S(1), S(2)),
+            (S(1), S(1), S(0)),
+            (S(2), S(3), S(2)),
+            (S(3), S(3), S(1)),
+            (S(0), r(1), S(3)),
+            (r(1), r(2), Imm(b)),
+            (r(4), r(4), Imm(b)),
+            (r(2), r(2), Imm(b)),
+            (S(3), S(3), Imm(b)),
+            (S(0), Imm(a), r(3)),
+            (r(5), Imm(a), r(5)),
+            (r(3), Imm(a), r(3)),
+            (r(1), Imm(a), Imm(b)),
+        ]
+    }
+
+    const SAMPLES: [(u32, u32); 9] = [
+        (0, 0),
+        (1, 31),
+        (0x8000_0000, 1),
+        (0xFFFF_FFFF, 0x7FFF_FFFF),
+        (0x1234_5678, 0x0000_1000),
+        (0x00FF_00FF, 33),
+        (5, 0xFFFF_FFFB),
+        (0x7FFF_FFFF, 0x8000_0000),
+        (0xDEAD_BEEF, 0x1234_5678),
+    ];
+
+    /// Set the guest registers `a` and `b` name to their values in `cpu`, and return the effective
+    /// operand values and the moves that load scratch operands.
+    fn place(cpu: &mut Cpu, a: V, b: V, av: u32, bv: u32) -> (u32, u32, Vec<(V, u32)>) {
+        let mut moves = Vec::new();
+        for (v, x) in [(a, av), (b, bv)] {
+            match v {
+                V::G(Gr::R(n)) => cpu.r[usize::from(n)] = x,
+                V::S(_) => moves.push((v, x)),
+                _ => {}
+            }
+        }
+        let ea = if a == b { bv } else { av };
+        (ea, bv, moves)
+    }
+
+    /// Scratch registers that none of `ops` names: each gets a witness value before the operation
+    /// and is copied to R11 + n after it, so a clobbered scratch register shows in the CPU state.
+    fn witnesses(ops: &[V]) -> Vec<u8> {
+        (0..4u8).filter(|&n| !ops.contains(&V::S(n))).collect()
+    }
+
+    fn witness_value(n: u8) -> u32 {
+        0x5A5A_0000 | u32::from(n)
+    }
+
+    fn set_witnesses(e: &mut HostEmitter, ws: &[u8]) {
+        for &n in ws {
+            e.mov(V::S(n), V::Imm(witness_value(n)));
+        }
+    }
+
+    fn check_witnesses(e: &mut HostEmitter, ws: &[u8]) {
+        for &n in ws {
+            e.mov(V::G(Gr::R(11 + n)), V::S(n));
+        }
+    }
+
+    fn expect_witnesses(expect: &mut Cpu, ws: &[u8]) {
+        for &n in ws {
+            expect.r[usize::from(11 + n)] = witness_value(n);
+        }
+    }
+
+    /// Write `value` into `dst` of `expect`; a scratch result is moved to R9 by the fragment.
+    fn expect_result(expect: &mut Cpu, dst: V, value: u32) {
+        match dst {
+            V::G(Gr::R(n)) => expect.r[usize::from(n)] = value,
+            V::S(_) => expect.r[9] = value,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn alu_ops_match_rust_for_every_operand_shape() {
+        let mut rig = Rig::new();
+        for op in Alu::ALL {
+            for (av, bv) in SAMPLES {
+                for (dst, a, b) in shapes(av, bv) {
+                    let mut cpu = patterned_cpu(0, false, false);
+                    let (ea, eb, moves) = place(&mut cpu, a, b, av, bv);
+                    let ws = witnesses(&[dst, a, b]);
+                    let mut expect = cpu.clone();
+                    expect_witnesses(&mut expect, &ws);
+                    expect_result(&mut expect, dst, op.eval(ea, eb));
+                    let code = Rig::build(0, |e| {
+                        set_witnesses(e, &ws);
+                        for (s, x) in &moves {
+                            e.mov(*s, V::Imm(*x));
+                        }
+                        e.alu(op, dst, a, b);
+                        check_witnesses(e, &ws);
+                        if let V::S(_) = dst {
+                            e.mov(V::G(Gr::R(9)), dst);
+                        }
+                        e.leave();
+                    });
+                    rig.run(&code, &mut cpu, &mut host(), FREE);
+                    same(&cpu, &expect, &format!("{op:?} {dst:?} {a:?} {b:?} a={av:#x} b={bv:#x}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compares_match_rust_for_every_operand_shape() {
+        let mut rig = Rig::new();
+        for c in Cond::ALL {
+            for (av, bv) in SAMPLES {
+                for (dst, a, b) in shapes(av, bv) {
+                    let mut cpu = patterned_cpu(0, false, false);
+                    let (ea, eb, moves) = place(&mut cpu, a, b, av, bv);
+                    let ws = witnesses(&[dst, a, b]);
+                    let mut expect = cpu.clone();
+                    expect_witnesses(&mut expect, &ws);
+                    let hit = c.eval(ea, eb);
+                    expect_result(&mut expect, dst, u32::from(hit));
+                    expect.r[10] = u32::from(hit);
+                    let code = Rig::build(0, |e| {
+                        set_witnesses(e, &ws);
+                        for (s, x) in &moves {
+                            e.mov(*s, V::Imm(*x));
+                        }
+                        let taken = e.label();
+                        let end = e.label();
+                        e.branch(c, a, b, taken);
+                        e.mov(V::G(Gr::R(10)), V::Imm(0));
+                        e.jump(end);
+                        e.bind(taken);
+                        e.mov(V::G(Gr::R(10)), V::Imm(1));
+                        e.bind(end);
+                        e.set_cond(c, dst, a, b);
+                        check_witnesses(e, &ws);
+                        if let V::S(_) = dst {
+                            e.mov(V::G(Gr::R(9)), dst);
+                        }
+                        e.leave();
+                    });
+                    rig.run(&code, &mut cpu, &mut host(), FREE);
+                    same(&cpu, &expect, &format!("{c:?} {dst:?} {a:?} {b:?} a={av:#x} b={bv:#x}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn counters_context_and_jumps() {
+        let mut rig = Rig::new();
+        let r = |n| V::G(Gr::R(n));
+        let off = |o: usize| o as i32;
+        let code = Rig::build(0, |e| {
+            // R1 counts the passes through an indirect jump back to the start of this fragment.
+            let body = e.label();
+            e.alu(Alu::Add, r(1), r(1), V::Imm(1));
+            e.branch(Cond::Uge, r(1), V::Imm(5), body);
+            e.load_ctx64(V::S(3), off(offset_of!(BlockCtx, entry)));
+            e.jump_to(V::S(3));
+            e.bind(body);
+            e.add_cycles(7);
+            e.add_steps(3);
+            e.add_cycles(0x0012_3456);
+            // R9: cycles < cycle_limit; R10: steps == 3; R11: cycles < 0x9000_0000.
+            e.load_ctx64(V::S(1), off(offset_of!(BlockCtx, cycle_limit)));
+            for (dst, c, a, b) in [
+                (9, Cond::Ult, e.cycles(), V64::S(1)),
+                (10, Cond::Eq, e.steps(), V64::Imm(3)),
+                (11, Cond::Ult, e.cycles(), V64::Imm(0x9000_0000)),
+            ] {
+                let taken = e.label();
+                let end = e.label();
+                e.branch64(c, a, b, taken);
+                e.mov(r(dst), V::Imm(0));
+                e.jump(end);
+                e.bind(taken);
+                e.mov(r(dst), V::Imm(1));
+                e.bind(end);
+            }
+            // Context and CPU fields.
+            e.store_ctx(off(offset_of!(BlockCtx, last_pc)), r(2));
+            e.load_ctx(r(12), off(offset_of!(BlockCtx, last_pc)));
+            e.store_cpu(off(offset_of!(sh4::Cpu, gbr)), r(3));
+            e.load_cpu(r(13), off(offset_of!(sh4::Cpu, macl)));
+            e.store_cpu8(off(cpu_off::IN_SLOT), V::Imm(1));
+            e.load_ctx64(V::S(3), off(offset_of!(BlockCtx, cycle_limit)));
+            e.store_ctx64(off(offset_of!(BlockCtx, step_limit)), V::S(3));
+            e.load_ctx(r(14), off(offset_of!(BlockCtx, step_limit)));
+            e.load_ctx(r(0), off(offset_of!(BlockCtx, step_limit)) + 4);
+            e.leave();
+        });
+        for limit in [0x0012_345E, 0x0012_345D] {
+            let mut cpu = patterned_cpu(0, false, false);
+            cpu.r[1] = 0;
+            let chain = Chain { cycle_limit: 0x1_0000_0000_0000 | limit, step_limit: u64::MAX };
+            let mut expect = cpu.clone();
+            let cycles = 7 + 0x0012_3456;
+            expect.r[9] = u32::from(cycles < chain.cycle_limit);
+            expect.r[10] = 1;
+            expect.r[11] = 1;
+            expect.r[12] = cpu.r[2];
+            expect.gbr = cpu.r[3];
+            expect.r[13] = cpu.macl;
+            expect.r[14] = chain.cycle_limit as u32;
+            expect.r[0] = (chain.cycle_limit >> 32) as u32;
+            expect.r[1] = 5;
+            expect.retired += cycles;
+            let out = rig.run(&code, &mut cpu, &mut host(), chain);
+            assert_eq!((out.cycles, out.steps, out.last_pc), (cycles, 3, cpu.r[2]));
+            assert!(format!("{cpu:?}").contains("in_slot: true"), "IN_SLOT stored");
+            let shown = format!("{cpu:?}").replace("in_slot: true", "in_slot: false");
+            assert_eq!(shown, format!("{expect:?}"), "limit {limit:#x}");
+        }
+    }
+}

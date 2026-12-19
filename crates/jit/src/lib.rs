@@ -1111,6 +1111,7 @@ const MAX_PENDING_REGIONS: usize = 4;
             write_map,
             stops,
             self.hw_dn_scoped,
+            0,
         );
         self.stats.runs += 1;
         self.stats.block_steps += outcome.steps;
