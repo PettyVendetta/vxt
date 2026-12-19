@@ -160,6 +160,14 @@ pub struct State {
     pub(crate) gain_edits: Vec<GainEdit>,
     /// Controller gestures made this frame (the MATRIX strip), applied through the host in [`update`].
     pub(crate) controller_edits: Vec<ControllerEdit>,
+    /// The output copy's read position for the HD ANALYZER page, and the buffer its reads append to.
+    /// The buffer is allocated once, at the size of the copy.
+    pub(crate) analyzer_cursor: u64,
+    pub(crate) analyzer_scratch: Vec<[f32; 2]>,
+    /// The card whose ANALYZER page the previous frame drained, or `None` when that frame drew none.
+    /// A frame that drains after one that did not (or for another card) first skips the frames the
+    /// copy holds, so the analysis starts from the newest.
+    analyzer_drained: Option<CardMode>,
 }
 
 impl State {
@@ -205,6 +213,9 @@ impl State {
             settled_scale: None,
             gain_edits: Vec::new(),
             controller_edits: Vec::new(),
+            analyzer_cursor: 0,
+            analyzer_scratch: Vec::with_capacity(crate::analyzer::tap::CAPACITY),
+            analyzer_drained: None,
         }
     }
 
@@ -275,6 +286,9 @@ pub fn build(ctx: &egui::Context, state: &mut State) {
     state.lcd_shown.clear();
     state.native_ui.reset();
     state.card_ui.reset();
+    // The state outlives the window, so the analysis last drawn may be old: the first frame drawn
+    // here restarts it rather than showing the holds of the last session.
+    state.analyzer_drained = None;
     // The window's context is new: the old background scene's objects went with the old one.
     state.bg3d.forget_gl();
     state.catalog = None;
@@ -530,6 +544,14 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
     let has_picture = use_native_hd || !state.lcd_shown.is_empty();
     let loading = skin::loading_of(snap, has_picture);
 
+    // The HD ANALYZER page reads the output on each frame it is drawn live. Any other frame reads
+    // nothing, and the copy stops once the last lease runs out.
+    if analyzer_drains(state, use_native_hd && loading.is_none()) {
+        drain_analyzer(ui.ctx(), state);
+    } else {
+        state.analyzer_drained = None;
+    }
+
     // SETUP on the HD skin is a page over whatever the screen shows, and the pen goes to the
     // firmware only while its LCD is visible.
     let setup_page_on_hd = state.skin == SkinMode::Hd && state.setup_open;
@@ -649,6 +671,47 @@ fn free_bg3d(ui: &egui::Ui, state: &State, rect: Rect) {
     }
 }
 
+/// How far the output copy is leased ahead on each read, in seconds. The copy stops if the page reads
+/// nothing for this long.
+const ANALYZER_LEASE_S: f32 = 0.5;
+
+/// Whether the native HD editor draws its ANALYZER page live this frame, so the output is read: the
+/// editor is shown over a picture (`native_hd`), SETUP is closed, and the shown editor's page is
+/// ANALYZER and live.
+pub(crate) fn analyzer_drains(state: &State, native_hd: bool) -> bool {
+    let (on_analyzer, live) = if state.card == CardMode::VSynth {
+        (state.native_ui.page == native_ui::Page::Analyzer, state.native_ui.analyzer_page.live)
+    } else {
+        let page = if state.card == CardMode::Vc1 { state.card_ui.vc1.page } else { state.card_ui.vc2.page };
+        (page == native_ui::card::ANALYZER_PAGE, state.card_ui.analyzer_page.live)
+    };
+    native_hd && !state.setup_open && on_analyzer && live
+}
+
+/// Renews the output copy's lease, then feeds the shown editor's analyzer with the frames since the
+/// last read and advances it by the frame's time. The first frame after one that drained nothing (or
+/// that drained another card) reads the copy once more and discards those frames, so the analysis
+/// starts from the newest frame.
+fn drain_analyzer(ctx: &egui::Context, state: &mut State) {
+    let card = state.card;
+    let analyzer = if card == CardMode::VSynth { &mut state.native_ui.analyzer } else { &mut state.card_ui.analyzer };
+    let tap = &state.hub.analyzer;
+    if state.analyzer_drained != Some(card) {
+        tap.renew_lease(ANALYZER_LEASE_S);
+        state.analyzer_scratch.clear();
+        let _ = tap.read_since(&mut state.analyzer_cursor, &mut state.analyzer_scratch);
+        // Going live starts the analysis afresh, not from the audio the page last saw.
+        analyzer.restart();
+    }
+    tap.renew_lease(ANALYZER_LEASE_S);
+    state.analyzer_scratch.clear();
+    let read = tap.read_since(&mut state.analyzer_cursor, &mut state.analyzer_scratch);
+    analyzer.feed(&state.analyzer_scratch, read);
+    analyzer.advance(ctx.input(|i| i.stable_dt));
+    state.analyzer_drained = Some(card);
+    ctx.request_repaint_after(std::time::Duration::from_millis(33));
+}
+
 /// The page the 3D background frames: SETUP, the card editor's page, or the V-Synth editor's page.
 fn bg_view(state: &State) -> BgView {
     if state.setup_open {
@@ -658,7 +721,7 @@ fn bg_view(state: &State) -> BgView {
         return BgView::Card;
     }
     match state.native_ui.page {
-        native_ui::Page::Home => BgView::Home,
+        native_ui::Page::Home | native_ui::Page::Analyzer => BgView::Home,
         native_ui::Page::Patches => BgView::Patches,
         native_ui::Page::Osc => BgView::Osc,
         native_ui::Page::Filter => BgView::Filter,
@@ -1683,6 +1746,131 @@ mod tests {
         assert_eq!(text, "33.5 ms");
         let note = note.expect("explained");
         assert!(note.contains("10.0 ms queued ahead while the state is saved") && !note.contains("drop-outs"), "{note}");
+    }
+
+    #[test]
+    fn the_analyzer_drains_only_while_shown_and_live() {
+        use crate::native_ui::card::ANALYZER_PAGE;
+        use crate::native_ui::Page;
+        let mut st = state();
+        assert!(!analyzer_drains(&st, true), "the V-Synth editor opens on HOME");
+        st.native_ui.page = Page::Analyzer;
+        assert!(analyzer_drains(&st, true), "ANALYZER is shown and live");
+        assert!(!analyzer_drains(&st, false), "no native picture: nothing is drawn");
+        st.setup_open = true;
+        assert!(!analyzer_drains(&st, true), "SETUP covers the page");
+        st.setup_open = false;
+        st.native_ui.analyzer_page.live = false;
+        assert!(!analyzer_drains(&st, true), "a frozen page reads nothing");
+        st.native_ui.analyzer_page.live = true;
+        st.card = CardMode::Vc2;
+        assert!(!analyzer_drains(&st, true), "VC-2 is shown on its HOME page, not ANALYZER");
+        st.card_ui.vc2.page = ANALYZER_PAGE;
+        assert!(analyzer_drains(&st, true), "VC-2's ANALYZER page is shown and live");
+        st.card_ui.analyzer_page.live = false;
+        assert!(!analyzer_drains(&st, true), "a frozen card page reads nothing");
+    }
+
+    /// `n` frames of a 1 kHz tone at `amp`, from frame `*at` on, which advances past them.
+    #[allow(clippy::cast_precision_loss, reason = "test frame counts stay far below 2^24, where f32 is exact")]
+    fn tone_frames(at: &mut usize, n: usize, amp: f32) -> Vec<[f32; 2]> {
+        let rate = 48_000.0_f32;
+        let frames = (0..n)
+            .map(|i| {
+                let t = (*at + i) as f32 / rate;
+                let s = amp * (std::f32::consts::TAU * 1000.0 * t).sin();
+                [s, s]
+            })
+            .collect();
+        *at += n;
+        frames
+    }
+
+    /// One editor frame with no audio thread: drains the output copy into the shown analyzer.
+    fn drain_frame(st: &mut State) {
+        let ctx = nih_plug_egui::egui::Context::default();
+        let raw = nih_plug_egui::egui::RawInput { predicted_dt: 1.0 / 60.0, ..Default::default() };
+        let _ = ctx.run(raw, |ctx| drain_analyzer(ctx, st));
+    }
+
+    /// Going live restarts the analysis from the newest audio. The frames the copy held while the page
+    /// was away are not fed, the holds and peaks of the earlier live session fall to the floor, frames
+    /// written after entry reach the analyzer, and once a frame drains nothing the copy stops at the
+    /// lease's end.
+    #[test]
+    fn going_live_restarts_the_analysis_from_the_newest_audio() {
+        let mut st = state();
+        st.hub.analyzer.set_rate(48_000.0);
+        let mut at = 0;
+        // A live session: two seconds of a loud tone, one 1/60 s block per frame.
+        for _ in 0..120 {
+            st.hub.analyzer.write(&tone_frames(&mut at, 800, 0.5));
+            drain_frame(&mut st);
+        }
+        assert!(st.native_ui.analyzer.view().hold.iter().any(|&db| db > -20.0), "the live session held the tone");
+
+        // Away from the page no frame drains. The lease still covers the next 0.5 s the copy takes.
+        st.analyzer_drained = None;
+        for _ in 0..30 {
+            st.hub.analyzer.write(&tone_frames(&mut at, 800, 0.5));
+        }
+
+        // Back on the page: the frames written meanwhile do not reach the analyzer.
+        drain_frame(&mut st);
+        let view = st.native_ui.analyzer.view();
+        assert!(view.hold.iter().all(|&db| db < -60.0), "the holds fell to the floor on entry");
+        assert!(view.curve.iter().all(|&db| db < -60.0), "the spectrum fell to the floor on entry");
+        assert!(view.meters.iter().all(|m| m.peak_db < -100.0), "the meter peaks fell to the floor on entry");
+
+        // Frames written after entry reach the analyzer.
+        for _ in 0..30 {
+            st.hub.analyzer.write(&tone_frames(&mut at, 800, 0.5));
+            drain_frame(&mut st);
+        }
+        let rms = st.native_ui.analyzer.view().meters[0].rms_db;
+        assert!(rms > -20.0, "frames after entry reach the analyzer: {rms} dB");
+
+        // Away again: the last drain renewed the lease 0.5 s ahead, so the copy takes exactly that
+        // much and stops at the lease end. The block that follows the end is dropped whole, and its
+        // mark sits at the end, so the reader gets an overrun and no frame from before the cut.
+        st.analyzer_drained = None;
+        let start = st.analyzer_cursor;
+        let mut cursor = start;
+        let mut out = Vec::new();
+        st.hub.analyzer.write(&tone_frames(&mut at, 24_000, 0.5));
+        st.hub.analyzer.write(&tone_frames(&mut at, 24_000, 0.5));
+        assert!(matches!(
+            st.hub.analyzer.read_since(&mut cursor, &mut out),
+            crate::analyzer::tap::Read::Overrun { .. }
+        ));
+        assert!(out.is_empty(), "no frame from before the lease's end");
+        assert_eq!(cursor, start + 24_000, "the copy took exactly 0.5 s");
+        st.hub.analyzer.write(&tone_frames(&mut at, 24_000, 0.5));
+        st.hub.analyzer.read_since(&mut cursor, &mut out);
+        assert!(out.is_empty(), "a write past the lease copies nothing");
+        assert_eq!(cursor, start + 24_000, "the cursor does not move past the lease's end");
+    }
+
+    /// Reopening the editor starts the analysis afresh: the window's build clears the drain flag, so
+    /// the first frame after it restarts the analysis instead of showing the holds of the last session.
+    #[test]
+    fn reopening_the_editor_does_not_show_the_old_analysis() {
+        let ctx = nih_plug_egui::egui::Context::default();
+        let mut st = state();
+        st.hub.analyzer.set_rate(48_000.0);
+        let mut at = 0;
+        for _ in 0..120 {
+            st.hub.analyzer.write(&tone_frames(&mut at, 800, 0.5));
+            drain_frame(&mut st);
+        }
+        assert!(st.native_ui.analyzer.view().hold.iter().any(|&db| db > -20.0), "the session held the tone");
+
+        // The editor window closes and reopens: its build runs, and no frame drains meanwhile.
+        build(&ctx, &mut st);
+        drain_frame(&mut st);
+        let view = st.native_ui.analyzer.view();
+        assert!(view.hold.iter().all(|&db| db < -60.0), "the holds of the old session fell to the floor on reopening");
+        assert!(view.curve.iter().all(|&db| db < -60.0), "the spectrum of the old session fell to the floor on reopening");
     }
 
     pub(super) fn state() -> State {

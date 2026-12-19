@@ -9,6 +9,7 @@
 //! the engine's ring and converts them to the host rate. Boot, snapshot load and resampler
 //! construction happen in `initialize` or on the editor's thread.
 
+mod analyzer;
 mod buffer;
 mod clock;
 mod compile_backlog;
@@ -495,6 +496,7 @@ impl<K: Kind> Plugin for Vxt<K> {
         self.has_main_input = audio_io_layout.main_input_channels.is_some();
         self.sample_rate = f64::from(buffer_config.sample_rate);
         self.mute.set_sample_rate(buffer_config.sample_rate);
+        self.hub.analyzer.set_rate(buffer_config.sample_rate);
         let max_block = buffer_config.max_buffer_size as usize;
         self.scratch = vec![[0.0; 2]; max_block];
         self.in_scratch = vec![[0.0; 2]; max_block];
@@ -675,6 +677,7 @@ impl<K: Kind> Plugin for Vxt<K> {
             frame[0] *= g;
             frame[1] *= g;
         }
+        self.hub.analyzer.write(&self.scratch[..n]);
 
         let channels = buffer.as_slice();
         if let [left, right] = channels {

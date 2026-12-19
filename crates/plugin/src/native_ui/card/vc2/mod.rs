@@ -21,13 +21,14 @@ pub(crate) mod params;
 
 use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
 
-use super::{BODY_MARGIN, CardUiState, Param, STATUS_GAP};
+use super::{ANALYZER_PAGE, BODY_MARGIN, CardUiState, Param, STATUS_GAP};
 use crate::native_ui::kit::{self, RingSize};
+use crate::native_ui::page_analyzer;
 use crate::native_ui::theme::{self, font_mono};
 use crate::native_ui::{NativeAction, stepper_entry, stepper_item, status_typing_key, tenths_text, typed};
 
 /// The navigation words, in order: the page index is the position here.
-const PAGES: [&str; 7] = ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX"];
+const PAGES: [&str; 8] = ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX", "ANALYZER"];
 
 /// The editor's page and selections, kept while the editor is closed.
 #[derive(Default)]
@@ -65,6 +66,7 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut
             4 => page_vocoder::draw(ui, content, st, actions),
             5 => page_eq::draw(ui, content, st, actions),
             6 => page_fx::draw(ui, content, st, actions),
+            ANALYZER_PAGE => page_analyzer::draw(ui, content, &mut st.analyzer, &mut st.analyzer_page),
             _ => page_home::draw(ui, content, st, actions),
         }
     }
@@ -252,7 +254,7 @@ mod tests {
         ctx.set_fonts(crate::skin::fonts());
         let mut st = sample_card();
         assert!(st.has_state, "the sample image is complete");
-        for (page, carrier) in [(0, 0), (1, 0), (2, 0), (2, 1), (2, 2), (3, 0), (4, 0), (5, 0), (6, 0)] {
+        for (page, carrier) in [(0, 0), (1, 0), (2, 0), (2, 1), (2, 2), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0)] {
             st.vc2.page = page;
             st.vc2.carrier = carrier;
             let raw = egui::RawInput { screen_rect: Some(screen()), ..Default::default() };
@@ -342,11 +344,11 @@ mod tests {
         assert_eq!(bytes[11], 70, "the value");
     }
 
-    /// The VC-2 navigation line: its seven pages, then SETUP, and the labels fit the 640 pt screen.
+    /// The VC-2 navigation line: its eight pages, then SETUP, and the labels fit the 640 pt screen.
     #[test]
     fn the_nav_lists_the_pages_then_setup_and_fits_the_screen() {
         let labels = crate::native_ui::nav_labels(&PAGES);
-        assert_eq!(labels, ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX", "SETUP"]);
+        assert_eq!(labels, ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX", "ANALYZER", "SETUP"]);
         assert!(crate::native_ui::kit::nav_labels_fit(&labels, 640.0, crate::native_ui::BODY_MARGIN));
     }
 
@@ -387,5 +389,41 @@ mod tests {
         let mut s = crate::native_ui::typed::harness::Screen::new();
         type_over_status(&mut s, &mut st, "vc2_status_tempo", "128.5");
         assert_eq!(params::tempo_x10(&st), 1285);
+    }
+
+    /// A click on the eighth navigation item selects the ANALYZER page (index 7), and that page draws.
+    /// The spot is found by trying the strip's points.
+    #[test]
+    fn the_eighth_nav_item_selects_the_analyzer_page() {
+        let hit = (24..616).step_by(4).map(|x| Pos2::new(x as f32, 460.0)).find(|&at| {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::skin::fonts());
+            let mut st = sample_card();
+            let events = vec![egui::Event::PointerMoved(at)];
+            let raw = egui::RawInput { screen_rect: Some(screen()), events, predicted_dt: 1.0 / 60.0, ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    let _ = draw(ui, screen(), &mut st, true, false);
+                });
+            });
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for events in [vec![press(true)], vec![press(false)]] {
+                let raw = egui::RawInput { screen_rect: Some(screen()), events, predicted_dt: 1.0 / 60.0, ..Default::default() };
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                        let _ = draw(ui, screen(), &mut st, true, false);
+                    });
+                });
+            }
+            st.vc2.page == ANALYZER_PAGE
+        });
+        assert!(hit.is_some(), "some point of the navigation line selects the ANALYZER page");
+        assert_eq!(PAGES[ANALYZER_PAGE], "ANALYZER");
+        assert_eq!(crate::native_ui::nav_click(ANALYZER_PAGE, false).0, Some(ANALYZER_PAGE));
     }
 }

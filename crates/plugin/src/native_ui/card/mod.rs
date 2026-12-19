@@ -31,7 +31,13 @@ use nih_plug_egui::egui::{self, CornerRadius, Pos2, Rect, Vec2};
 use vxt_engine::card_sysex::{self, Model};
 use vxt_engine::{CardImage, PatchNames};
 
+use crate::analyzer::analysis::Analyzer;
+use super::page_analyzer::PageState;
+
 pub(crate) use page_patches::patches_page;
+
+/// The index of the ANALYZER page in both cards' navigation: the eighth, after their seven pages.
+pub(crate) const ANALYZER_PAGE: usize = 7;
 use random_run::CardRandom;
 use crate::native_ui::random_run::RunKind;
 
@@ -159,6 +165,10 @@ pub struct CardUiState {
     pub names_generation: u64,
     /// The RANDOM state: the AMOUNT slider, the run in progress and the UNDO snapshot.
     pub random: CardRandom,
+    /// The HD ANALYZER page's analysis of the output, fed by the editor while the page is live.
+    pub(crate) analyzer: Analyzer,
+    /// The HD ANALYZER page's own state, shared by both cards.
+    pub(crate) analyzer_page: PageState,
     /// Whether the audio thread reports the output muted, set by the editor each frame.
     pub audio_muted: bool,
     /// The number of MIDI messages the engine has still to send, set by the editor each frame.

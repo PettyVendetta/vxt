@@ -18,6 +18,7 @@ pub mod card;
 pub mod kit;
 mod matrix_labels;
 mod page_amp;
+pub(crate) mod page_analyzer;
 pub(crate) mod page_filter;
 mod page_fx;
 mod page_home;
@@ -40,6 +41,9 @@ use crate::controller::ControllerEdit;
 use crate::gain::{self, Gain, GainEdit};
 use theme::font_mono;
 
+use crate::analyzer::analysis::Analyzer;
+use page_analyzer::PageState;
+
 /// Pages of the HD editor, in navigation order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -51,10 +55,11 @@ pub enum Page {
     Amp,
     Fx,
     Matrix,
+    Analyzer,
 }
 
 impl Page {
-    pub const ALL: [Self; 7] = [Self::Home, Self::Patches, Self::Osc, Self::Filter, Self::Amp, Self::Fx, Self::Matrix];
+    pub const ALL: [Self; 8] = [Self::Home, Self::Patches, Self::Osc, Self::Filter, Self::Amp, Self::Fx, Self::Matrix, Self::Analyzer];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -66,6 +71,7 @@ impl Page {
             Self::Amp => "AMP",
             Self::Fx => "FX",
             Self::Matrix => "MATRIX",
+            Self::Analyzer => "ANALYZER",
         }
     }
 }
@@ -245,6 +251,10 @@ pub struct NativeUiState {
     loading_patch: Option<(u16, Instant)>,
     /// The random patch run in progress, and the undo snapshot.
     random: random_run::RandomRun,
+    /// The HD ANALYZER page's analysis of the output, fed by the editor while the page is live.
+    pub(crate) analyzer: Analyzer,
+    /// The HD ANALYZER page's own state: its spectrum tab and whether it follows the output.
+    pub(crate) analyzer_page: PageState,
 }
 
 impl Default for NativeUiState {
@@ -270,6 +280,8 @@ impl Default for NativeUiState {
             sysex_queued: 0,
             loading_patch: None,
             random: random_run::RandomRun::default(),
+            analyzer: Analyzer::new(),
+            analyzer_page: PageState::default(),
         }
     }
 }
@@ -454,16 +466,16 @@ const LEVEL_RING_R: f32 = 6.0;
 /// Width the level rings take in a status line, with the gap that follows them.
 pub(crate) const LEVEL_RINGS_SPAN: f32 = LEVEL_CELL_W[0] + LEVEL_CELL_W[1] + LEVEL_CELL_GAP + STATUS_GAP;
 
-/// The navigation item of SETUP: the eighth, after the editor's seven pages.
-pub(crate) const SETUP_ITEM: usize = 7;
+/// The navigation item of SETUP: the ninth, after the editor's eight pages.
+pub(crate) const SETUP_ITEM: usize = 8;
 /// The label of SETUP in a navigation line.
 pub(crate) const SETUP_LABEL: &str = "SETUP";
 
-/// The labels of a navigation line: the editor's seven pages, then SETUP.
+/// The labels of a navigation line: the editor's eight pages, then SETUP.
 #[must_use]
-pub(crate) fn nav_labels(pages: &[&'static str; 7]) -> [&'static str; 8] {
-    let mut labels = [SETUP_LABEL; 8];
-    labels[..7].copy_from_slice(pages);
+pub(crate) fn nav_labels(pages: &[&'static str; 8]) -> [&'static str; 9] {
+    let mut labels = [SETUP_LABEL; 9];
+    labels[..8].copy_from_slice(pages);
     labels
 }
 
@@ -485,7 +497,7 @@ pub(crate) fn nav_line_with_setup(
     ui: &mut egui::Ui,
     id: &str,
     rect: Rect,
-    pages: &[&'static str; 7],
+    pages: &[&'static str; 8],
     page: usize,
     setup: bool,
     actions: &mut Vec<NativeAction>,
@@ -544,6 +556,7 @@ pub fn draw(
             Page::Amp => page_amp::draw(&mut child, content, state, catalog, &mut actions),
             Page::Fx => page_fx::draw(&mut child, content, state, catalog, &mut actions),
             Page::Matrix => page_matrix::draw(&mut child, content, state, catalog, &mut actions),
+            Page::Analyzer => page_analyzer::draw(&mut child, content, &mut state.analyzer, &mut state.analyzer_page),
         }
 
         // Inline overlay picker (PCM waveform or MFX list), if open.
@@ -985,7 +998,7 @@ fn set_tempo(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, raw: i3
     }
 }
 
-/// Navigation line: the seven pages and SETUP spread across the bottom at the body margins (see
+/// Navigation line: the eight pages and SETUP spread across the bottom at the body margins (see
 /// `kit::nav_line`).
 fn draw_nav(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, setup: bool, actions: &mut Vec<NativeAction>) {
     let pages = Page::ALL.map(Page::label);
@@ -1176,7 +1189,7 @@ pub(crate) mod tests {
     }
 
     /// Every page and sub-selection the editor can show: (name, page, OSC selection, COSM selection).
-    const VIEWS: [(&str, Page, OscSel, CosmSel); 10] = [
+    const VIEWS: [(&str, Page, OscSel, CosmSel); 11] = [
         ("home", Page::Home, OscSel::One, CosmSel::One),
         ("patches", Page::Patches, OscSel::One, CosmSel::One),
         ("osc1", Page::Osc, OscSel::One, CosmSel::One),
@@ -1187,6 +1200,7 @@ pub(crate) mod tests {
         ("amp", Page::Amp, OscSel::One, CosmSel::One),
         ("fx", Page::Fx, OscSel::One, CosmSel::One),
         ("matrix", Page::Matrix, OscSel::One, CosmSel::One),
+        ("analyzer", Page::Analyzer, OscSel::One, CosmSel::One),
     ];
 
     fn set_view(st: &mut NativeUiState, page: Page, osc: OscSel, cosm: CosmSel) {
@@ -1437,11 +1451,35 @@ pub(crate) mod tests {
         ui_state.engine.light = EngineLight::Ready;
         let mut atlas = Atlas::default();
 
+        // HD ANALYZER: 2 s of a 110 Hz saw and a 2.2 kHz sine at -12 dB, fed in 1/60 s blocks before
+        // the pages are drawn, so the analyzer page shows them.
+        let rate = 48_000.0_f32;
+        let block = 800_usize;
+        for b in 0..120_usize {
+            let frames: Vec<[f32; 2]> = (0..block)
+                .map(|i| {
+                    let t = ((b * block + i) as f32) / rate;
+                    let saw = 0.5 * (2.0 * (110.0 * t).fract() - 1.0);
+                    let sine = 0.251 * (std::f32::consts::TAU * 2200.0 * t).sin();
+                    [saw + sine, saw + sine]
+                })
+                .collect();
+            ui_state.analyzer.feed(&frames, crate::analyzer::tap::Read::Fresh { rate });
+            ui_state.analyzer.advance(1.0 / 60.0);
+        }
+
         for (name, page, osc, cosm) in VIEWS {
             set_view(&mut ui_state, page, osc, cosm);
             let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
             write_png(&out_dir.join(format!("native_ui_{name}.png")), 1280, 960, &rgba);
         }
+
+        // The analyzer's 1/3-octave tab, on the full screen.
+        set_view(&mut ui_state, Page::Analyzer, OscSel::One, CosmSel::One);
+        ui_state.analyzer_page.tab = page_analyzer::Tab::Thirds;
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_analyzer_thirds.png"), 1280, 960, &rgba);
+        ui_state.analyzer_page.tab = page_analyzer::Tab::Fft;
 
         // A long patch name, to check that HOME shrinks and clips the name instead of overflowing.
         ui_state.local.patch_name = "Extremely Long Patch Name That Keeps On Going For A While".into();
@@ -1469,6 +1507,7 @@ pub(crate) mod tests {
         write_png(&out_dir.join("native_ui_home_undoing.png"), 1280, 960, &rgba);
         finish_run(&mut ui_state);
         ui_state.audio_muted = false;
+
     }
 
     /// Starts a run (`start`) with the output muted, lets its first tick queue the writes, and sets
@@ -1652,12 +1691,32 @@ pub(crate) mod tests {
         assert_eq!(compiling_label(99.6), "COMPILING 100%");
     }
 
-    /// The V-Synth navigation line: its seven pages, then SETUP, and the labels fit the 640 pt screen.
+    /// The V-Synth navigation line: its eight pages, then SETUP, and the labels fit the 640 pt screen.
     #[test]
     fn the_v_synth_nav_lists_its_pages_then_setup_and_fits_the_screen() {
         let labels = nav_labels(&Page::ALL.map(Page::label));
-        assert_eq!(labels, ["HOME", "PATCHES", "OSC", "FILTER", "AMP", "FX", "MATRIX", "SETUP"]);
+        assert_eq!(labels, ["HOME", "PATCHES", "OSC", "FILTER", "AMP", "FX", "MATRIX", "ANALYZER", "SETUP"]);
         assert!(kit::nav_labels_fit(&labels, 640.0, BODY_MARGIN));
+    }
+
+    /// A click on the navigation line's ANALYZER item shows the analyzer page. The spot is found by
+    /// trying the strip's points, as the picker test does.
+    #[test]
+    fn clicking_analyzer_shows_the_page() {
+        let hit = (24..616).step_by(4).map(|x| Pos2::new(x as f32, 460.0)).find(|&at| {
+            let (mut st, catalog) = sample_state();
+            click_at(&mut st, &catalog, at);
+            st.page == Page::Analyzer
+        });
+        assert!(hit.is_some(), "some point of the navigation line selects the ANALYZER page");
+    }
+
+    /// SETUP is the ninth item: the click that opens it is the one after the analyzer's.
+    #[test]
+    fn setup_is_the_ninth_item() {
+        assert_eq!(SETUP_ITEM, 8);
+        assert!(matches!(nav_click(8, false), (None, Some(NativeAction::SetSetup(true)))));
+        assert!(matches!(nav_click(7, true), (Some(7), Some(NativeAction::SetSetup(false)))));
     }
 
     /// With SETUP open the V-Synth editor leaves its body empty for SETUP's page, and its navigation
