@@ -78,7 +78,8 @@ impl Tap {
             return;
         }
         let room = usize::try_from(end - at).unwrap_or(usize::MAX);
-        for chunk in frames[..frames.len().min(room)].chunks(PUBLISH_CHUNK) {
+        let take = frames.len().min(room);
+        for chunk in frames[..take].chunks(PUBLISH_CHUNK) {
             // Orders the previous publish before these stores, for a reader that sees one of them.
             fence(Ordering::Release);
             for (k, frame) in chunk.iter().enumerate() {
@@ -88,6 +89,11 @@ impl Tap {
             }
             at += chunk.len() as u64;
             self.written.store(at, Ordering::Release);
+        }
+        // The block crossed the lease end: mark the cut, so a renew that reopens the copy cannot hide
+        // the gap. Frames written after it are published later, so a reader that sees them sees this.
+        if take < frames.len() {
+            self.restart.fetch_max(at, Ordering::Relaxed);
         }
     }
 
@@ -159,6 +165,7 @@ fn slot(index: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(debug_assertions)]
     use assert_no_alloc::assert_no_alloc;
 
     const RATE: f32 = 48_000.0;
@@ -210,8 +217,31 @@ mod tests {
         tap.write(&numbered(0, 30_000));
         let mut cursor = 0;
         let mut out = Vec::new();
-        tap.read_since(&mut cursor, &mut out);
-        assert_eq!(out, numbered(0, 24_000));
+        // The copy stopped at the lease end, and the run ends there too: the read spans the gap.
+        assert!(matches!(tap.read_since(&mut cursor, &mut out), Read::Overrun { .. }));
+        assert_eq!(cursor, 24_000);
+        assert!(out.is_empty(), "no frame from after the lease end");
+    }
+
+    /// A renew that loaded the frames-written count before a block crossed the lease end, and stored
+    /// its lease after the cut, reopens the copy with no restart of its own. The cut itself must mark
+    /// the gap, so the reader after it gets an overrun and only the frames written past the cut.
+    #[test]
+    fn a_block_crossing_the_lease_end_marks_the_cut() {
+        let tap = Tap::new();
+        tap.set_rate(RATE);
+        tap.renew_lease(0.5);
+        let mut cursor = 0;
+        let mut out = Vec::new();
+        tap.write(&numbered(0, 23_000));
+        assert!(matches!(tap.read_since(&mut cursor, &mut out), Read::Fresh { .. }));
+        // The racing renew's load saw 23 000 frames written. The block below crosses the lease end at 24 000.
+        tap.write(&numbered(23_000, 3_000));
+        tap.lease_end.store(23_000 + 24_000, Ordering::Relaxed);
+        tap.write(&numbered(900_000, 500));
+        out.clear();
+        assert!(matches!(tap.read_since(&mut cursor, &mut out), Read::Overrun { .. }));
+        assert_eq!(out, numbered(900_000, 500));
     }
 
     #[test]
