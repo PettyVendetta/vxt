@@ -196,9 +196,12 @@ pub struct NativeUiState {
     pub active_zone: u8,
     /// Local optimistic copy of the live synth state.
     pub local: SynthState,
-    /// The state the loaded patch came with, cloned when a patch is adopted in
-    /// [`NativeUiState::sync_from_engine_at`]. `None` until one is.
+    /// The state the loaded patch came with: while `following`, every state the sync adopts. `None` until
+    /// one is.
     reference: Option<SynthState>,
+    /// Whether the reference follows the engine. Set by a patch selection, an engine-reported patch change,
+    /// a reset and the first sync; cleared by the first local edit (see [`NativeUiState::emit`]).
+    following: bool,
     /// Whether `local` has been seeded from the engine at least once.
     pub has_state: bool,
     /// Last `SynthState::generation` accepted from the engine.
@@ -241,6 +244,7 @@ impl Default for NativeUiState {
             active_zone: 0,
             local: SynthState::default(),
             reference: None,
+            following: false,
             has_state: false,
             engine_generation: 0,
             last_local_edit: None,
@@ -290,6 +294,7 @@ impl NativeUiState {
     /// Clear cached state when a new engine starts (e.g. package or card switch).
     pub fn reset(&mut self) {
         self.reference = None;
+        self.following = true;
         self.has_state = false;
         self.engine_generation = 0;
         self.last_local_edit = None;
@@ -335,6 +340,9 @@ impl NativeUiState {
         if patch_changed || settled {
             self.engine_generation = st.generation;
             if patch_changed {
+                self.following = true;
+            }
+            if self.following && self.reference.as_ref() != Some(&st) {
                 self.reference = Some(st.clone());
             }
             self.local = st;
@@ -354,6 +362,7 @@ impl NativeUiState {
     /// Record a local optimistic change and emit its Roland `SysEx` / MIDI message.
     pub(crate) fn emit(&mut self, actions: &mut Vec<NativeAction>, bytes: Vec<u8>) {
         self.last_local_edit = Some(Instant::now());
+        self.following = false;
         if bytes != self.last_sent_midi {
             self.last_sent_midi.clone_from(&bytes);
             actions.push(NativeAction::MidiRaw(bytes));
@@ -379,6 +388,7 @@ impl NativeUiState {
         // The undo snapshot and any run belong to the patch that is leaving.
         self.random.forget();
         self.local.patch_num = p;
+        self.following = true;
         if let Some(entry) = catalog.and_then(|c| c.patches.get(usize::from(p))) {
             entry.name.clone_into(&mut self.local.patch_name);
         }
@@ -955,6 +965,23 @@ pub(crate) mod tests {
         (st, catalog)
     }
 
+    /// Choosing a patch in the UI takes its reference: the engine's report of it becomes the reference,
+    /// though the local copy already names the patch.
+    #[test]
+    fn selecting_a_patch_from_the_ui_takes_its_reference() {
+        let patch = |patch_num: u16, generation: u64, level: u8| {
+            let mut st = SynthState { patch_num, generation, ..SynthState::default() };
+            st.zones[0].tva_level = level;
+            st
+        };
+        let mut st = NativeUiState::default();
+        st.sync_from_engine(Some(patch(3, 1, 100)), false);
+        let mut actions = Vec::new();
+        st.select_patch(&mut actions, 4, None);
+        st.sync_from_engine(Some(patch(4, 2, 60)), false);
+        assert_eq!(st.stored(), &patch(4, 2, 60));
+    }
+
     /// The reference is the state a patch loaded with: a settled sync of the same patch keeps it, and
     /// the next patch replaces it.
     #[test]
@@ -968,8 +995,11 @@ pub(crate) mod tests {
         st.sync_from_engine(Some(patch(3, 1, 100)), false);
         assert_eq!(st.stored(), &patch(3, 1, 100));
 
-        // The user turns the level; a settled report of the same patch does not replace the loaded one.
-        st.sync_from_engine(Some(patch(3, 2, 20)), false);
+        // The user's first edit ends the following; a settled report of the same patch then does not
+        // replace the loaded one.
+        let mut actions = Vec::new();
+        st.emit(&mut actions, vec![0xF0, 0xF7]);
+        st.sync_from_engine_at(Some(patch(3, 2, 20)), false, Instant::now() + Duration::from_secs(1));
         assert_eq!(st.local.zones[0].tva_level, 20);
         assert_eq!(st.stored().zones[0].tva_level, 100);
 

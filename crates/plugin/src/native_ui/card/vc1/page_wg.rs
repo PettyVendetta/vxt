@@ -157,4 +157,19 @@ mod tests {
 
     /// The base of the partial the PCM test edits.
     const PCM_BASE: usize = 0;
+
+    /// Alt-click on the PCM wave returns it to the reference byte the card loaded with, not to 0.
+    #[test]
+    fn alt_click_returns_the_pcm_wave_to_the_loaded_byte() {
+        let mut s = Screen::new();
+        let mut st = sample_state(Model::Vc1, |_| 40);
+        let mut actions = Vec::new();
+        let param = p::P_PCM.at(PCM_BASE);
+        st.set(&mut actions, param.offset, 90);
+        actions.clear();
+        s.frame(vec![], Modifiers::NONE, |ui| pcm_hero(ui, content(), &mut st, &mut actions, PCM_BASE));
+        s.frame(click(numeral_point(), Modifiers::ALT), Modifiers::ALT, |ui| pcm_hero(ui, content(), &mut st, &mut actions, PCM_BASE));
+        assert_eq!(st.value(&param), 40);
+        assert!(!actions.is_empty(), "the reset is sent to the card");
+    }
 }
