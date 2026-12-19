@@ -7,8 +7,9 @@
 //! no store. The editor renews the lease each time it reads, so the copy stops once the editor
 //! stops asking.
 //!
-//! A run starts again (a restart marker) when the lease is renewed after it ran out, and when the
-//! rate changes. A reader behind the marker gets an overrun and no frame from before it, and so
+//! A run starts again (a restart marker) when the lease is renewed after it ran out, when the rate
+//! changes, and when the lease end cuts the audio, whether a block is truncated there or dropped
+//! whole. A reader behind the marker gets an overrun and no frame from before it, and so
 //! does a reader that has read right up to the marker, because the gap comes after its last frame.
 //! So a stall or a rate change is never played back as live audio. The editor calls
 //! [`Tap::renew_lease`] before every read.
@@ -70,11 +71,17 @@ impl Tap {
         self.rate.store(hz.to_bits(), Ordering::Release);
     }
 
-    /// Copies `frames` up to the lease end. Called by the audio thread once per block.
+    /// Copies `frames` up to the lease end. Called by the audio thread once per block. Every frame
+    /// dropped past the lease end is marked before any later frame is published, so a reader that
+    /// sees a later frame also sees the mark. With no lease held, the first dropped block marks the
+    /// cut, and each later one only loads: no read-modify-write happens after the first.
     pub(crate) fn write(&self, frames: &[[f32; 2]]) {
         let end = self.lease_end.load(Ordering::Relaxed);
         let mut at = self.written.load(Ordering::Relaxed);
         if at >= end {
+            if !frames.is_empty() && self.restart.load(Ordering::Relaxed) < at {
+                self.restart.fetch_max(at, Ordering::Relaxed);
+            }
             return;
         }
         let room = usize::try_from(end - at).unwrap_or(usize::MAX);
@@ -259,6 +266,40 @@ mod tests {
         assert_eq!(out, numbered(total - out.len(), out.len()));
     }
 
+    /// A whole block dropped past the lease end must mark the cut. The stale renew below reopens the
+    /// copy with no restart of its own, as in the race where it loads the count before the lease ends.
+    #[test]
+    fn a_whole_dropped_block_marks_the_gap() {
+        let tap = Tap::new();
+        tap.set_rate(RATE);
+        tap.renew_lease(0.5);
+        tap.write(&numbered(0, 24_000));
+        tap.write(&numbered(24_000, 480));
+        tap.lease_end.store(24_000 + 480, Ordering::Relaxed);
+        tap.write(&numbered(900_000, 480));
+        let mut cursor = 24_000;
+        let mut out = Vec::new();
+        assert!(matches!(tap.read_since(&mut cursor, &mut out), Read::Overrun { .. }));
+        assert_eq!(out, numbered(900_000, 480));
+    }
+
+    /// An idle tap marks the cut once. After the first dropped block, the restart stays at the frame
+    /// count, and later dropped blocks leave it unchanged.
+    #[test]
+    fn an_idle_tap_marks_once() {
+        let tap = Tap::new();
+        tap.set_rate(RATE);
+        tap.renew_lease(0.5);
+        tap.write(&numbered(0, 24_000));
+        let block = numbered(24_000, 480);
+        for _ in 0..100 {
+            tap.write(&block);
+        }
+        assert_eq!(tap.restart.load(Ordering::Relaxed), 24_000);
+        tap.write(&block);
+        assert_eq!(tap.restart.load(Ordering::Relaxed), 24_000);
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     fn writing_does_not_allocate() {
@@ -268,6 +309,16 @@ mod tests {
         assert_no_alloc(|| tap.write(&block));
         tap.renew_lease(1.0);
         assert_no_alloc(|| tap.write(&block));
+        // The dropped path: a lease of 24 000 frames, filled exactly, then a block past its end.
+        let tap = Tap::new();
+        tap.set_rate(RATE);
+        tap.renew_lease(0.5);
+        tap.write(&numbered(0, 24_000));
+        assert_no_alloc(|| tap.write(&block));
+        // The truncated path: a renew that reopens the copy, then a block that crosses its end.
+        tap.renew_lease(0.5);
+        let crossing = numbered(24_000, 30_000);
+        assert_no_alloc(|| tap.write(&crossing));
     }
 
     #[test]
