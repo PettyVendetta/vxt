@@ -2,8 +2,8 @@
 //!
 //! Write protection differs per OS. arm64 macOS uses one `MAP_JIT` mapping whose write access is
 //! toggled per thread (write xor execute, per thread). `x86_64` macOS uses a plain RWX `MAP_JIT`
-//! mapping, and keeps the chunks of dropped arenas mapped for reuse (see `os::POOL`). Linux and
-//! Windows map the same pages twice, a writable view and an executable view. In every case
+//! mapping; under Rosetta it keeps the chunks of dropped arenas mapped for reuse (see `os::Pool`).
+//! Linux and Windows map the same pages twice, a writable view and an executable view. In every case
 //! publishing a block never changes the protection of memory other threads are running. One
 //! thread owns the arena at a time; every thread can run what it published.
 
@@ -110,23 +110,73 @@ mod os {
         unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
     }
 
-    /// x86-64 only: chunks an arena gave back, as `(address, length)`, kept mapped and handed out
-    /// again instead of being unmapped. Under Rosetta, new code mapped at an address whose old
-    /// mapping was unmapped can keep running the old code's translation; writing new code over a
-    /// mapping that stays mapped is a change Rosetta detects. The pool never shrinks: it holds at
-    /// most as many chunks as were alive at once.
+    /// Whether this process runs under Rosetta (`sysctl.proc_translated` is 1), read once. A
+    /// failed read counts as native.
     #[cfg(target_arch = "x86_64")]
-    static POOL: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    pub(super) fn translated() -> bool {
+        static TRANSLATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *TRANSLATED.get_or_init(|| {
+            let mut value: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>();
+            // SAFETY: a NUL-terminated name, an output buffer of `len` bytes that lives for the
+            // call, and no new value.
+            let r = unsafe {
+                libc::sysctlbyname(
+                    c"sysctl.proc_translated".as_ptr(),
+                    (&raw mut value).cast(),
+                    &raw mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            r == 0 && value == 1
+        })
+    }
+
+    /// Under Rosetta only: the addresses of [`CHUNK`](super::CHUNK)-sized chunks that arenas gave
+    /// back, kept mapped and handed out again instead of being unmapped. Under Rosetta, new code
+    /// mapped at an address whose old mapping was unmapped can keep running the old code's
+    /// translation (seen as a fragment running another fragment's steps after a flush); writing new
+    /// code over a mapping that stays mapped is a change Rosetta detects. Native Intel Macs keep
+    /// unmapping. The pool never shrinks: it holds at most as many 4 MiB chunks as were alive at
+    /// once. Chunks of any other length (one large block each) are unmapped as usual.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) struct Pool(std::sync::Mutex<Vec<usize>>);
+
+    #[cfg(target_arch = "x86_64")]
+    impl Pool {
+        pub(super) const fn new() -> Pool {
+            Pool(std::sync::Mutex::new(Vec::new()))
+        }
+
+        pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, Vec<usize>> {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    static POOL: Pool = Pool::new();
 
     pub(super) fn map(len: usize) -> Result<Chunk, String> {
         #[cfg(target_arch = "x86_64")]
+        return map_in(&POOL, len);
+        #[cfg(not(target_arch = "x86_64"))]
+        mmap(len)
+    }
+
+    /// [`map`] taking pooled chunks from `pool` (see [`Pool`]).
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn map_in(pool: &Pool, len: usize) -> Result<Chunk, String> {
+        if len == super::CHUNK
+            && translated()
+            && let Some(p) = pool.lock().pop()
         {
-            let mut pool = POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(i) = pool.iter().position(|&(_, l)| l == len) {
-                let (p, _) = pool.swap_remove(i);
-                return Ok(Chunk { rw: p as *mut u8, rx: p as *mut u8, len });
-            }
+            return Ok(Chunk { rw: p as *mut u8, rx: p as *mut u8, len });
         }
+        mmap(len)
+    }
+
+    fn mmap(len: usize) -> Result<Chunk, String> {
         // SAFETY: an anonymous private mapping with a null hint; the result is checked.
         let p = unsafe {
             libc::mmap(
@@ -144,15 +194,30 @@ mod os {
         Ok(Chunk { rw: p.cast(), rx: p.cast(), len })
     }
 
-    #[cfg(target_arch = "x86_64")]
     pub(super) unsafe fn unmap(c: &Chunk) {
-        // The caller guarantees nothing runs code from `c` any more; it stays mapped for reuse.
-        POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((c.rx as usize, c.len));
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the caller's contract, passed on.
+        unsafe {
+            unmap_into(&POOL, c);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        // SAFETY: the caller guarantees `c` is a live mapping from `map`.
+        unsafe {
+            libc::munmap(c.rx.cast(), c.len);
+        }
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
-    pub(super) unsafe fn unmap(c: &Chunk) {
-        // SAFETY: the caller guarantees `c` is a live mapping from `map`.
+    /// [`unmap`] giving pooled chunks to `pool` (see [`Pool`]).
+    ///
+    /// # Safety
+    /// `c` is a live mapping from [`map_in`] that no thread runs code from any more.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) unsafe fn unmap_into(pool: &Pool, c: &Chunk) {
+        if c.len == super::CHUNK && translated() {
+            pool.lock().push(c.rx as usize);
+            return;
+        }
+        // SAFETY: the caller guarantees `c` is a live mapping from `map_in`.
         unsafe { libc::munmap(c.rx.cast(), c.len) };
     }
 
@@ -441,6 +506,45 @@ mod tests {
             ack_tx.send(()).unwrap();
         }
         worker.join().unwrap();
+    }
+
+    /// The Rosetta workaround is on when the process is translated: a chunk given back is the next
+    /// chunk handed out, at the same address, while a chunk of another length is unmapped. This
+    /// goes through `os::map_in`/`os::unmap_into`, the path `Arena::publish` and `Arena`'s drop
+    /// take, with a pool of its own: the process-wide pool is shared with tests running in
+    /// parallel, which could take the chunk in between.
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[test]
+    fn under_rosetta_a_dropped_chunk_is_the_next_one_handed_out() {
+        if !os::translated() {
+            // Native Intel Mac: chunks are unmapped as usual, nothing to check.
+            return;
+        }
+        let pool = os::Pool::new();
+        let first = os::map_in(&pool, CHUNK).unwrap();
+        // SAFETY: the code is written inside the live chunk just mapped.
+        unsafe { os::write(first.rw, first.rx, &ret_imm(1)) };
+        assert_eq!(call(first.rx as usize), 1);
+        let at = first.rx as usize;
+        // SAFETY: `first` is live and nothing runs its code any more.
+        unsafe { os::unmap_into(&pool, &first) };
+        // Kept mapped in the pool, not unmapped (mmap could hand back the same address anyway).
+        assert_eq!(pool.lock().as_slice(), &[at], "the dropped chunk is pooled");
+        let second = os::map_in(&pool, CHUNK).unwrap();
+        assert_eq!(second.rx as usize, at, "the dropped chunk is reused");
+        // SAFETY: as above.
+        unsafe { os::write(second.rw, second.rx, &ret_imm(2)) };
+        assert_eq!(call(second.rx as usize), 2);
+        let big = os::map_in(&pool, 2 * CHUNK).unwrap();
+        // SAFETY: both are live and run nothing.
+        unsafe {
+            os::unmap_into(&pool, &big);
+            os::unmap_into(&pool, &second);
+        }
+        assert_eq!(pool.lock().as_slice(), &[at], "only chunks of CHUNK bytes are pooled");
+        // Leave nothing mapped behind: the test's pool is dropped here.
+        // SAFETY: the pooled chunk is live and runs nothing.
+        unsafe { libc::munmap(at as *mut libc::c_void, CHUNK) };
     }
 
     #[test]
