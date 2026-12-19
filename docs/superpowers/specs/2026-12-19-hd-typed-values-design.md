@@ -5,64 +5,91 @@
 A player should be able to set any value in the HD skin exactly by typing it, instead of dragging or
 scrolling until it lands. Double-click a value, type, press Enter.
 
-Editing must work the same way as in Bluebox (zerosize-audio/bluebox, `Cx::entry` and
-`table::parse`), which has the same UI. Where this document and Bluebox differ, Bluebox wins, except
-for the one addition marked below.
+Editing must work the same way as in Bluebox, which has the same UI. The source of truth is the
+Bluebox value-entry handout (`HANDOUT.md`, `reference/parse.rs`, `reference/entry.rs`; kept outside
+the repo). Where this document and the handout differ, the handout wins, except for the one addition
+marked below.
+
+## Gestures: one meaning per gesture
+
+| Gesture | Effect |
+|---|---|
+| Drag | Adjust (Shift = fine) |
+| Scroll | One step |
+| Click | The control's own action (open a list, step a chevron) |
+| Double-click | Open a text field over the value, with the value selected |
+| Alt/Option-click | Reset to the control's default; nothing else (no list opens) |
+
+Double-click never resets. Every double-click reset moves to Alt-click in the same change. Gestures
+that aren't about values keep their meaning: the resize grip's double-click still returns to the
+default size.
 
 ## Goals
 
-- Double-click opens typing on every HD control that shows a value:
-  - value rings (E1–E8 on HOME; OSC, FILTER, AMP, FX, MATRIX pages; the VC card pages), including
-    rings that show words or note names, `kit::value_ring` and `kit::value_ring_with`, and the card
-    rings bound through `card::ring`;
-  - the amp envelope numbers, `page_amp::drag_value` (`big_value`, `readout`);
-  - the AMOUNT slider, `kit::amount_slider`;
-  - the status line's ZONE, BPM and OCT (`native_ui/mod.rs`), and the VC-2 status line's ALGO and BPM;
-  - the patch number on HOME (001–512) and the wave number on OSC.
-- Alt-click (Option-click on macOS) resets, as in Reaper and Bluebox. It replaces today's
-  double-click reset.
-  - A patch parameter returns to the value it has in the loaded patch: the state the editor adopted
-    when that patch (or card program) loaded.
-  - BPM returns to 120.0, AMOUNT to its default, OCT to +0. ZONE, ALGO, the patch number and the wave
-    number have no reset.
+Double-click opens typing on every HD value, number or name:
+
+- value rings (E1–E8 on HOME; OSC, FILTER, AMP, FX, MATRIX pages; the VC card pages), word and note
+  rings included, and on the value written beside MATRIX's small rings;
+- the amp envelope numbers and the FX levels (`page_amp::big_value`, `readout`);
+- the AMOUNT slider's `NN%` readout;
+- the status line's ZONE, BPM, OCT and the IN/OUT level rings; the VC-2 status line's ALGO and BPM;
+- the patch number on HOME;
+- names chosen from a list: the OSC wave name, the FX type names, MATRIX sources and destinations. A
+  double-click there types a name and leaves the list closed.
+
+Alt-click resets every one of these that has a default: rings, envelope numbers, FX levels, AMOUNT,
+BPM (120.0), OCT (+0), IN/OUT (0 dB). ZONE, ALGO, the patch number and the list names have none.
 
 ## Non-goals
 
-- The XT skin: panel knobs, VALUE dial and LCD keep working as they do.
+- Typing in the XT skin. The one XT change is that its INPUT/VOLUME knobs reset on Alt-click instead
+  of double-click, because they share their code with HD's IN/OUT rings.
+- Segment selectors and on/off switches: every choice is already on screen.
 - The sound browser's INTO box: it is already an egui number field you can type into.
 
-## How it works (as in Bluebox)
+## The field (handout §2)
 
-- **The field.** A small framed text box centred on the value, at least 76 points wide and 30 tall, in
-  the mono font, on top of everything, with the value's text selected. One field is open at a time:
-  opening another closes the first.
-- **Enter** reads the text. If it picks a value, the value is set and the field closes. If it picks
-  nothing, the text turns red and the field stays open until the text changes.
-- **Escape, or a click elsewhere,** closes the field and leaves the value as it was.
-- **Reading the text.** Spaces are collapsed, case is ignored and a trailing `%` is dropped. Then:
-  1. text that reads exactly as one of the control's labels picks that value;
-  2. a number picks the value whose label is that number (`+5`, `-12`, `40`), else the value whose
-     label ends in it (`5` finds `WAVE 5`, `3` finds `Z03`); a number past the ends picks the nearest
-     such value;
-  3. otherwise text that begins exactly one label picks it (`tri` picks TRI); text that begins
-     several labels, or none, picks nothing.
-- **Addition for decimals (not in Bluebox, which has none).** Labels with a decimal point (BPM
-  `128.5`) compare as decimals in rule 2; Bluebox rounds the typed number to a whole one, which is
-  the same for whole-number labels.
-- **While typing,** drag and scroll on that control are off, and a double-click on a control whose
-  single click opens a list leaves the list closed.
-- **Writes.** A typed value goes out exactly as a drag to the same value would: same messages, same
-  undo and RANDOM rules.
+- One shared field, open for one value at a time, kept in egui temp memory as `{ key, text, bad, fresh }`.
+- Centred over the value, at least 76 × 30 points, mono 16 pt, centred text, on a foreground layer,
+  on the HD page background (`theme::VOID`) so the value underneath is hidden.
+- It opens focused with the value's text exactly as displayed, all selected.
+
+| Key / event | Result |
+|---|---|
+| Enter, text reads | Set the value, close |
+| Enter, text doesn't read | Stay open and focused; text red until edited |
+| Escape | Close, value unchanged |
+| Click elsewhere / focus lost | Close, value unchanged |
+| Double-click another value | Its field replaces this one |
+| Page switched | Closes the next time its control draws |
+
+A typed value is sent once, as one edit: one SysEx (or one Begin/Set/End for IN/OUT and MATRIX
+controllers). Nothing is sent while the field is open.
+
+## Reading the text (handout §3)
+
+One rule for every control, by searching the control's own labels; no per-parameter code.
+
+1. Normalise: trim, drop one trailing `%`, collapse whitespace, upper-case. Empty reads nothing.
+2. Exact label wins.
+3. A number (`+5`, `-12`, `12.6`, `1e2`) is rounded, then matched to labels that are whole numbers,
+   nearest first (so out-of-range input clamps), else to the number labels end in (`WAVE 5`, `Z03`),
+   nearest first.
+4. Otherwise exactly one label starting with the text wins (`tri`). Several or none read nothing.
+
+**Addition (not in the handout):** labels with a decimal point (BPM `128.5`, IN/OUT `-3.0`) compare
+with the typed number unrounded.
 
 ## Approaches
 
-- **Bluebox's field (chosen):** the same field and rules as Bluebox, for one way of editing across the
-  plugins.
-- An unframed field exactly the size of the value, closing on bad text and setting on click-away. This
-  was the first design here; it was dropped to match Bluebox.
-- egui's `DragValue` everywhere. Least code, but replaces the custom rings and their feel. Ruled out.
+- **The handout's field and rules (chosen):** one way of editing across the plugins.
+- An unframed field the size of the value that set on click-away: the first design here, dropped to
+  match Bluebox.
+- egui's `DragValue` everywhere: replaces the custom rings and their feel. Ruled out.
 
 ## Left to the builder
 
-- The field's colours follow the HD theme (`theme`), with Bluebox's red for text that picks nothing.
+- Press-to-set handling (handout §4) only if a control turns out to set its value on press; HD's
+  sliders and rings move relative to the drag, so none is expected.
+- Every hint, tooltip and doc comment that names a gesture is updated (handout §6).
 - No logging: the plugin's release builds log nothing.
