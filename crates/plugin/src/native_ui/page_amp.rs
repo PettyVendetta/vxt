@@ -378,6 +378,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let z = state.active_zone;
     let zi = usize::from(z);
     let zs = state.local.zones[zi];
+    let loaded = state.stored().zones[zi];
     let left = rect.left();
     let right = rect.right();
     let top = rect.top();
@@ -399,15 +400,15 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let env = env_of(state, EnvSrc::Tva);
     let slot_w = rect.width() / 4.0;
     let fields = [
-        ("ATTACK", EnvField::Attack, i32::from(env.attack), 0),
-        ("DECAY", EnvField::Decay, i32::from(env.decay), 1),
-        ("SUSTAIN", EnvField::Sustain, i32::from(env.sustain), 2),
-        ("RELEASE", EnvField::Release, i32::from(env.release), 3),
+        ("ATTACK", EnvField::Attack, i32::from(env.attack), i32::from(loaded.tva_env.attack)),
+        ("DECAY", EnvField::Decay, i32::from(env.decay), i32::from(loaded.tva_env.decay)),
+        ("SUSTAIN", EnvField::Sustain, i32::from(env.sustain), i32::from(loaded.tva_env.sustain)),
+        ("RELEASE", EnvField::Release, i32::from(env.release), i32::from(loaded.tva_env.release)),
     ];
-    for (label, field, value, i) in fields {
+    for (i, (label, field, value, default)) in fields.into_iter().enumerate() {
         let origin = Pos2::new(left + slot_w * i as f32, top + 176.0);
         let id = format!("amp_env_{i}");
-        if let Some(v) = big_value(ui, &id, origin, slot_w - 16.0, label, value, (0, 127), 0, 56.0) {
+        if let Some(v) = big_value(ui, &id, origin, slot_w - 16.0, label, value, (0, 127), default, 56.0) {
             let bytes = write_env(state, EnvSrc::Tva, field, v);
             state.emit(actions, bytes);
         }
@@ -422,20 +423,20 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         Rect::from_min_size(Pos2::new(left + ring_w * i as f32, top), Vec2::new(ring_w, size.slot_height()))
     };
 
-    let level = RingSpec { label: "LEVEL", value: i32::from(zs.tva_level), min: 0, max: 127, default: 127, signed: false, entry_at: None };
+    let level = RingSpec { label: "LEVEL", value: i32::from(zs.tva_level), min: 0, max: 127, default: i32::from(loaded.tva_level), signed: false, entry_at: None };
     if let Some(v) = kit::value_ring(ui, "amp_level", slot(0, RingSize::Large), RingSize::Large, &level) {
         let bytes = level_write(state, v);
         state.emit(actions, bytes);
     }
-    let pan = RingSpec { label: "PAN", value: i32::from(zs.tva_pan), min: 0, max: 127, default: 64, signed: false, entry_at: None };
+    let pan = RingSpec { label: "PAN", value: i32::from(zs.tva_pan), min: 0, max: 127, default: i32::from(loaded.tva_pan), signed: false, entry_at: None };
     if let Some(v) = kit::value_ring(ui, "amp_pan", slot(1, RingSize::Large), RingSize::Large, &pan) {
         let bytes = pan_write(state, v);
         state.emit(actions, bytes);
     }
     let sends = [
-        ("amp_mfx", "MFX SEND", i32::from(zs.mfx_send), 127, 0x0D_u8),
-        ("amp_cho", "CHO SEND", i32::from(zs.cho_send), 64, 0x0E),
-        ("amp_rev", "REV SEND", i32::from(zs.rev_send), 64, 0x0F),
+        ("amp_mfx", "MFX SEND", i32::from(zs.mfx_send), i32::from(loaded.mfx_send), 0x0D_u8),
+        ("amp_cho", "CHO SEND", i32::from(zs.cho_send), i32::from(loaded.cho_send), 0x0E),
+        ("amp_rev", "REV SEND", i32::from(zs.rev_send), i32::from(loaded.rev_send), 0x0F),
     ];
     for (i, (id, label, value, default, dd)) in sends.into_iter().enumerate() {
         let spec = RingSpec { label, value, min: 0, max: 127, default, signed: false, entry_at: None };
@@ -453,17 +454,17 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
 
     let lfo = lfo_snapshot(state, LfoSrc::Tva);
     let rate_at = Pos2::new(left + 300.0, top + 360.0);
-    if let Some(v) = readout(ui, "amp_lfo_rate", rate_at, "RATE", i32::from(lfo.rate), (0, 127), 64, false) {
+    if let Some(v) = readout(ui, "amp_lfo_rate", rate_at, "RATE", i32::from(lfo.rate), (0, 127), i32::from(loaded.tva_lfo.rate), false) {
         let bytes = write_lfo(state, LfoSrc::Tva, LfoField::Rate, v);
         state.emit(actions, bytes);
     }
     let delay_at = Pos2::new(left + 372.0, top + 360.0);
-    if let Some(v) = readout(ui, "amp_lfo_delay", delay_at, "DELAY", i32::from(lfo.delay), (0, 127), 0, false) {
+    if let Some(v) = readout(ui, "amp_lfo_delay", delay_at, "DELAY", i32::from(lfo.delay), (0, 127), i32::from(loaded.tva_lfo.delay), false) {
         let bytes = write_lfo(state, LfoSrc::Tva, LfoField::Delay, v);
         state.emit(actions, bytes);
     }
     let depth_at = Pos2::new(left + 444.0, top + 360.0);
-    if let Some(v) = readout(ui, "amp_lfo_depth", depth_at, "LVL DEPTH", i32::from(zs.tva_lvl_lfo), (-63, 63), 0, true) {
+    if let Some(v) = readout(ui, "amp_lfo_depth", depth_at, "LVL DEPTH", i32::from(zs.tva_lvl_lfo), (-63, 63), i32::from(loaded.tva_lvl_lfo), true) {
         let bytes = lvl_lfo_write(state, v);
         state.emit(actions, bytes);
     }

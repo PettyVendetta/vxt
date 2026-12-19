@@ -132,7 +132,8 @@ fn crossfader(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &
     let param: Param = p::K_TONE_BAL.at(PATCH_BASE);
     let v = i32::from(st.value(&param));
     let hit = Rect::from_min_max(Pos2::new(x_lo, cy - 10.0), Pos2::new(x_hi, cy + 10.0));
-    let d = page_amp::drag_value(ui, "vc1_crossfader", hit, v, 0, 100, 50);
+    let loaded = st.reference_value(&param).map_or(50, i32::from);
+    let d = page_amp::drag_value(ui, "vc1_crossfader", hit, v, 0, 100, loaded);
     // The balance has no drawn number: its field opens over the handle, with the plain 0..=100.
     let handle = |value: i32| x_lo + (x_hi - x_lo) * value as f32 / 100.0;
     let at = Rect::from_center_size(Pos2::new(handle(v), cy), Vec2::ZERO);

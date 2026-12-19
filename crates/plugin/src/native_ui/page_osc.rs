@@ -19,7 +19,7 @@ use std::f32::consts::TAU;
 
 use nih_plug_egui::egui::{self, Align2, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use vxt_engine::synth_state::{
-    ANALOG_WAVES, EnvState, LFO_WAVES, MOD_TYPES, OscState, SynthCatalog, addr_env, addr_lfo, addr_zone, dt1_biased, dt1_nib2,
+    ANALOG_WAVES, EnvState, LFO_WAVES, MOD_TYPES, OscState, SynthCatalog, SynthState, addr_env, addr_lfo, addr_zone, dt1_biased, dt1_nib2,
     dt1_nib4_u16, dt1_u7,
 };
 
@@ -45,7 +45,7 @@ const CYCLES: f32 = 2.0;
 /// Left edge of the wave name (after the two chevrons).
 const NAME_X: f32 = 44.0;
 
-/// Oscillator value rings. Labels, ranges and defaults follow the old `draw_osc` knobs.
+/// Oscillator value rings. Labels and ranges follow the old `draw_osc` knobs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Param {
     Coarse,
@@ -72,42 +72,41 @@ pub(crate) enum Param {
     LfoDelay,
 }
 
-/// Caption, range, default and whether positive values carry a sign.
+/// Caption, range and whether positive values carry a sign.
 struct Spec {
     label: &'static str,
     min: i32,
     max: i32,
-    default: i32,
     signed: bool,
 }
 
 fn spec(p: Param) -> Spec {
     use Param::*;
-    let (label, min, max, default, signed) = match p {
-        Coarse => ("COARSE", -48, 48, 0, true),
-        Fine => ("FINE", -50, 50, 0, true),
-        Pitch => ("PITCH", -63, 63, 0, true),
-        Level => ("LEVEL", 0, 127, 127, false),
-        Pw => ("PW / MOD", -63, 63, 0, true),
-        Fat => ("FAT", 0, 127, 0, false),
-        Detune => ("DETUNE", -63, 63, 0, true),
-        Impact => ("IMPACT", 0, 40, 0, false),
-        SubLvl => ("SUB LVL", 0, 127, 0, false),
-        SubOct => ("SUB OCT", 0, 3, 0, false),
-        Time => ("TIME", -63, 63, 0, true),
-        Formant => ("FORMANT", -63, 63, 0, true),
-        PitchLfo => ("PIT LFO", -63, 63, 0, true),
-        PitchEnv => ("PIT ENV", -63, 63, 0, true),
-        PwLfo => ("PW LFO", -63, 63, 0, true),
-        PwEnv => ("PW ENV", -63, 63, 0, true),
-        TimeLfo => ("TIME LFO", -63, 63, 0, true),
-        TimeEnv => ("TIME ENV", -63, 63, 0, true),
-        FormantLfo => ("FRMT LFO", -63, 63, 0, true),
-        FormantEnv => ("FRMT ENV", -63, 63, 0, true),
-        LfoRate => ("RATE", 0, 127, 64, false),
-        LfoDelay => ("DELAY", 0, 127, 0, false),
+    let (label, min, max, signed) = match p {
+        Coarse => ("COARSE", -48, 48, true),
+        Fine => ("FINE", -50, 50, true),
+        Pitch => ("PITCH", -63, 63, true),
+        Level => ("LEVEL", 0, 127, false),
+        Pw => ("PW / MOD", -63, 63, true),
+        Fat => ("FAT", 0, 127, false),
+        Detune => ("DETUNE", -63, 63, true),
+        Impact => ("IMPACT", 0, 40, false),
+        SubLvl => ("SUB LVL", 0, 127, false),
+        SubOct => ("SUB OCT", 0, 3, false),
+        Time => ("TIME", -63, 63, true),
+        Formant => ("FORMANT", -63, 63, true),
+        PitchLfo => ("PIT LFO", -63, 63, true),
+        PitchEnv => ("PIT ENV", -63, 63, true),
+        PwLfo => ("PW LFO", -63, 63, true),
+        PwEnv => ("PW ENV", -63, 63, true),
+        TimeLfo => ("TIME LFO", -63, 63, true),
+        TimeEnv => ("TIME ENV", -63, 63, true),
+        FormantLfo => ("FRMT LFO", -63, 63, true),
+        FormantEnv => ("FRMT ENV", -63, 63, true),
+        LfoRate => ("RATE", 0, 127, false),
+        LfoDelay => ("DELAY", 0, 127, false),
     };
-    Spec { label, min, max, default, signed }
+    Spec { label, min, max, signed }
 }
 
 /// Parameters in the main row: the pitch and level block, then the type's own.
@@ -132,6 +131,12 @@ fn depth_params(osc_type: u8) -> &'static [Param] {
 
 fn osc_of(state: &NativeUiState, osc2: bool) -> OscState {
     let z = &state.local.zones[usize::from(state.active_zone)];
+    if osc2 { z.osc2 } else { z.osc1 }
+}
+
+/// The oscillator of the active zone as the loaded patch had it: the Alt-click defaults of its rings.
+fn loaded_osc(state: &NativeUiState, osc2: bool) -> OscState {
+    let z = &state.stored().zones[usize::from(state.active_zone)];
     if osc2 { z.osc2 } else { z.osc1 }
 }
 
@@ -385,6 +390,12 @@ fn env_of(state: &NativeUiState, osc2: bool) -> EnvState {
     if osc2 { z.osc2.pitch_adsr } else { z.osc1.pitch_adsr }
 }
 
+/// The pitch envelope of the active zone's oscillator as the loaded patch had it.
+fn loaded_env(state: &NativeUiState, osc2: bool) -> EnvState {
+    let z = &state.stored().zones[usize::from(state.active_zone)];
+    if osc2 { z.osc2.pitch_adsr } else { z.osc1.pitch_adsr }
+}
+
 fn env_field(e: EnvState, f: EnvField) -> i32 {
     match f {
         EnvField::Attack => i32::from(e.attack),
@@ -440,34 +451,34 @@ pub(crate) enum ModParam {
 
 fn mod_spec(p: ModParam) -> Spec {
     use ModParam::*;
-    let (label, min, max, default, signed) = match p {
-        OrigLevel => ("ORIGINAL LEVEL", 0, 127, 64, false),
-        EnvAttack => ("ENV RING ATTACK", 0, 127, 0, false),
-        EnvRelease => ("ENV RING RELEASE", 0, 127, 64, false),
-        Octave => ("OCTAVE", -3, 3, 0, true),
-        Coarse => ("COARSE", -48, 48, 0, true),
-        Fine => ("FINE", -50, 50, 0, true),
-        PortaTime => ("PORTA TIME", 0, 127, 20, false),
-        BendUp => ("BEND UP", 0, 48, 2, false),
-        BendDown => ("BEND DOWN", 0, 48, 2, false),
+    let (label, min, max, signed) = match p {
+        OrigLevel => ("ORIGINAL LEVEL", 0, 127, false),
+        EnvAttack => ("ENV RING ATTACK", 0, 127, false),
+        EnvRelease => ("ENV RING RELEASE", 0, 127, false),
+        Octave => ("OCTAVE", -3, 3, true),
+        Coarse => ("COARSE", -48, 48, true),
+        Fine => ("FINE", -50, 50, true),
+        PortaTime => ("PORTA TIME", 0, 127, false),
+        BendUp => ("BEND UP", 0, 48, false),
+        BendDown => ("BEND DOWN", 0, 48, false),
     };
-    Spec { label, min, max, default, signed }
+    Spec { label, min, max, signed }
 }
 
-fn mod_value(state: &NativeUiState, p: ModParam) -> i32 {
+/// The value of a MOD-block control in `st`, for zone `zone`.
+fn mod_value(st: &SynthState, zone: u8, p: ModParam) -> i32 {
     use ModParam::*;
-    let zs = &state.local.zones[usize::from(state.active_zone)];
-    let l = &state.local;
+    let zs = &st.zones[usize::from(zone)];
     match p {
         OrigLevel => i32::from(zs.mod_orig_lvl),
         EnvAttack => i32::from(zs.mod_atk),
         EnvRelease => i32::from(zs.mod_rel),
-        Octave => i32::from(l.octave_shift),
-        Coarse => i32::from(l.coarse_tune),
-        Fine => i32::from(l.fine_tune),
-        PortaTime => i32::from(l.porta_time),
-        BendUp => i32::from(l.bend_up),
-        BendDown => i32::from(l.bend_down),
+        Octave => i32::from(st.octave_shift),
+        Coarse => i32::from(st.coarse_tune),
+        Fine => i32::from(st.fine_tune),
+        PortaTime => i32::from(st.porta_time),
+        BendUp => i32::from(st.bend_up),
+        BendDown => i32::from(st.bend_down),
     }
 }
 
@@ -673,7 +684,7 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
     ];
     for (i, (f, label)) in fields.into_iter().enumerate() {
         let slot = Rect::from_min_size(Pos2::new(env_x + env_w * i as f32, band_top), Vec2::new(env_w, SLOT_H));
-        let spec = RingSpec { label, value: env_field(env, f), min: 0, max: 127, default: 64, signed: false, entry_at: None };
+        let spec = RingSpec { label, value: env_field(env, f), min: 0, max: 127, default: env_field(loaded_env(state, osc2), f), signed: false, entry_at: None };
         if let Some(nv) = kit::value_ring(ui, &format!("osc{n}_env_{i}"), slot, RingSize::Small, &spec) {
             let bytes = env_write(state, osc2, f, nv);
             state.emit(actions, bytes);
@@ -706,7 +717,8 @@ pub(super) fn flag_write(state: &mut NativeUiState, osc2: bool, flag: Flag, on: 
 fn ring(ui: &mut egui::Ui, state: &mut NativeUiState, actions: &mut Vec<NativeAction>, osc2: bool, p: Param, slot: Rect) {
     let s = spec(p);
     let o = osc_of(state, osc2);
-    let rs = RingSpec { label: s.label, value: value(&o, p), min: s.min, max: s.max, default: s.default, signed: s.signed, entry_at: None };
+    let loaded = loaded_osc(state, osc2);
+    let rs = RingSpec { label: s.label, value: value(&o, p), min: s.min, max: s.max, default: value(&loaded, p), signed: s.signed, entry_at: None };
     let salt = format!("osc{}_{p:?}", u8::from(osc2) + 1);
     if let Some(nv) = kit::value_ring(ui, &salt, slot, RingSize::Small, &rs) {
         let bytes = write(state, osc2, p, nv);
@@ -821,7 +833,9 @@ fn draw_mod(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, actions: &
 
 fn mod_ring(ui: &mut egui::Ui, state: &mut NativeUiState, actions: &mut Vec<NativeAction>, p: ModParam, slot: Rect, size: RingSize) {
     let s = mod_spec(p);
-    let rs = RingSpec { label: s.label, value: mod_value(state, p), min: s.min, max: s.max, default: s.default, signed: s.signed, entry_at: None };
+    let value = mod_value(&state.local, state.active_zone, p);
+    let default = mod_value(state.stored(), state.active_zone, p);
+    let rs = RingSpec { label: s.label, value, min: s.min, max: s.max, default, signed: s.signed, entry_at: None };
     if let Some(nv) = kit::value_ring(ui, &format!("mod_{p:?}"), slot, size, &rs) {
         let bytes = mod_write(state, p, nv);
         state.emit(actions, bytes);

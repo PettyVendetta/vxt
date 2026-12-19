@@ -138,6 +138,11 @@ pub struct CardUiState {
     pub has_state: bool,
     /// The last image generation taken from the engine.
     pub engine_generation: u64,
+    /// The image the loaded program came with: the first image adopted, or the first one adopted
+    /// after a Program Change. Alt-click returns a control to its byte.
+    reference: Vec<u8>,
+    /// The engine generation at the last Program Change; the next image newer than it is the program's.
+    reference_after: Option<u64>,
     last_local_edit: Option<Instant>,
     last_sent: Vec<u8>,
     /// The VC-1 editor's page and selections.
@@ -163,6 +168,8 @@ impl CardUiState {
     pub fn reset(&mut self) {
         self.model = None;
         self.local.clear();
+        self.reference.clear();
+        self.reference_after = None;
         self.has_state = false;
         self.engine_generation = 0;
         self.last_local_edit = None;
@@ -204,10 +211,21 @@ impl CardUiState {
         }
         let len = model.image_len();
         self.local = (0..len).map(|i| image.byte(i).unwrap_or(0)).collect();
+        if first || self.reference_after.is_some_and(|after| image.generation > after) {
+            self.reference.clone_from(&self.local);
+            self.reference_after = None;
+        }
         self.model = Some(model);
         self.has_state = image.is_complete();
         self.engine_generation = image.generation;
         self.last_sent.clear();
+    }
+
+    /// The byte of `p` in the image the loaded program came with, clamped to the parameter's range;
+    /// `None` before any image is adopted.
+    #[must_use]
+    pub fn reference_value(&self, p: &Param) -> Option<u8> {
+        self.reference.get(p.offset).map(|&b| b.clamp(p.min, p.max))
     }
 
     /// The raw byte at `offset` (0 outside the image).
@@ -259,6 +277,7 @@ impl CardUiState {
             return false;
         }
         self.random.clear_undo();
+        self.reference_after = Some(self.engine_generation);
         let mut bytes = Vec::with_capacity(8);
         if let Some((msb, lsb)) = bank {
             bytes.extend_from_slice(&[0xB0, 0x00, msb & 0x7F, 0xB0, 0x20, lsb & 0x7F]);
@@ -281,7 +300,7 @@ pub fn ring(ui: &mut egui::Ui, id: &str, slot: Rect, size: RingSize, label: &str
         value: i32::from(st.value(p)),
         min: i32::from(p.min),
         max: i32::from(p.max),
-        default: i32::from(p.default),
+        default: i32::from(st.reference_value(p).unwrap_or(p.default)),
         signed: false,
         entry_at: None,
     };
@@ -460,5 +479,45 @@ mod tests {
         st.set(&mut actions, 5 * 128 + 0x0C, 1);
         let NativeAction::MidiRaw(bytes) = &actions[0] else { panic!("not MIDI") };
         assert_eq!(bytes, &vec![0xF0, 0x41, 0x10, 0x00, 0x00, 0x0D, 0x12, 0x10, 0x00, 0x05, 0x0C, 0x01, 0x5E, 0xF7]);
+    }
+
+    /// The reference is the image a program loaded with: the first image, then the first one newer than
+    /// a Program Change. A settled image of the same program does not replace it.
+    #[test]
+    fn the_reference_is_the_image_a_program_loaded_with() {
+        let model = Model::Vc1;
+        let image = |generation: u64, fill: u8| {
+            let mut image = CardImage::new(model);
+            for block in model.blocks() {
+                let data: Vec<u8> = (block.offset..block.offset + block.len).map(|_| fill).collect();
+                let _ = image.apply(&card_sysex::Dt1 { model, addr: model.address_of(block.offset), data });
+            }
+            image.generation = generation;
+            image
+        };
+        let level = Param::new(128, 0, 127);
+        let mut st = CardUiState::default();
+        st.sync_from_engine(Some(image(1, 10)), false);
+        assert_eq!(st.reference_value(&level), Some(10));
+
+        st.sync_from_engine(Some(image(2, 20)), false);
+        assert_eq!(st.value(&level), 20, "the settled image is shown");
+        assert_eq!(st.reference_value(&level), Some(10), "but it is not the loaded program's");
+
+        let mut actions = Vec::new();
+        assert!(st.program_change(&mut actions, None, 5));
+        st.sync_from_engine(Some(image(2, 30)), false);
+        assert_eq!(st.reference_value(&level), Some(10), "an image no newer than the change is not the program's");
+
+        st.sync_from_engine(Some(image(3, 40)), false);
+        assert_eq!(st.reference_value(&level), Some(40));
+    }
+
+    #[test]
+    fn a_reference_byte_is_clamped_to_the_parameter_range() {
+        let p = Param::new(128, 0, 100);
+        let st = sample_state(Model::Vc1, |_| 120);
+        assert_eq!(st.reference_value(&p), Some(100));
+        assert_eq!(CardUiState::default().reference_value(&p), None);
     }
 }

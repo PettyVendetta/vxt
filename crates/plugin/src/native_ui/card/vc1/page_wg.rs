@@ -101,7 +101,8 @@ fn pcm_hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
     let param = p::P_PCM.at(base);
     let value = i32::from(st.value(&param));
     let hit = Rect::from_min_size(Pos2::new(content.left(), content.top() + 24.0), Vec2::new(200.0, 92.0));
-    let d = page_amp::drag_value(ui, "vc1_pcm", hit, value, 0, 127, 0);
+    let loaded = st.reference_value(&param).map_or(0, i32::from);
+    let d = page_amp::drag_value(ui, "vc1_pcm", hit, value, 0, 127, loaded);
     // The wave is drawn and typed as 1..=128.
     let label = |v: i32| (v + 1).to_string();
     let numeral = Pos2::new(content.left(), content.top() + 70.0);

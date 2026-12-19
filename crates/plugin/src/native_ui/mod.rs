@@ -196,6 +196,9 @@ pub struct NativeUiState {
     pub active_zone: u8,
     /// Local optimistic copy of the live synth state.
     pub local: SynthState,
+    /// The state the loaded patch came with, cloned when a patch is adopted in
+    /// [`NativeUiState::sync_from_engine_at`]. `None` until one is.
+    reference: Option<SynthState>,
     /// Whether `local` has been seeded from the engine at least once.
     pub has_state: bool,
     /// Last `SynthState::generation` accepted from the engine.
@@ -237,6 +240,7 @@ impl Default for NativeUiState {
             cosm_sel: CosmSel::One,
             active_zone: 0,
             local: SynthState::default(),
+            reference: None,
             has_state: false,
             engine_generation: 0,
             last_local_edit: None,
@@ -285,6 +289,7 @@ impl NativeUiState {
 
     /// Clear cached state when a new engine starts (e.g. package or card switch).
     pub fn reset(&mut self) {
+        self.reference = None;
         self.has_state = false;
         self.engine_generation = 0;
         self.last_local_edit = None;
@@ -329,12 +334,21 @@ impl NativeUiState {
         let settled = !pointer_down && self.last_local_edit.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(350));
         if patch_changed || settled {
             self.engine_generation = st.generation;
+            if patch_changed {
+                self.reference = Some(st.clone());
+            }
             self.local = st;
             self.has_state = true;
             // The engine's value may now differ from the last SysEx sent: an identical edit must go
             // out again, or the engine would keep the value it changed to.
             self.last_sent_midi.clear();
         }
+    }
+
+    /// The state of the loaded patch: the value an Alt-click returns a control to. Before a patch is
+    /// adopted it is `local`.
+    pub(crate) fn stored(&self) -> &SynthState {
+        self.reference.as_ref().unwrap_or(&self.local)
     }
 
     /// Record a local optimistic change and emit its Roland `SysEx` / MIDI message.
@@ -939,6 +953,28 @@ pub(crate) mod tests {
             ],
         };
         (st, catalog)
+    }
+
+    /// The reference is the state a patch loaded with: a settled sync of the same patch keeps it, and
+    /// the next patch replaces it.
+    #[test]
+    fn the_reference_is_the_state_a_patch_loaded_with() {
+        let patch = |patch_num: u16, generation: u64, level: u8| {
+            let mut st = SynthState { patch_num, generation, ..SynthState::default() };
+            st.zones[0].tva_level = level;
+            st
+        };
+        let mut st = NativeUiState::default();
+        st.sync_from_engine(Some(patch(3, 1, 100)), false);
+        assert_eq!(st.stored(), &patch(3, 1, 100));
+
+        // The user turns the level; a settled report of the same patch does not replace the loaded one.
+        st.sync_from_engine(Some(patch(3, 2, 20)), false);
+        assert_eq!(st.local.zones[0].tva_level, 20);
+        assert_eq!(st.stored().zones[0].tva_level, 100);
+
+        st.sync_from_engine(Some(patch(4, 3, 60)), false);
+        assert_eq!(st.stored(), &patch(4, 3, 60));
     }
 
     /// The engine changes a value after the user set it (a hardware knob). Setting it to the same

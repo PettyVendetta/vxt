@@ -19,7 +19,6 @@ use vxt_engine::synth_state::{
 };
 
 use super::kit::{self, RingSize, RingSpec};
-use super::page_filter::TB_RESONANCE_DEFAULT;
 use super::random_run::{Progress, RunKind};
 use super::theme::{self, font_mono, font_ui_bold};
 use super::{CosmSel, NativeAction, NativeUiState, OscSel, Page};
@@ -58,21 +57,22 @@ pub(crate) struct EncoderView {
     pub signed: bool,
 }
 
-/// Primary 2 macro parameter slots `(idx, label, min, max, default)` for a given COSM type.
-pub(crate) fn cosm_primary_pair(cosm_type: u8) -> [(usize, &'static str, i32, i32, i32); 2] {
+/// Primary 2 macro parameter slots `(idx, label, min, max)` for a given COSM type.
+pub(crate) fn cosm_primary_pair(cosm_type: u8) -> [(usize, &'static str, i32, i32); 2] {
     match cosm_type {
         // TVF (10): Param 5 (idx 4) = Cutoff, Param 2 (idx 1) = Resonance
-        // TVF (10) / Dynamic TVF (11) / TB Filter (16): cutoff and resonance
-        10 | 11 => [(4, "CUTOFF", 0, 127, 64), (1, "RESO", 0, 127, 0)],
-        16 => [(0, "CUTOFF", 0, 127, 64), (1, "RESO", 0, 127, TB_RESONANCE_DEFAULT)],
+        // TVF (10) / Dynamic TVF (11): cutoff and resonance
+        10 | 11 => [(4, "CUTOFF", 0, 127), (1, "RESO", 0, 127)],
+        // TB Filter (16)
+        16 => [(0, "CUTOFF", 0, 127), (1, "RESO", 0, 127)],
         // Dual Filter (9)
-        9 => [(1, "FILTER 1", 0, 127, 64), (5, "FILTER 2", 0, 127, 64)],
+        9 => [(1, "FILTER 1", 0, 127), (5, "FILTER 2", 0, 127)],
         // Overdrive / Dist (1)
-        1 => [(0, "DRIVE", 0, 127, 40), (1, "TONE", 0, 127, 64)],
+        1 => [(0, "DRIVE", 0, 127), (1, "TONE", 0, 127)],
         // Compressor (12) / Limiter (13)
-        12 | 13 => [(0, "ATTACK", 0, 127, 20), (1, "SUSTAIN", 0, 127, 64)],
+        12 | 13 => [(0, "ATTACK", 0, 127), (1, "SUSTAIN", 0, 127)],
         // Comb / Resonator / SBF / Lo-Fi / Freq Shifter / Amp / Speaker / WaveShape
-        _ => [(0, "PARAM 1", 0, 127, 64), (1, "PARAM 2", 0, 127, 64)],
+        _ => [(0, "PARAM 1", 0, 127), (1, "PARAM 2", 0, 127)],
     }
 }
 
@@ -84,37 +84,57 @@ fn cosm_group(cosm2: bool) -> &'static str {
     if cosm2 { "COSM 2" } else { "COSM 1" }
 }
 
-/// Current label, value and range of an encoder in the active zone.
+/// Current label, value and range of an encoder in the active zone. Its default is the loaded patch's
+/// value of the same field.
 pub(crate) fn view(state: &NativeUiState, enc: Encoder) -> EncoderView {
-    let z = &state.local.zones[usize::from(state.active_zone)];
+    let zi = usize::from(state.active_zone);
+    let z = &state.local.zones[zi];
+    let loaded = &state.stored().zones[zi];
     match enc {
         Encoder::OscFirst { osc2 } => {
-            let osc = if osc2 { z.osc2 } else { z.osc1 };
-            let (label, value) = if osc.osc_type == 1 {
-                ("TIME", i32::from(osc.time))
+            let (osc, loaded_osc) = if osc2 { (z.osc2, loaded.osc2) } else { (z.osc1, loaded.osc1) };
+            let (label, value, default) = if osc.osc_type == 1 {
+                ("TIME", i32::from(osc.time), i32::from(loaded_osc.time))
             } else {
-                ("PW / MOD", i32::from(osc.pw))
+                ("PW / MOD", i32::from(osc.pw), i32::from(loaded_osc.pw))
             };
-            EncoderView { group: osc_group(osc2), label, value, min: -63, max: 63, default: 0, signed: true }
+            EncoderView { group: osc_group(osc2), label, value, min: -63, max: 63, default, signed: true }
         }
         Encoder::OscSecond { osc2 } => {
-            let osc = if osc2 { z.osc2 } else { z.osc1 };
+            let (osc, loaded_osc) = if osc2 { (z.osc2, loaded.osc2) } else { (z.osc1, loaded.osc1) };
             if osc.osc_type == 1 {
-                EncoderView { group: osc_group(osc2), label: "FORMANT", value: i32::from(osc.formant), min: -63, max: 63, default: 0, signed: true }
+                EncoderView {
+                    group: osc_group(osc2),
+                    label: "FORMANT",
+                    value: i32::from(osc.formant),
+                    min: -63,
+                    max: 63,
+                    default: i32::from(loaded_osc.formant),
+                    signed: true,
+                }
             } else {
-                EncoderView { group: osc_group(osc2), label: "FAT", value: i32::from(osc.fat), min: 0, max: 127, default: 0, signed: false }
+                EncoderView {
+                    group: osc_group(osc2),
+                    label: "FAT",
+                    value: i32::from(osc.fat),
+                    min: 0,
+                    max: 127,
+                    default: i32::from(loaded_osc.fat),
+                    signed: false,
+                }
             }
         }
         Encoder::Cosm { cosm2, slot } => {
             let cosm = if cosm2 { z.cosm2 } else { z.cosm1 };
-            let (pidx, label, min, max, default) = cosm_primary_pair(cosm.cosm_type)[slot];
+            let loaded_cosm = if cosm2 { loaded.cosm2 } else { loaded.cosm1 };
+            let (pidx, label, min, max) = cosm_primary_pair(cosm.cosm_type)[slot];
             EncoderView {
                 group: cosm_group(cosm2),
                 label,
                 value: i32::from(cosm.params[pidx]),
                 min,
                 max,
-                default,
+                default: i32::from(loaded_cosm.params[pidx]),
                 signed: min < 0,
             }
         }
@@ -597,5 +617,35 @@ mod tests {
         assert_eq!(view(&st, ENCODERS[0]).label, "PW / MOD");
         assert_eq!(view(&st, ENCODERS[1]).label, "FAT");
         assert!(!view(&st, ENCODERS[1]).signed);
+    }
+
+    /// Alt-click on an E ring returns it to the loaded patch's value: the ring is scrolled off that value,
+    /// then reset, and the message it sends carries the loaded value.
+    #[test]
+    fn alt_click_returns_an_e_ring_to_the_loaded_patch() {
+        use crate::native_ui::typed::harness::{Screen, click};
+        use nih_plug_egui::egui::Modifiers;
+        use vxt_engine::synth_state::SynthState;
+
+        let mut st = NativeUiState::default();
+        let mut loaded = SynthState::default();
+        loaded.zones[0].osc1.osc_type = 1; // PCM: E1 is TIME
+        loaded.zones[0].osc1.time = 12;
+        st.sync_from_engine(Some(loaded), false);
+        st.local.zones[0].osc1.time = 40; // scrolled away from the loaded value
+
+        let rect = Rect::from_min_size(Pos2::new(24.0, 24.0), Vec2::new(592.0, 416.0));
+        // E1 is the first of eight rings across the bottom of the page (see `draw`).
+        let slot_w = rect.width() / 8.0;
+        let ring_top = rect.bottom() - RingSize::Large.slot_height() - 16.0;
+        let centre = Pos2::new(rect.left() + slot_w * 0.5, ring_top + RingSize::Large.diameter() * 0.5);
+        let mut actions = Vec::new();
+        let mut s = Screen::new();
+        s.frame(vec![], Modifiers::NONE, |ui| draw(ui, rect, &mut st, None, &mut actions)); // lays the page out
+        s.frame(click(centre, Modifiers::ALT), Modifiers::ALT, |ui| draw(ui, rect, &mut st, None, &mut actions));
+
+        assert_eq!(st.local.zones[0].osc1.time, 12, "the ring is back on the loaded value");
+        let sent = dt1_biased(addr_zone(0, 0x34), 12, 64);
+        assert!(actions.iter().any(|a| matches!(a, NativeAction::MidiRaw(b) if *b == sent)), "the loaded value is sent: {actions:?}");
     }
 }

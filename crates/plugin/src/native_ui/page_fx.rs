@@ -131,14 +131,17 @@ struct Column {
     type_idx: usize,
     level: i32,
     level_default: i32,
-    /// `(label, field, value, default)` of each send ring.
+    /// `(label, field, value, default)` of each send ring; the default is the loaded patch's.
     sends: Vec<(&'static str, Field, i32, i32)>,
-    /// `(label, value)` of each type parameter ring (parameter `i` is `Field::Param(i)`).
-    params: Vec<(&'static str, i32)>,
+    /// `(label, value, default)` of each type parameter ring (parameter `i` is `Field::Param(i)`).
+    params: Vec<(&'static str, i32, i32)>,
 }
 
+/// The column of `fx`: its values from the local copy, and each one's Alt-click default from the
+/// loaded patch.
 fn column(state: &NativeUiState, fx: Fx) -> Column {
     let s = &state.local;
+    let r = state.stored();
     match fx {
         Fx::Mfx => Column {
             caption: "MFX",
@@ -146,12 +149,12 @@ fn column(state: &NativeUiState, fx: Fx) -> Column {
             on: s.mfx_sw,
             type_idx: usize::from(s.mfx_type),
             level: i32::from(s.mfx_level),
-            level_default: 127,
+            level_default: i32::from(r.mfx_level),
             sends: vec![
-                ("CHO SEND", Field::ChoSend, i32::from(s.mfx_cho_send), 0),
-                ("REV SEND", Field::RevSend, i32::from(s.mfx_rev_send), 0),
+                ("CHO SEND", Field::ChoSend, i32::from(s.mfx_cho_send), i32::from(r.mfx_cho_send)),
+                ("REV SEND", Field::RevSend, i32::from(s.mfx_rev_send), i32::from(r.mfx_rev_send)),
             ],
-            params: (0..6).map(|i| (PARAM_LABELS[i], i32::from(s.mfx_params[i]))).collect(),
+            params: (0..6).map(|i| (PARAM_LABELS[i], i32::from(s.mfx_params[i]), i32::from(r.mfx_params[i]))).collect(),
         },
         Fx::Chorus => Column {
             caption: "CHORUS",
@@ -159,9 +162,9 @@ fn column(state: &NativeUiState, fx: Fx) -> Column {
             on: s.cho_sw,
             type_idx: usize::from(s.cho_type),
             level: i32::from(s.cho_level),
-            level_default: 64,
-            sends: vec![("REV SEND", Field::RevSend, i32::from(s.cho_rev_send), 0)],
-            params: (0..4).map(|i| (PARAM_LABELS[i], i32::from(s.cho_params[i]))).collect(),
+            level_default: i32::from(r.cho_level),
+            sends: vec![("REV SEND", Field::RevSend, i32::from(s.cho_rev_send), i32::from(r.cho_rev_send))],
+            params: (0..4).map(|i| (PARAM_LABELS[i], i32::from(s.cho_params[i]), i32::from(r.cho_params[i]))).collect(),
         },
         Fx::Reverb => Column {
             caption: "REVERB",
@@ -169,9 +172,13 @@ fn column(state: &NativeUiState, fx: Fx) -> Column {
             on: s.rev_sw,
             type_idx: usize::from(s.rev_type),
             level: i32::from(s.rev_level),
-            level_default: 64,
+            level_default: i32::from(r.rev_level),
             sends: Vec::new(),
-            params: REVERB_PARAM_LABELS.iter().enumerate().map(|(i, &l)| (l, i32::from(s.rev_params[i]))).collect(),
+            params: REVERB_PARAM_LABELS
+                .iter()
+                .enumerate()
+                .map(|(i, &l)| (l, i32::from(s.rev_params[i]), i32::from(r.rev_params[i])))
+                .collect(),
         },
     }
 }
@@ -290,13 +297,13 @@ fn draw_column(ui: &mut egui::Ui, x: f32, w: f32, top: f32, fx: Fx, state: &mut 
 
     // Type parameters: small rings, three to a row, two rows
     let _ = kit::spaced_label(ui.painter(), Pos2::new(x, top + PARAMS_Y), Align2::LEFT_CENTER, "PARAMS", 7.5, 1.2, theme::INK_SEC);
-    for (i, &(label, value)) in col.params.iter().enumerate() {
+    for (i, &(label, value, default)) in col.params.iter().enumerate() {
         let (c, r) = (i % 3, i / 3);
         let slot = Rect::from_min_size(
             Pos2::new(x + slot_w * c as f32, top + PARAMS_ROW_Y + PARAM_ROW_H * r as f32),
             Vec2::new(slot_w, RingSize::Small.slot_height()),
         );
-        let spec = RingSpec { label, value, min: 0, max: 127, default: 64, signed: false, entry_at: None };
+        let spec = RingSpec { label, value, min: 0, max: 127, default, signed: false, entry_at: None };
         if let Some(v) = kit::value_ring(ui, &format!("fx_{tag}_p{i}"), slot, RingSize::Small, &spec) {
             apply(state, actions, fx, Field::Param(i), v);
         }
