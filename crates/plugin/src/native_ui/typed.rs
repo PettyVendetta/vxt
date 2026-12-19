@@ -249,6 +249,9 @@ pub(crate) fn entry(
     field_ui
         .painter()
         .rect_filled(field.expand(2.0), CornerRadius::same(3), theme::VOID);
+    // Gray selection, and the focus frame in gray too, for this field only.
+    field_ui.visuals_mut().selection.bg_fill = theme::INK_MUTED;
+    field_ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0_f32, theme::INK_MUTED);
     let edit_id = key.with((ENTRY, "edit"));
     let before = e.text.clone();
     let resp = field_ui.put(
@@ -258,6 +261,8 @@ pub(crate) fn entry(
             .font(FontId::monospace(16.0))
             .text_color(if e.bad { BAD } else { theme::INK })
             .horizontal_align(egui::Align::Center)
+            .vertical_align(egui::Align::Center)
+            .min_size(field.size())
             .char_limit(16)
             .frame(true),
     );
@@ -444,13 +449,15 @@ mod tests {
     struct Screen {
         ctx: egui::Context,
         time: f64,
+        /// The last frame's output, for the tests that read what was painted.
+        last: Option<egui::FullOutput>,
     }
 
     impl Screen {
         fn new() -> Self {
             let ctx = egui::Context::default();
             ctx.set_fonts(crate::skin::fonts());
-            Self { ctx, time: 0.0 }
+            Self { ctx, time: 0.0, last: None }
         }
 
         /// One frame with `events`; `body` draws into the frame's root `Ui`.
@@ -468,9 +475,9 @@ mod tests {
                 ..RawInput::default()
             };
             self.time += 0.05;
-            let _ = self.ctx.run(raw, |ctx| {
+            self.last = Some(self.ctx.run(raw, |ctx| {
                 CentralPanel::default().show(ctx, |ui| body(ui));
-            });
+            }));
         }
 
         /// One frame with the field for `key`, opened with `open` if given; returns the value entered.
@@ -635,6 +642,68 @@ mod tests {
         assert!(
             !escape_after,
             "a handler drawn after the field sees no Escape"
+        );
+    }
+
+    /// Every text shape in a frame's output, including those nested in `Shape::Vec`.
+    fn text_shapes(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::TextShape>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => out.push(t.clone()),
+            egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| text_shapes(s, out)),
+            _ => {}
+        }
+    }
+
+    /// Opens the field on "64" and draws one more frame, so the text is drawn fully selected.
+    fn open_selected_64(s: &mut Screen) -> Vec<egui::epaint::TextShape> {
+        let k = field_key();
+        s.frame(k, vec![], Modifiers::NONE, Some("64"), &plain_read);
+        s.frame(k, vec![], Modifiers::NONE, None, &plain_read);
+        let mut texts = Vec::new();
+        for clipped in &s.last.as_ref().expect("a frame was drawn").shapes {
+            text_shapes(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn the_open_field_centres_its_text_vertically() {
+        let mut s = Screen::new();
+        let texts = open_selected_64(&mut s);
+        let value = texts
+            .iter()
+            .find(|t| t.galley.job.text == "64")
+            .expect("the open field draws the value");
+        let field = field_rect(&s.ctx).expect("the field is drawn");
+        let text_centre = value.visual_bounding_rect().center().y;
+        assert!(
+            (text_centre - field.center().y).abs() <= 1.5,
+            "the text centre is {text_centre}, the field centre is {}",
+            field.center().y
+        );
+    }
+
+    #[test]
+    fn the_open_field_selects_in_gray() {
+        let mut s = Screen::new();
+        let texts = open_selected_64(&mut s);
+        let value = texts
+            .iter()
+            .find(|t| t.galley.job.text == "64")
+            .expect("the open field draws the value");
+        let colours: Vec<Color32> = value
+            .galley
+            .rows
+            .iter()
+            .flat_map(|row| row.visuals.mesh.vertices.iter().map(|v| v.color))
+            .collect();
+        assert!(
+            colours.contains(&theme::INK_MUTED),
+            "no gray selection is painted"
+        );
+        assert!(
+            !colours.contains(&egui::Visuals::dark().selection.bg_fill),
+            "the default blue selection is painted"
         );
     }
 
