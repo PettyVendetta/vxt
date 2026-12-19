@@ -25,6 +25,7 @@ pub struct KeyboardBridge {
     wants_keyboard: AtomicBool,
     events: Mutex<Vec<egui::Event>>,
     last_push: Mutex<Option<Instant>>,
+    last_native: Mutex<Option<Instant>>,
 }
 
 impl KeyboardBridge {
@@ -58,6 +59,31 @@ impl KeyboardBridge {
             .ok()
             .and_then(|ts| *ts)
             .is_some_and(|t| t.elapsed() < window)
+    }
+
+    /// Records that the window's own key path handled a key, so a bridged copy of the same key is
+    /// dropped when it arrives within the same event tick.
+    pub(crate) fn mark_native_key(&self) {
+        if let Ok(mut ts) = self.last_native.lock() {
+            *ts = Some(Instant::now());
+        }
+    }
+
+    /// Whether the window's own key path handled a key within `window`.
+    pub fn native_key_within(&self, window: Duration) -> bool {
+        self.last_native
+            .lock()
+            .ok()
+            .and_then(|ts| *ts)
+            .is_some_and(|t| t.elapsed() < window)
+    }
+
+    /// Drops queued text and paste events, so a character typed while a field was active cannot
+    /// land in a field that gets focus later.
+    pub(crate) fn discard_text(&self) {
+        if let Ok(mut guard) = self.events.lock() {
+            guard.retain(|e| !matches!(e, egui::Event::Text(_) | egui::Event::Paste(_)));
+        }
     }
 
     pub(crate) fn drain(&self, out: &mut Vec<egui::Event>) -> bool {
@@ -425,6 +451,9 @@ where
         // Drain any host-forwarded keyboard events (e.g. VST3 IPlugView::onKeyDown). A bridged
         // Command+V also becomes a paste, read from the clipboard as the native key path reads it.
         if let Some(bridge) = &self.keyboard_bridge {
+            if !bridge.wants_keyboard() {
+                bridge.discard_text();
+            }
             let mut bridged = Vec::new();
             if bridge.drain(&mut bridged) {
                 self.repaint_after = Some(Instant::now());
@@ -571,6 +600,9 @@ where
             self.egui_ctx.wants_keyboard_input() || full_output.platform_output.ime.is_some();
         if let Some(bridge) = &self.keyboard_bridge {
             bridge.set_wants_keyboard(wants_kb);
+            if !wants_kb {
+                bridge.discard_text();
+            }
         }
 
         // On macOS, baseview's mouseDown does not call makeFirstResponder, so clicking back into
@@ -729,15 +761,17 @@ where
                 }
 
                 let wants = self.egui_ctx.wants_keyboard_input();
-                // If the host already delivered this key via VST3 IPlugView::onKeyDown within the
-                // same event tick, avoid double-inserting the character.
-                if wants
-                    && self
-                        .keyboard_bridge
-                        .as_ref()
-                        .is_some_and(|b| b.pushed_within(Duration::from_millis(8)))
+                // A bridged copy of this key already reached egui within the same event tick, so
+                // the window's own events for it are dropped, whether or not egui wants the keyboard.
+                if self
+                    .keyboard_bridge
+                    .as_ref()
+                    .is_some_and(|b| b.pushed_within(Duration::from_millis(8)))
                 {
-                    return EventStatus::Captured;
+                    return key_event_status(wants);
+                }
+                if let Some(bridge) = &self.keyboard_bridge {
+                    bridge.mark_native_key();
                 }
 
                 if let Some(key) = crate::translate::translate_virtual_key(&event.key) {
@@ -774,7 +808,7 @@ where
                         }
                     } else if let keyboard_types::Key::Character(written) = &event.key {
                         let modifiers = self.egui_input.modifiers;
-                        if wants && !modifiers.ctrl && !modifiers.command {
+                        if pushes_text(wants, modifiers.ctrl, modifiers.command) {
                             self.egui_input
                                 .events
                                 .push(egui::Event::Text(written.clone()));
@@ -844,6 +878,12 @@ where
 
         EventStatus::Captured
     }
+}
+
+/// Whether a key from the window's own path adds its text: only when egui wants the keyboard and
+/// neither Control nor Command is held.
+fn pushes_text(egui_wants_keyboard: bool, ctrl: bool, command: bool) -> bool {
+    egui_wants_keyboard && !ctrl && !command
 }
 
 /// The status a key event returns to the host: `Captured` when egui wants the keyboard, so the
@@ -1096,5 +1136,53 @@ mod tests {
     #[test]
     fn an_empty_clipboard_gives_no_paste() {
         assert_eq!(bridged_paste(&[command_v(true, true)], || None), None);
+    }
+
+    #[test]
+    fn the_bridge_keeps_a_native_key_time_apart_from_a_push_time() {
+        let bridge = KeyboardBridge::new();
+        bridge.mark_native_key();
+        assert!(bridge.native_key_within(Duration::from_secs(1)));
+        assert!(!bridge.pushed_within(Duration::from_secs(1)));
+
+        bridge.push_events(vec![egui::Event::Text("a".into())]);
+        assert!(bridge.pushed_within(Duration::from_secs(1)));
+        assert!(bridge.native_key_within(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_push_is_not_a_native_key() {
+        let bridge = KeyboardBridge::new();
+        bridge.push_events(vec![egui::Event::Text("a".into())]);
+        assert!(!bridge.native_key_within(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn discarding_text_keeps_the_other_events() {
+        let bridge = KeyboardBridge::new();
+        let key = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        bridge.push_events(vec![
+            egui::Event::Text("a".into()),
+            key.clone(),
+            egui::Event::Paste("x".into()),
+        ]);
+        bridge.discard_text();
+        let mut out = Vec::new();
+        assert!(bridge.drain(&mut out));
+        assert_eq!(out, vec![key]);
+    }
+
+    #[test]
+    fn text_is_pushed_only_into_a_wanted_field_with_no_command_held() {
+        assert!(pushes_text(true, false, false));
+        assert!(!pushes_text(false, false, false));
+        assert!(!pushes_text(true, true, false));
+        assert!(!pushes_text(true, false, true));
     }
 }
