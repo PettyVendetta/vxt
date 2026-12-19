@@ -870,6 +870,19 @@ fn delayed_slot_sr_change_does_not_chain_under_old_key() {
     compare(&program, |cpu, _| cpu.r[0] = sr::MD | sr::FD, 200);
 }
 
+#[test]
+fn ldc_sr_as_the_last_step_compiles_its_fast_and_slow_paths() {
+    // `add #1,r1; ldc r0,sr` in privileged mode: the ldc is a non-delayed last step, so it takes
+    // the inline SR fast path. r0 = MD keeps the mode (fast path); r0 = MD | RB flips the bank
+    // (slow tail). The ordinary add keeps the block non-empty when the slow tail is emitted.
+    let code = looped(&[0x7101, 0x400E]);
+    let program = vec![(0x0001_0000, code)];
+    let (_, jit) = compare(&program, |cpu, _| cpu.r[0] = sr::MD, 200);
+    assert!(jit.stats.compiled > 0);
+    let (_, jit) = compare(&program, |cpu, _| cpu.r[0] = sr::MD | sr::RB, 200);
+    assert!(jit.stats.compiled > 0);
+}
+
 /// FR values that make FPU results depend on the bank and on SZ.
 fn set_fpu_regs(cpu: &mut Cpu, _bus: &mut TestBus) {
     cpu.r[0] = 3;
