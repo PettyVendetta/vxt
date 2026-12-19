@@ -18,6 +18,7 @@ pub mod card;
 pub mod kit;
 mod matrix_labels;
 mod page_amp;
+pub(crate) mod page_analyzer;
 pub(crate) mod page_filter;
 mod page_fx;
 mod page_home;
@@ -1268,6 +1269,32 @@ pub(crate) mod tests {
         write_png(&out_dir.join("native_ui_home_undoing.png"), 1280, 960, &rgba);
         finish_run(&mut ui_state);
         ui_state.audio_muted = false;
+
+        // HD ANALYZER: 2 s of a 110 Hz saw and a 2.2 kHz sine at -12 dB, fed in 1/60 s blocks.
+        let rate = 48_000.0_f32;
+        let block = 800_usize;
+        let mut analyzer = crate::analyzer::analysis::Analyzer::new();
+        for b in 0..120_usize {
+            let frames: Vec<[f32; 2]> = (0..block)
+                .map(|i| {
+                    let t = ((b * block + i) as f32) / rate;
+                    let saw = 0.5 * (2.0 * (110.0 * t).fract() - 1.0);
+                    let sine = 0.251 * (std::f32::consts::TAU * 2200.0 * t).sin();
+                    [saw + sine, saw + sine]
+                })
+                .collect();
+            analyzer.feed(&frames, crate::analyzer::tap::Read::Fresh { rate });
+            analyzer.advance(1.0 / 60.0);
+        }
+        let content = Rect::from_min_max(Pos2::new(24.0, 40.0), Pos2::new(616.0, 440.0));
+        for (name, tab) in [("analyzer", page_analyzer::Tab::Fft), ("analyzer_thirds", page_analyzer::Tab::Thirds)] {
+            let mut page = page_analyzer::PageState { tab, live: true };
+            let rgba = render_screen(&ctx, &mut atlas, &mut |ui, screen| {
+                ui.painter().rect_filled(screen, CornerRadius::ZERO, theme::VOID);
+                page_analyzer::draw(ui, content, &mut analyzer, &mut page);
+            });
+            write_png(&out_dir.join(format!("native_ui_{name}.png")), 1280, 960, &rgba);
+        }
     }
 
     /// Starts a run (`start`) with the output muted, lets its first tick queue the writes, and sets
