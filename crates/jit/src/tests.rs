@@ -3115,8 +3115,10 @@ fn hand_side_exit_and_loop_match_cranelift_run_by_run() {
     }
 }
 
-/// Every integer instruction without a memory access that `inline::plan` runs inline, in every
-/// mode, is one the hand-written backend emits inline too.
+/// The hand-written backend's inline set is exactly inline.rs's: every integer instruction without
+/// a memory access that `inline::plan` runs inline, in every mode, is one the hand backend emits
+/// inline too, and every instruction the hand backend emits inline (other than NOP and the branches
+/// the region emits) is one `inline::supported` admits in that mode.
 #[test]
 fn hand_lowers_every_integer_op_plan_inlines() {
     use std::collections::BTreeSet;
@@ -3136,20 +3138,26 @@ fn hand_lowers_every_integer_op_plan_inlines() {
         seen
     };
     let mut missing = BTreeSet::new();
+    let mut extra = BTreeSet::new();
     let mut checked = 0;
     for bits in 0..128u8 {
         let mode = Mode::of(Key::from_bits(bits));
         for &op in &ops {
+            let lowered = crate::hand::lowered(op, mode);
             if supported(op, mode) && !is_int_mem(op) && !is_priv_mem(op) && op.group() != Group::Fpu {
                 checked += 1;
-                if !crate::hand::lowered(op, mode) {
+                if !lowered {
                     missing.insert(format!("{op:?} with MD {}", mode.md));
                 }
+            }
+            if lowered && op != Op::Nop && !op.is_branch() && !supported(op, mode) {
+                extra.insert(format!("{op:?} with MD {}", mode.md));
             }
         }
     }
     assert!(checked > 0);
     assert!(missing.is_empty(), "integer ops inline.rs runs inline but the hand backend does not: {missing:?}");
+    assert!(extra.is_empty(), "ops the hand backend lowers but inline.rs does not run inline: {extra:?}");
 }
 
 /// Register values the integer differential test favours: the boundaries of the signed and
