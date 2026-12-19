@@ -305,6 +305,15 @@ impl Analyzer {
         self.refresh_peak_db();
     }
 
+    /// Starts a new run at the current rate: the history, band filters, holds and meter peaks go back
+    /// to the floor, while the chosen input and edge stay. The page calls it when it goes live, so the
+    /// display never shows audio from before it was last drawn. A no-op before the first feed.
+    pub(crate) fn restart(&mut self) {
+        if self.rate > 0.0 {
+            self.configure(self.rate);
+        }
+    }
+
     pub(crate) fn input(&self) -> Input {
         self.input
     }
@@ -808,6 +817,30 @@ mod tests {
         a.set_input(Input::Left);
         settle(&mut a, 48_000.0, 1.0, left_only);
         assert!(a.view().marker.is_some(), "the left channel's tone is found");
+    }
+
+    /// A restart is a new run: the history, filters, holds and meter peaks of the earlier audio are
+    /// gone, and the input and edge the page chose stay.
+    #[test]
+    fn restart_clears_history_holds_and_peaks() {
+        let mut a = Analyzer::new();
+        a.set_input(Input::Left);
+        a.set_edge(Edge::Fall);
+        settle(&mut a, 48_000.0, 1.0, sine(1000.0, 0.5));
+        assert!(a.view().hold.iter().any(|&db| db > -20.0), "the tone is held before the restart");
+        assert!(a.view().meters[0].peak_db > -20.0, "the tone set the meter peak before the restart");
+
+        a.restart();
+        a.advance(1.0 / 60.0);
+        assert_all_at_floor(&a.view().curve);
+        assert_all_at_floor(&a.view().hold);
+        assert_all_at_floor(&a.view().bands);
+        assert_all_at_floor(&a.view().band_hold);
+        for meter in a.view().meters {
+            assert!((meter.peak_db - LEVEL_FLOOR_DB).abs() < 1e-3, "peak {} is not the floor", meter.peak_db);
+            assert!((meter.rms_db - LEVEL_FLOOR_DB).abs() < 1e-3, "rms {} is not the floor", meter.rms_db);
+        }
+        assert_eq!((a.input(), a.edge()), (Input::Left, Edge::Fall), "the page's choices stay");
     }
 
     #[test]

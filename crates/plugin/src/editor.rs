@@ -691,16 +691,18 @@ pub(crate) fn analyzer_drains(state: &State, native_hd: bool) -> bool {
 /// starts from the newest frame.
 fn drain_analyzer(ctx: &egui::Context, state: &mut State) {
     let card = state.card;
+    let analyzer = if card == CardMode::VSynth { &mut state.native_ui.analyzer } else { &mut state.card_ui.analyzer };
     let tap = &state.hub.analyzer;
     if state.analyzer_drained != Some(card) {
         tap.renew_lease(ANALYZER_LEASE_S);
         state.analyzer_scratch.clear();
         let _ = tap.read_since(&mut state.analyzer_cursor, &mut state.analyzer_scratch);
+        // Going live starts the analysis afresh, not from the audio the page last saw.
+        analyzer.restart();
     }
     tap.renew_lease(ANALYZER_LEASE_S);
     state.analyzer_scratch.clear();
     let read = tap.read_since(&mut state.analyzer_cursor, &mut state.analyzer_scratch);
-    let analyzer = if card == CardMode::VSynth { &mut state.native_ui.analyzer } else { &mut state.card_ui.analyzer };
     analyzer.feed(&state.analyzer_scratch, read);
     analyzer.advance(ctx.input(|i| i.stable_dt));
     state.analyzer_drained = Some(card);
@@ -1766,6 +1768,80 @@ mod tests {
         assert!(analyzer_drains(&st, true), "VC-2's ANALYZER page is shown and live");
         st.card_ui.analyzer_page.live = false;
         assert!(!analyzer_drains(&st, true), "a frozen card page reads nothing");
+    }
+
+    /// `n` frames of a 1 kHz tone at `amp`, from frame `*at` on, which advances past them.
+    #[allow(clippy::cast_precision_loss, reason = "test frame counts stay far below 2^24, where f32 is exact")]
+    fn tone_frames(at: &mut usize, n: usize, amp: f32) -> Vec<[f32; 2]> {
+        let rate = 48_000.0_f32;
+        let frames = (0..n)
+            .map(|i| {
+                let t = (*at + i) as f32 / rate;
+                let s = amp * (std::f32::consts::TAU * 1000.0 * t).sin();
+                [s, s]
+            })
+            .collect();
+        *at += n;
+        frames
+    }
+
+    /// One editor frame with no audio thread: drains the output copy into the shown analyzer.
+    fn drain_frame(st: &mut State) {
+        let ctx = nih_plug_egui::egui::Context::default();
+        let raw = nih_plug_egui::egui::RawInput { predicted_dt: 1.0 / 60.0, ..Default::default() };
+        let _ = ctx.run(raw, |ctx| drain_analyzer(ctx, st));
+    }
+
+    /// Going live restarts the analysis from the newest audio. The frames the copy held while the page
+    /// was away are not fed, the holds and peaks of the earlier live session fall to the floor, frames
+    /// written after entry reach the analyzer, and once a frame drains nothing the copy stops at the
+    /// lease's end.
+    #[test]
+    fn going_live_restarts_the_analysis_from_the_newest_audio() {
+        let mut st = state();
+        st.hub.analyzer.set_rate(48_000.0);
+        let mut at = 0;
+        // A live session: two seconds of a loud tone, one 1/60 s block per frame.
+        for _ in 0..120 {
+            st.hub.analyzer.write(&tone_frames(&mut at, 800, 0.5));
+            drain_frame(&mut st);
+        }
+        assert!(st.native_ui.analyzer.view().hold.iter().any(|&db| db > -20.0), "the live session held the tone");
+
+        // Away from the page no frame drains. The lease still covers the next 0.5 s the copy takes.
+        st.analyzer_drained = None;
+        for _ in 0..30 {
+            st.hub.analyzer.write(&tone_frames(&mut at, 800, 0.5));
+        }
+
+        // Back on the page: the frames written meanwhile do not reach the analyzer.
+        drain_frame(&mut st);
+        let view = st.native_ui.analyzer.view();
+        assert!(view.hold.iter().all(|&db| db < -60.0), "the holds fell to the floor on entry");
+        assert!(view.curve.iter().all(|&db| db < -60.0), "the spectrum fell to the floor on entry");
+        assert!(view.meters.iter().all(|m| m.peak_db < -100.0), "the meter peaks fell to the floor on entry");
+
+        // Frames written after entry reach the analyzer.
+        for _ in 0..30 {
+            st.hub.analyzer.write(&tone_frames(&mut at, 800, 0.5));
+            drain_frame(&mut st);
+        }
+        let rms = st.native_ui.analyzer.view().meters[0].rms_db;
+        assert!(rms > -20.0, "frames after entry reach the analyzer: {rms} dB");
+
+        // Away again: the last drain renewed the lease 0.5 s ahead, so the copy takes exactly that
+        // much and then copies nothing.
+        st.analyzer_drained = None;
+        let mut cursor = st.analyzer_cursor;
+        let mut out = Vec::new();
+        st.hub.analyzer.write(&tone_frames(&mut at, 24_000, 0.5));
+        st.hub.analyzer.write(&tone_frames(&mut at, 24_000, 0.5));
+        let _ = st.hub.analyzer.read_since(&mut cursor, &mut out);
+        assert_eq!(out.len(), 24_000, "the copy stops at the lease's end");
+        out.clear();
+        st.hub.analyzer.write(&tone_frames(&mut at, 24_000, 0.5));
+        let _ = st.hub.analyzer.read_since(&mut cursor, &mut out);
+        assert!(out.is_empty(), "a write past the lease copies nothing");
     }
 
     pub(super) fn state() -> State {
