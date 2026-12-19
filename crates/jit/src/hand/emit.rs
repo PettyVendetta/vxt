@@ -34,7 +34,8 @@ pub(crate) enum V64 {
     Imm(u32),
 }
 
-/// A two-operand integer operation on 32-bit values. Shift counts are taken modulo 32.
+/// A two-operand integer operation on 32-bit values. Shift and rotate counts are taken modulo 32;
+/// `Mul` keeps the low 32 bits of the product.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Alu {
     Add,
@@ -45,11 +46,15 @@ pub(crate) enum Alu {
     Shl,
     Shr,
     Sar,
+    /// Rotate right.
+    Ror,
+    Mul,
 }
 
 impl Alu {
     #[cfg(test)]
-    pub(crate) const ALL: [Alu; 8] = [Alu::Add, Alu::Sub, Alu::And, Alu::Or, Alu::Xor, Alu::Shl, Alu::Shr, Alu::Sar];
+    pub(crate) const ALL: [Alu; 10] =
+        [Alu::Add, Alu::Sub, Alu::And, Alu::Or, Alu::Xor, Alu::Shl, Alu::Shr, Alu::Sar, Alu::Ror, Alu::Mul];
 
     /// The result of `a op b`.
     pub(crate) fn eval(self, a: u32, b: u32) -> u32 {
@@ -62,12 +67,54 @@ impl Alu {
             Alu::Shl => a << (b & 31),
             Alu::Shr => a >> (b & 31),
             Alu::Sar => ((a as i32) >> (b & 31)) as u32,
+            Alu::Ror => a.rotate_right(b & 31),
+            Alu::Mul => a.wrapping_mul(b),
         }
     }
 
     /// Whether `a op b == b op a`.
     pub(crate) fn commutes(self) -> bool {
-        matches!(self, Alu::Add | Alu::And | Alu::Or | Alu::Xor)
+        matches!(self, Alu::Add | Alu::And | Alu::Or | Alu::Xor | Alu::Mul)
+    }
+
+    /// Whether this is a shift or a rotate (the count is the second operand).
+    pub(crate) fn shifts(self) -> bool {
+        matches!(self, Alu::Shl | Alu::Shr | Alu::Sar | Alu::Ror)
+    }
+}
+
+/// A one-operand integer operation on a 32-bit value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Un {
+    Not,
+    Neg,
+    /// Sign-extend the low byte.
+    ExtsB,
+    /// Sign-extend the low halfword.
+    ExtsW,
+    /// Zero-extend the low byte.
+    ExtuB,
+    /// Zero-extend the low halfword.
+    ExtuW,
+    /// Exchange the two low bytes (SWAP.B); the high halfword stays.
+    SwapB,
+}
+
+impl Un {
+    #[cfg(test)]
+    pub(crate) const ALL: [Un; 7] = [Un::Not, Un::Neg, Un::ExtsB, Un::ExtsW, Un::ExtuB, Un::ExtuW, Un::SwapB];
+
+    /// The result of the operation on `a`.
+    pub(crate) fn eval(self, a: u32) -> u32 {
+        match self {
+            Un::Not => !a,
+            Un::Neg => a.wrapping_neg(),
+            Un::ExtsB => a as u8 as i8 as i32 as u32,
+            Un::ExtsW => a as u16 as i16 as i32 as u32,
+            Un::ExtuB => a & 0xFF,
+            Un::ExtuW => a & 0xFFFF,
+            Un::SwapB => (a & 0xFFFF_0000) | ((a & 0xFF) << 8) | ((a >> 8) & 0xFF),
+        }
     }
 }
 
@@ -163,8 +210,18 @@ pub(crate) trait Emit {
     fn mov(&mut self, dst: V, src: V);
     /// `dst = a op b`.
     fn alu(&mut self, op: Alu, dst: V, a: V, b: V);
+    /// `dst = op src`.
+    fn un(&mut self, op: Un, dst: V, src: V);
+    /// The 64-bit product of `a` and `b` (sign-extended when `signed`, else zero-extended): the low
+    /// word in `S(0)`, the high word in `S(1)`. `a` and `b` are guest registers or constants; every
+    /// scratch register may change.
+    fn mul_wide(&mut self, signed: bool, a: V, b: V);
     /// `dst = (a c b) as u32`.
     fn set_cond(&mut self, c: Cond, dst: V, a: V, b: V);
+    /// Whether `v` lives in memory (a guest register with a `Cpu` home, or x86-64's `S(3)` slot).
+    /// The lowering moves one of two memory operands into a scratch register first, which the
+    /// emitter could only do by saving one around the operation.
+    fn in_memory(&self, v: V) -> bool;
     /// `dst = *(ctx + off) as u32`.
     fn load_ctx(&mut self, dst: V, off: i32);
     /// `*(ctx + off) as u32 = src`.

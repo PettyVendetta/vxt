@@ -149,7 +149,7 @@ const fn is_int_simple(op: Op) -> bool {
 /// Integer instructions with one memory access (inline when the access is plain RAM): the longword
 /// forms, the byte and word forms, the R0-indexed and GBR-relative forms, and the system-register
 /// `.L` moves that touch MACH, MACL, GBR.
-const fn is_int_mem(op: Op) -> bool {
+pub(crate) const fn is_int_mem(op: Op) -> bool {
     matches!(
         op,
         Op::MovLPc
@@ -196,7 +196,7 @@ const fn is_int_mem(op: Op) -> bool {
 }
 
 /// Memory forms of the system moves that only exist in privileged mode (user mode raises).
-const fn is_priv_mem(op: Op) -> bool {
+pub(crate) const fn is_priv_mem(op: Op) -> bool {
     matches!(
         op,
         Op::LdcLSsr
@@ -246,7 +246,7 @@ const fn is_fpu_mem(op: Op) -> bool {
 }
 
 /// Whether the inline emitter runs `op` in this mode.
-fn supported(op: Op, mode: Mode) -> bool {
+pub(crate) fn supported(op: Op, mode: Mode) -> bool {
     is_int_simple(op)
         || is_int_mem(op)
         || (mode.md && (is_priv_mem(op) || op == Op::StcSr))

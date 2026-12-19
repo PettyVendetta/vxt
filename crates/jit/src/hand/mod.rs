@@ -27,26 +27,88 @@ pub(crate) use stubs::Stubs;
 
 use crate::inline::Mode;
 
-/// Whether the hand-written backend emits `op` inline in `mode`: so far the branches (BT, BF, BT/S,
-/// BF/S, BRA, BSR, BRAF, BSRF, JMP, JSR, RTS) and NOP, the one delay slot that keeps a delayed
-/// branch inline. A step whose plan holds any other instruction runs on the helper.
+/// Whether the hand-written backend emits `op` inline in `mode`: the branches (BT, BF, BT/S, BF/S,
+/// BRA, BSR, BRAF, BSRF, JMP, JSR, RTS), and the integer instructions without a memory access that
+/// `inline::plan` runs inline (STC SR only in privileged mode, where it does not raise). A step
+/// whose plan holds any other instruction runs on the helper. `lower::simple` has an arm for every
+/// instruction here that is not a branch.
 pub(crate) fn lowered(op: Op, mode: Mode) -> bool {
-    let _ = mode;
-    matches!(
-        op,
-        Op::Nop
-            | Op::Bt
-            | Op::Bf
-            | Op::BtS
-            | Op::BfS
-            | Op::Bra
-            | Op::Bsr
-            | Op::Braf
-            | Op::Bsrf
-            | Op::Jmp
-            | Op::Jsr
-            | Op::Rts
-    )
+    match op {
+        Op::Bt
+        | Op::Bf
+        | Op::BtS
+        | Op::BfS
+        | Op::Bra
+        | Op::Bsr
+        | Op::Braf
+        | Op::Bsrf
+        | Op::Jmp
+        | Op::Jsr
+        | Op::Rts
+        | Op::Nop
+        | Op::MovRR
+        | Op::MovI
+        | Op::Mova
+        | Op::AddI
+        | Op::Add
+        | Op::Sub
+        | Op::And
+        | Op::Or
+        | Op::Xor
+        | Op::AndI
+        | Op::OrI
+        | Op::XorI
+        | Op::Neg
+        | Op::Not
+        | Op::ExtsB
+        | Op::ExtsW
+        | Op::ExtuB
+        | Op::ExtuW
+        | Op::SwapB
+        | Op::SwapW
+        | Op::Xtrct
+        | Op::Movt
+        | Op::Dt
+        | Op::Tst
+        | Op::TstI
+        | Op::CmpEq
+        | Op::CmpEqI
+        | Op::CmpHs
+        | Op::CmpHi
+        | Op::CmpGe
+        | Op::CmpGt
+        | Op::CmpPz
+        | Op::CmpPl
+        | Op::Shll
+        | Op::Shal
+        | Op::Shlr
+        | Op::Shar
+        | Op::Rotl
+        | Op::Rotr
+        | Op::Rotcl
+        | Op::Rotcr
+        | Op::Shll2
+        | Op::Shll8
+        | Op::Shll16
+        | Op::Shlr2
+        | Op::Shlr8
+        | Op::Shlr16
+        | Op::Shad
+        | Op::Shld
+        | Op::MulL
+        | Op::MulsW
+        | Op::MuluW
+        | Op::Dmuls
+        | Op::Dmulu
+        | Op::LdsMach
+        | Op::LdsMacl
+        | Op::LdsPr
+        | Op::StsMach
+        | Op::StsMacl
+        | Op::StsPr => true,
+        Op::StcSr => mode.md,
+        _ => false,
+    }
 }
 
 /// A region's fragment, generated but not published.

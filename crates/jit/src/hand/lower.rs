@@ -1,16 +1,25 @@
 //! The SH-4 instructions the hand-written backend emits inline, with the semantics of `inline.rs`
 //! and the interpreter. So far: the branches (BT, BF, BT/S, BF/S, BRA, BSR, BRAF, BSRF, JMP, JSR,
-//! RTS) and NOP, which is also the only delay slot that keeps a delayed branch inline. Every other
-//! step runs on the helper (see `region`).
+//! RTS) and the integer instructions without a memory access that `inline::plan` runs inline (moves,
+//! ALU, compares, shifts and rotates, multiplies, extensions, SWAP/XTRCT, the MACH/MACL/PR moves,
+//! MOVT, MOVA and, in privileged mode, STC SR). Every other step runs on the helper (see
+//! `region`). The `LDC Rm,SR` fast path is the region's (`region::Gen::ldc_sr_fast`).
+//!
+//! T lives in its home as 0 or 1: every instruction that sets it leaves exactly 0 or 1. On x86-64
+//! most guest registers live in `Cpu`; when both operands of an instruction would be memory words,
+//! one is moved into a scratch register first ([`Emit::in_memory`]), so the emitter never has to
+//! save one around the operation.
 //!
 //! The run state a step leaves (PC, `cur_pc`, `in_slot`, the counters) is the region's business:
 //! these functions emit only the step's effect on the guest registers, and for a delayed branch
 //! with a target read at run time, the target into `cpu.pc`.
 
-use sh4::cpu::jit_layout as cpu_off;
-use sh4::decode::{Op, n};
+use std::mem::offset_of;
 
-use super::emit::{Alu, Emit, V};
+use sh4::cpu::jit_layout as cpu_off;
+use sh4::decode::{Op, m, n, s8imm, u8imm};
+
+use super::emit::{Alu, Cond, Emit, Un, V};
 use super::lowered;
 use super::regmap::Gr;
 use crate::Key;
@@ -30,14 +39,236 @@ pub(crate) fn hand_plan(step: StepInfo, key: Key) -> Option<Plan> {
     ok.then_some(p)
 }
 
-/// Emit the effect of the non-branch instruction `op` (raw `raw` at `pc`) on the guest state.
-/// Only instructions [`lowered`] accepts reach here, and every one of them has an arm below (the
-/// branches are emitted by the region's control flow, never here): widening `lowered` without
-/// an arm here panics when the guest code is compiled instead of emitting nothing.
+const MACH: i32 = offset_of!(sh4::Cpu, mach) as i32;
+const MACL: i32 = offset_of!(sh4::Cpu, macl) as i32;
+const SR: i32 = cpu_off::SR as i32;
+
+/// `v`, or `S(s)` holding its value when `v` and `other` both live in memory.
+fn split(e: &mut impl Emit, v: V, other: V, s: u8) -> V {
+    if e.in_memory(v) && e.in_memory(other) {
+        e.mov(V::S(s), v);
+        V::S(s)
+    } else {
+        v
+    }
+}
+
+/// `dst = src`, through `S(0)` when both live in memory.
+fn mov(e: &mut impl Emit, dst: V, src: V) {
+    let src = split(e, src, dst, 0);
+    e.mov(dst, src);
+}
+
+/// `dst = *(cpu + off)`, through `S(0)` when `dst` lives in memory.
+fn load_cpu(e: &mut impl Emit, dst: V, off: i32) {
+    if e.in_memory(dst) {
+        e.load_cpu(V::S(0), off);
+        e.mov(dst, V::S(0));
+    } else {
+        e.load_cpu(dst, off);
+    }
+}
+
+/// `*(cpu + off) = src`, through `S(0)` when `src` lives in memory.
+fn store_cpu(e: &mut impl Emit, off: i32, src: V) {
+    let src = if e.in_memory(src) {
+        e.mov(V::S(0), src);
+        V::S(0)
+    } else {
+        src
+    };
+    e.store_cpu(off, src);
+}
+
+/// `dst = op src`: a move first when `dst` is in memory (so the operation works there in place),
+/// through `S(0)` for the extensions, which cannot write memory.
+fn un(e: &mut impl Emit, op: Un, dst: V, src: V) {
+    if !e.in_memory(dst) {
+        e.un(op, dst, src);
+    } else if matches!(op, Un::Not | Un::Neg | Un::SwapB) {
+        mov(e, dst, src);
+        e.un(op, dst, dst);
+    } else {
+        e.un(op, V::S(0), src);
+        e.mov(dst, V::S(0));
+    }
+}
+
+/// Emit the effect of the non-branch instruction `op` (raw `raw` at `pc`) on the guest state, as
+/// `inline::effect` gives it. Only instructions [`lowered`] accepts reach here, and every one of
+/// them has an arm below (the branches are emitted by the region's control flow, never here):
+/// widening `lowered` without an arm here panics when the guest code is compiled instead of
+/// emitting nothing. Every scratch register may change.
+#[allow(clippy::too_many_lines, reason = "flat opcode dispatch; the arms are the table")]
 pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, pc: u32) {
-    let _ = (e, raw, pc);
+    let rn = V::G(Gr::R(n(raw) as u8));
+    let rm = V::G(Gr::R(m(raw) as u8));
+    let r0 = V::G(Gr::R(0));
+    let t = V::G(Gr::T);
+    let pr = V::G(Gr::Pr);
     match op {
         Op::Nop => {}
+        Op::MovRR => mov(e, rn, rm),
+        Op::MovI => e.mov(rn, V::Imm(s8imm(raw))),
+        Op::Mova => e.mov(r0, V::Imm((pc & !3).wrapping_add(4).wrapping_add(u8imm(raw) * 4))),
+        Op::AddI => e.alu(Alu::Add, rn, rn, V::Imm(s8imm(raw))),
+        Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor => {
+            let alu = match op {
+                Op::Add => Alu::Add,
+                Op::Sub => Alu::Sub,
+                Op::And => Alu::And,
+                Op::Or => Alu::Or,
+                _ => Alu::Xor,
+            };
+            let b = split(e, rm, rn, 0);
+            e.alu(alu, rn, rn, b);
+        }
+        Op::AndI | Op::OrI | Op::XorI => {
+            let alu = match op {
+                Op::AndI => Alu::And,
+                Op::OrI => Alu::Or,
+                _ => Alu::Xor,
+            };
+            e.alu(alu, r0, r0, V::Imm(u8imm(raw)));
+        }
+        Op::Neg => un(e, Un::Neg, rn, rm),
+        Op::Not => un(e, Un::Not, rn, rm),
+        Op::ExtsB => un(e, Un::ExtsB, rn, rm),
+        Op::ExtsW => un(e, Un::ExtsW, rn, rm),
+        Op::ExtuB => un(e, Un::ExtuB, rn, rm),
+        Op::ExtuW => un(e, Un::ExtuW, rn, rm),
+        Op::SwapB => un(e, Un::SwapB, rn, rm),
+        // Rm rotated by 16 bits.
+        Op::SwapW => {
+            if e.in_memory(rn) {
+                mov(e, rn, rm);
+                e.alu(Alu::Ror, rn, rn, V::Imm(16));
+            } else {
+                e.alu(Alu::Ror, rn, rm, V::Imm(16));
+            }
+        }
+        // The middle 32 bits of Rm:Rn.
+        Op::Xtrct => {
+            e.alu(Alu::Shl, V::S(1), rm, V::Imm(16));
+            e.alu(Alu::Shr, rn, rn, V::Imm(16));
+            e.alu(Alu::Or, rn, rn, V::S(1));
+        }
+        Op::Movt => mov(e, rn, t),
+        Op::Dt => {
+            e.alu(Alu::Sub, rn, rn, V::Imm(1));
+            e.set_cond(Cond::Eq, t, rn, V::Imm(0));
+        }
+        Op::Tst => {
+            e.alu(Alu::And, V::S(0), rn, rm);
+            e.set_cond(Cond::Eq, t, V::S(0), V::Imm(0));
+        }
+        Op::TstI => {
+            e.alu(Alu::And, V::S(0), r0, V::Imm(u8imm(raw)));
+            e.set_cond(Cond::Eq, t, V::S(0), V::Imm(0));
+        }
+        Op::CmpEq | Op::CmpHs | Op::CmpHi | Op::CmpGe | Op::CmpGt => {
+            let c = match op {
+                Op::CmpEq => Cond::Eq,
+                Op::CmpHs => Cond::Uge,
+                Op::CmpHi => Cond::Ugt,
+                Op::CmpGe => Cond::Sge,
+                _ => Cond::Sgt,
+            };
+            let b = split(e, rm, rn, 0);
+            e.set_cond(c, t, rn, b);
+        }
+        Op::CmpEqI => e.set_cond(Cond::Eq, t, r0, V::Imm(s8imm(raw))),
+        Op::CmpPz => e.set_cond(Cond::Sge, t, rn, V::Imm(0)),
+        Op::CmpPl => e.set_cond(Cond::Sgt, t, rn, V::Imm(0)),
+        // T takes the bit shifted (or rotated) out.
+        Op::Shll | Op::Shal => {
+            e.alu(Alu::Shr, t, rn, V::Imm(31));
+            e.alu(Alu::Shl, rn, rn, V::Imm(1));
+        }
+        Op::Shlr | Op::Shar => {
+            e.alu(Alu::And, t, rn, V::Imm(1));
+            e.alu(if op == Op::Shlr { Alu::Shr } else { Alu::Sar }, rn, rn, V::Imm(1));
+        }
+        Op::Rotl => {
+            e.alu(Alu::Shr, t, rn, V::Imm(31));
+            e.alu(Alu::Ror, rn, rn, V::Imm(31));
+        }
+        Op::Rotr => {
+            e.alu(Alu::And, t, rn, V::Imm(1));
+            e.alu(Alu::Ror, rn, rn, V::Imm(1));
+        }
+        // Rotates through T: the old T enters, the bit rotated out is the new T.
+        Op::Rotcl => {
+            e.alu(Alu::Shr, V::S(0), rn, V::Imm(31));
+            e.alu(Alu::Shl, rn, rn, V::Imm(1));
+            e.alu(Alu::Or, rn, rn, t);
+            e.mov(t, V::S(0));
+        }
+        Op::Rotcr => {
+            e.alu(Alu::And, V::S(0), rn, V::Imm(1));
+            e.alu(Alu::Shl, V::S(1), t, V::Imm(31));
+            e.alu(Alu::Shr, rn, rn, V::Imm(1));
+            e.alu(Alu::Or, rn, rn, V::S(1));
+            e.mov(t, V::S(0));
+        }
+        Op::Shll2 | Op::Shll8 | Op::Shll16 | Op::Shlr2 | Op::Shlr8 | Op::Shlr16 => {
+            let (alu, k) = match op {
+                Op::Shll2 => (Alu::Shl, 2),
+                Op::Shll8 => (Alu::Shl, 8),
+                Op::Shll16 => (Alu::Shl, 16),
+                Op::Shlr2 => (Alu::Shr, 2),
+                Op::Shlr8 => (Alu::Shr, 8),
+                _ => (Alu::Shr, 16),
+            };
+            e.alu(alu, rn, rn, V::Imm(k));
+        }
+        // The count is the low five bits of Rm, its sign selects the direction. Left: v << k. Right
+        // by 32 - k, written as (v >> 1) >> (k ^ 31), which is 32 - k for k = 1..31 and the sign
+        // fill (SHAD) or zero (SHLD) for k = 0. Shift counts are taken modulo 32, so Rm itself is
+        // the left count and Rm ^ 31 the right one. The count is in S(1) (cl on x86-64).
+        Op::Shad | Op::Shld => {
+            let right = if op == Op::Shad { Alu::Sar } else { Alu::Shr };
+            let (negative, done) = (e.label(), e.label());
+            e.mov(V::S(1), rm);
+            e.branch(Cond::Slt, V::S(1), V::Imm(0), negative);
+            e.alu(Alu::Shl, rn, rn, V::S(1));
+            e.jump(done);
+            e.bind(negative);
+            e.alu(Alu::Xor, V::S(1), V::S(1), V::Imm(31));
+            e.alu(right, rn, rn, V::Imm(1));
+            e.alu(right, rn, rn, V::S(1));
+            e.bind(done);
+        }
+        Op::MulL => {
+            e.alu(Alu::Mul, V::S(0), rn, rm);
+            e.store_cpu(MACL, V::S(0));
+        }
+        // The low halfwords, sign- or zero-extended.
+        Op::MulsW | Op::MuluW => {
+            let ext = if op == Op::MulsW { Un::ExtsW } else { Un::ExtuW };
+            e.un(ext, V::S(0), rn);
+            e.un(ext, V::S(1), rm);
+            e.alu(Alu::Mul, V::S(0), V::S(0), V::S(1));
+            e.store_cpu(MACL, V::S(0));
+        }
+        Op::Dmuls | Op::Dmulu => {
+            e.mul_wide(op == Op::Dmuls, rn, rm);
+            e.store_cpu(MACH, V::S(1));
+            e.store_cpu(MACL, V::S(0));
+        }
+        Op::LdsMach => store_cpu(e, MACH, rn),
+        Op::LdsMacl => store_cpu(e, MACL, rn),
+        Op::LdsPr => mov(e, pr, rn),
+        Op::StsMach => load_cpu(e, rn, MACH),
+        Op::StsMacl => load_cpu(e, rn, MACL),
+        Op::StsPr => mov(e, rn, pr),
+        // SR with the T bit of the run (the one in memory may be stale).
+        Op::StcSr => {
+            e.load_cpu(V::S(0), SR);
+            e.alu(Alu::And, V::S(0), V::S(0), V::Imm(!1));
+            e.alu(Alu::Or, V::S(0), V::S(0), t);
+            e.mov(rn, V::S(0));
+        }
         Op::Bt | Op::Bf | Op::BtS | Op::BfS | Op::Bra | Op::Bsr | Op::Braf | Op::Bsrf | Op::Jmp | Op::Jsr | Op::Rts => {
             unreachable!("{op:?} is a branch: the region emits it, not lower::simple")
         }

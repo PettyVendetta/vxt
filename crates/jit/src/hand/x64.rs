@@ -21,7 +21,7 @@ use dynasmrt::x64::X64Relocation;
 use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
 
 use super::emit::{
-    Alu, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_RAM_MAP, CTX_STEPS, Cond, Emit, Label, V, V64,
+    Alu, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_RAM_MAP, CTX_STEPS, Cond, Emit, Label, Un, V, V64,
 };
 use super::regmap::{CPU, CTX, CYCLES, FPSCR, FPSCR_FR_SHIFT, FR, Gr, Home, RAM_MAP, SCRATCH, SR, STEPS, fr_home, home};
 
@@ -247,11 +247,17 @@ impl X64 {
             Alu::And => op_rl!(self.ops, and, r, s),
             Alu::Or => op_rl!(self.ops, or, r, s),
             Alu::Xor => op_rl!(self.ops, xor, r, s),
-            Alu::Shl | Alu::Shr | Alu::Sar => self.fail("shift through op_reg".to_owned()),
+            Alu::Mul => match s {
+                Loc::R(x) => x64!(self.ops ; imul Rd(r), Rd(x)),
+                Loc::M(b, o) => x64!(self.ops ; imul Rd(r), DWORD [Rq(b) + o]),
+                Loc::I(v) => x64!(self.ops ; imul Rd(r), Rd(r), v as i32),
+            },
+            Alu::Shl | Alu::Shr | Alu::Sar | Alu::Ror => self.fail("shift through op_reg".to_owned()),
         }
     }
 
-    /// `[b + o] = [b + o] op s` for the non-shift operations; `s` is a register or a constant.
+    /// `[b + o] = [b + o] op s` for the operations with a memory destination form; `s` is a
+    /// register or a constant.
     fn op_mem(&mut self, op: Alu, b: u8, o: i32, s: Loc) {
         match op {
             Alu::Add => op_ml!(self.ops, add, b, o, s),
@@ -259,7 +265,7 @@ impl X64 {
             Alu::And => op_ml!(self.ops, and, b, o, s),
             Alu::Or => op_ml!(self.ops, or, b, o, s),
             Alu::Xor => op_ml!(self.ops, xor, b, o, s),
-            Alu::Shl | Alu::Shr | Alu::Sar => self.fail("shift through op_mem".to_owned()),
+            Alu::Shl | Alu::Shr | Alu::Sar | Alu::Ror | Alu::Mul => self.fail(format!("{op:?} through op_mem")),
         }
     }
 
@@ -269,9 +275,11 @@ impl X64 {
             (Alu::Shl, Loc::R(r)) => x64!(self.ops ; shl Rd(r), n),
             (Alu::Shr, Loc::R(r)) => x64!(self.ops ; shr Rd(r), n),
             (Alu::Sar, Loc::R(r)) => x64!(self.ops ; sar Rd(r), n),
+            (Alu::Ror, Loc::R(r)) => x64!(self.ops ; ror Rd(r), n),
             (Alu::Shl, Loc::M(b, o)) => x64!(self.ops ; shl DWORD [Rq(b) + o], n),
             (Alu::Shr, Loc::M(b, o)) => x64!(self.ops ; shr DWORD [Rq(b) + o], n),
             (Alu::Sar, Loc::M(b, o)) => x64!(self.ops ; sar DWORD [Rq(b) + o], n),
+            (Alu::Ror, Loc::M(b, o)) => x64!(self.ops ; ror DWORD [Rq(b) + o], n),
             _ => self.fail(format!("shift_imm {op:?} {d:?}")),
         }
     }
@@ -282,7 +290,34 @@ impl X64 {
             Alu::Shl => x64!(self.ops ; shl Rd(r), cl),
             Alu::Shr => x64!(self.ops ; shr Rd(r), cl),
             Alu::Sar => x64!(self.ops ; sar Rd(r), cl),
+            Alu::Ror => x64!(self.ops ; ror Rd(r), cl),
             _ => self.op_reg(op, r, Loc::R(RCX)),
+        }
+    }
+
+    /// `[b + o] = [b + o] shift cl`.
+    fn shift_cl_mem(&mut self, op: Alu, b: u8, o: i32) {
+        match op {
+            Alu::Shl => x64!(self.ops ; shl DWORD [Rq(b) + o], cl),
+            Alu::Shr => x64!(self.ops ; shr DWORD [Rq(b) + o], cl),
+            Alu::Sar => x64!(self.ops ; sar DWORD [Rq(b) + o], cl),
+            Alu::Ror => x64!(self.ops ; ror DWORD [Rq(b) + o], cl),
+            _ => self.fail(format!("{op:?} through shift_cl_mem")),
+        }
+    }
+
+    /// `r = ext(s)` for the extensions of [`Un`]; `s` is a register or a memory word.
+    fn ext(&mut self, op: Un, r: u8, s: Loc) {
+        match (op, s) {
+            (Un::ExtsB, Loc::R(x)) => x64!(self.ops ; movsx Rd(r), Rb(x)),
+            (Un::ExtsB, Loc::M(b, o)) => x64!(self.ops ; movsx Rd(r), BYTE [Rq(b) + o]),
+            (Un::ExtsW, Loc::R(x)) => x64!(self.ops ; movsx Rd(r), Rw(x)),
+            (Un::ExtsW, Loc::M(b, o)) => x64!(self.ops ; movsx Rd(r), WORD [Rq(b) + o]),
+            (Un::ExtuB, Loc::R(x)) => x64!(self.ops ; movzx Rd(r), Rb(x)),
+            (Un::ExtuB, Loc::M(b, o)) => x64!(self.ops ; movzx Rd(r), BYTE [Rq(b) + o]),
+            (Un::ExtuW, Loc::R(x)) => x64!(self.ops ; movzx Rd(r), Rw(x)),
+            (Un::ExtuW, Loc::M(b, o)) => x64!(self.ops ; movzx Rd(r), WORD [Rq(b) + o]),
+            _ => self.fail(format!("ext {op:?} of {s:?}")),
         }
     }
 
@@ -328,6 +363,7 @@ impl X64 {
                 self.ld(r, a);
                 self.shift_cl(op, r);
             }
+            (Loc::M(mb, mo), Loc::R(RCX)) if a == d => self.shift_cl_mem(op, mb, mo),
             _ => self.alu_generic(op, d, a, b),
         }
     }
@@ -595,10 +631,12 @@ impl Emit for X64 {
         if let (Loc::I(x), Loc::I(y)) = (a, b) {
             return self.mov_loc(d, Loc::I(op.eval(x, y)));
         }
-        if matches!(op, Alu::Shl | Alu::Shr | Alu::Sar) {
+        if op.shifts() {
             return self.shift(op, d, a, b);
         }
         let is_mem = |l: Loc| matches!(l, Loc::M(..));
+        // imul has no memory destination form.
+        let mem_dst = op != Alu::Mul;
         match d {
             Loc::R(r) if a == d => self.op_reg(op, r, b),
             Loc::R(r) if b != d => {
@@ -606,9 +644,71 @@ impl Emit for X64 {
                 self.op_reg(op, r, b);
             }
             Loc::R(r) if op.commutes() => self.op_reg(op, r, a),
-            Loc::M(mb, mo) if a == d && !is_mem(b) => self.op_mem(op, mb, mo, b),
-            Loc::M(mb, mo) if b == d && op.commutes() && !is_mem(a) => self.op_mem(op, mb, mo, a),
+            Loc::M(mb, mo) if mem_dst && a == d && !is_mem(b) => self.op_mem(op, mb, mo, b),
+            Loc::M(mb, mo) if mem_dst && b == d && op.commutes() && !is_mem(a) => self.op_mem(op, mb, mo, a),
             _ => self.alu_generic(op, d, a, b),
+        }
+    }
+
+    fn un(&mut self, op: Un, dst: V, src: V) {
+        let Some(d) = self.dst(dst) else { return };
+        let s = self.loc(src);
+        if let Loc::I(x) = s {
+            return self.mov_loc(d, Loc::I(op.eval(x)));
+        }
+        match (op, d) {
+            (Un::Not | Un::Neg | Un::SwapB, _) => {
+                self.mov_loc(d, s);
+                match (op, d) {
+                    (Un::Not, Loc::R(r)) => x64!(self.ops ; not Rd(r)),
+                    (Un::Not, Loc::M(b, o)) => x64!(self.ops ; not DWORD [Rq(b) + o]),
+                    (Un::Neg, Loc::R(r)) => x64!(self.ops ; neg Rd(r)),
+                    (Un::Neg, Loc::M(b, o)) => x64!(self.ops ; neg DWORD [Rq(b) + o]),
+                    // Rotating the low halfword by 8 exchanges its bytes and keeps the high one.
+                    (Un::SwapB, Loc::R(r)) => x64!(self.ops ; rol Rw(r), 8),
+                    (Un::SwapB, Loc::M(b, o)) => x64!(self.ops ; rol WORD [Rq(b) + o], 8),
+                    _ => self.fail(format!("{op:?} into {d:?}")),
+                }
+            }
+            (_, Loc::R(r)) => self.ext(op, r, s),
+            (_, d) => {
+                self.push(RAX);
+                self.ext(op, RAX, s.shifted(8));
+                self.st(d.shifted(8), RAX);
+                self.pop(RAX);
+            }
+        }
+    }
+
+    fn mul_wide(&mut self, signed: bool, a: V, b: V) {
+        if matches!(a, V::S(_)) || matches!(b, V::S(_)) {
+            self.fail(format!("mul_wide of scratch operands {a:?} {b:?}"));
+            return;
+        }
+        let (a, b) = (self.loc(a), self.loc(b));
+        self.ld(RAX, a);
+        let b = if let Loc::I(y) = b {
+            x64!(self.ops ; mov ecx, y as i32);
+            Loc::R(RCX)
+        } else {
+            b
+        };
+        // edx:eax = eax * b.
+        match (signed, b) {
+            (true, Loc::R(x)) => x64!(self.ops ; imul Rd(x)),
+            (true, Loc::M(mb, mo)) => x64!(self.ops ; imul DWORD [Rq(mb) + mo]),
+            (false, Loc::R(x)) => x64!(self.ops ; mul Rd(x)),
+            (false, Loc::M(mb, mo)) => x64!(self.ops ; mul DWORD [Rq(mb) + mo]),
+            (_, Loc::I(_)) => unreachable!("the constant is in ecx"),
+        }
+        x64!(self.ops ; mov ecx, edx);
+    }
+
+    fn in_memory(&self, v: V) -> bool {
+        match v {
+            V::G(g) => matches!(home(g), Home::Cpu(_)),
+            V::S(n) => n == 3,
+            V::Imm(_) => false,
         }
     }
 

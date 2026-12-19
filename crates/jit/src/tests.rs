@@ -3114,3 +3114,185 @@ fn hand_side_exit_and_loop_match_cranelift_run_by_run() {
         }
     }
 }
+
+/// Every integer instruction without a memory access that `inline::plan` runs inline, in every
+/// mode, is one the hand-written backend emits inline too.
+#[test]
+fn hand_lowers_every_integer_op_plan_inlines() {
+    use std::collections::BTreeSet;
+
+    use sh4::decode::{Group, Op, decode};
+
+    use crate::inline::{Mode, is_int_mem, is_priv_mem, supported};
+
+    let ops: Vec<Op> = {
+        let mut seen = Vec::new();
+        for raw in 0..=u16::MAX {
+            let op = decode(raw);
+            if !seen.contains(&op) {
+                seen.push(op);
+            }
+        }
+        seen
+    };
+    let mut missing = BTreeSet::new();
+    let mut checked = 0;
+    for bits in 0..128u8 {
+        let mode = Mode::of(Key::from_bits(bits));
+        for &op in &ops {
+            if supported(op, mode) && !is_int_mem(op) && !is_priv_mem(op) && op.group() != Group::Fpu {
+                checked += 1;
+                if !crate::hand::lowered(op, mode) {
+                    missing.insert(format!("{op:?} with MD {}", mode.md));
+                }
+            }
+        }
+    }
+    assert!(checked > 0);
+    assert!(missing.is_empty(), "integer ops inline.rs runs inline but the hand backend does not: {missing:?}");
+}
+
+/// Register values the integer differential test favours: the boundaries of the signed and
+/// unsigned ranges, of bytes and halfwords, and the shift counts around 0, 31 and 32 (both signs).
+const INT_EDGES: [u32; 20] = [
+    0,
+    1,
+    2,
+    31,
+    32,
+    0x7F,
+    0x80,
+    0xFF,
+    0x7FFF,
+    0x8000,
+    0xFFFF,
+    0x7FFF_FFFF,
+    0x8000_0000,
+    0x8000_0001,
+    0xFFFF_FFFF,
+    0xFFFF_FFFE,
+    0xFFFF_FFE1,
+    0xFFFF_FFE0,
+    0xFFFF_8000,
+    0xFFFF_FF80,
+];
+
+fn int_value(rng: &mut Rng) -> u32 {
+    if rng.below(2) == 0 { INT_EDGES[rng.below(INT_EDGES.len() as u64) as usize] } else { rng.next() as u32 }
+}
+
+/// A random integer state: every general, bank and system register, and SR with T, S, Q, M and the
+/// interrupt mask random, mostly in privileged mode, sometimes with the other register bank.
+fn random_int_state(rng: &mut Rng, pc: u32) -> Cpu {
+    let mut cpu = Cpu::new();
+    cpu.pc = pc;
+    for r in &mut cpu.r {
+        *r = int_value(rng);
+    }
+    for r in &mut cpu.r_bank {
+        *r = int_value(rng);
+    }
+    for r in [
+        &mut cpu.gbr,
+        &mut cpu.vbr,
+        &mut cpu.ssr,
+        &mut cpu.spc,
+        &mut cpu.sgr,
+        &mut cpu.dbr,
+        &mut cpu.mach,
+        &mut cpu.macl,
+        &mut cpu.pr,
+        &mut cpu.fpul,
+    ] {
+        *r = int_value(rng);
+    }
+    let mut s = (rng.next() as u32) & (sr::T | sr::S | sr::Q | sr::M | sr::IMASK);
+    if rng.below(4) != 0 {
+        s |= sr::MD;
+    }
+    if rng.below(4) == 0 {
+        s |= sr::RB;
+    }
+    cpu.sr = s;
+    cpu
+}
+
+/// Where an instruction sits in the integer differential test: alone in a block (followed by a
+/// branch to itself), or in the delay slot of BSR, BT/S, JSR @Rn (with Rn the instruction's own n
+/// field, so the slot may change the target register) or RTS. Each is the code at the block's
+/// start and the steps the run takes.
+fn int_contexts(raw: u16) -> [(Vec<u16>, u64); 5] {
+    let jsr = 0x400B | (raw & 0x0F00);
+    [
+        (vec![raw, 0xAFFE, NOP], 2),
+        (vec![0xB000, raw, 0xAFFE, NOP], 1),
+        (vec![0x8D00, raw, 0xAFFE, NOP], 1),
+        (vec![jsr, raw, 0xAFFE, NOP], 1),
+        (vec![RTS, raw, 0xAFFE, NOP], 1),
+    ]
+}
+
+/// The instruction words the integer differential test runs for each instruction the hand backend
+/// lowers: every word whose n and m fields are equal, and `extra` more picked at random.
+fn int_samples(rng: &mut Rng, extra: usize) -> Vec<u16> {
+    use sh4::decode::{Op, decode};
+
+    let mode = crate::inline::Mode::of(Key::of(sr::MD, 0));
+    let mut by_op: Vec<(Op, Vec<u16>)> = Vec::new();
+    for raw in 0..=u16::MAX {
+        let op = decode(raw);
+        if op == Op::Nop || op.is_branch() || !crate::hand::lowered(op, mode) {
+            continue;
+        }
+        match by_op.iter_mut().find(|(o, _)| *o == op) {
+            Some((_, raws)) => raws.push(raw),
+            None => by_op.push((op, vec![raw])),
+        }
+    }
+    let mut out = Vec::new();
+    for (_, raws) in by_op {
+        let (same, mut other): (Vec<u16>, Vec<u16>) = raws.into_iter().partition(|r| (r >> 8) & 15 == (r >> 4) & 15);
+        out.extend(same);
+        for _ in 0..extra.min(other.len()) {
+            let i = rng.below(other.len() as u64) as usize;
+            out.push(other.swap_remove(i));
+        }
+    }
+    out
+}
+
+/// Every integer instruction the hand backend lowers, alone and in each kind of delay slot, on
+/// random register, SR (T, S, Q, M, MD, RB) and MAC states with edge values: after each run the whole
+/// CPU state, cycles and steps equal the interpreter's. The x86-64 run covers both the pinned and
+/// the memory homes of the guest registers.
+#[test]
+fn hand_integer_ops_match_interpreter_on_random_states() {
+    const BASE: u32 = 0x0010_0000;
+    const STATES: usize = 16;
+    let mut rng = Rng(0x1D7E_57A7_E5EE_D001);
+    let raws = int_samples(&mut rng, 32);
+    let mut host = TestHost { bus: TestBus::new(), advances: Vec::new() };
+    let mut jit = Jit::with_backend(Backend::Hand).expect("hand backend");
+    jit.set_region_hot(0);
+    let mut places = Vec::new();
+    for (i, &raw) in raws.iter().enumerate() {
+        for (c, (code, steps)) in int_contexts(raw).into_iter().enumerate() {
+            let pc = BASE + 16 * (5 * i + c) as u32;
+            host.bus.load(pc, &code);
+            places.push((raw, c, pc, steps));
+        }
+    }
+    for &(raw, c, pc, steps) in &places {
+        for k in 0..STATES {
+            let start = random_int_state(&mut rng, pc);
+            let what = format!("{raw:04x} ({:?}) in context {c}, state {k}: {start:?}", sh4::decode::decode(raw));
+            let mut cpu_i = start.clone();
+            let totals_i = run_interpreter(&mut cpu_i, &mut host.bus, steps);
+            let mut cpu_j = start;
+            assert!(jit.lookup(&mut host.bus, pc, Key::of_cpu(&cpu_j)).is_some(), "no block for {what}");
+            let totals_j = run_jit(&mut cpu_j, &mut host, &mut jit, steps);
+            assert_eq!(totals_i, totals_j, "cycles and steps differ for {what}");
+            assert_eq!(format!("{cpu_i:?}"), format!("{cpu_j:?}"), "CPU state differs for {what}");
+        }
+    }
+}

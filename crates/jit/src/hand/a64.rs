@@ -18,7 +18,7 @@ use dynasmrt::aarch64::{Aarch64Relocation, encode_logical_immediate_32bit};
 use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
 
 use super::emit::{
-    Alu, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_RAM_MAP, CTX_STEPS, Cond, Emit, Label, V, V64,
+    Alu, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_RAM_MAP, CTX_STEPS, Cond, Emit, Label, Un, V, V64,
 };
 use super::regmap::{CPU, CTX, CYCLES, FPSCR, FPSCR_FR_SHIFT, FR, Gr, Home, RAM_MAP, SCRATCH, SR, STEPS, fr_home, home};
 
@@ -153,6 +153,8 @@ impl A64 {
             Alu::Shl => a64!(self.ops ; lslv W(d), W(a), W(b)),
             Alu::Shr => a64!(self.ops ; lsrv W(d), W(a), W(b)),
             Alu::Sar => a64!(self.ops ; asrv W(d), W(a), W(b)),
+            Alu::Ror => a64!(self.ops ; rorv W(d), W(a), W(b)),
+            Alu::Mul => a64!(self.ops ; mul W(d), W(a), W(b)),
         }
     }
 
@@ -204,10 +206,12 @@ impl A64 {
             Alu::And => a64!(self.ops ; and WSP(d), W(a), y),
             Alu::Or => a64!(self.ops ; orr WSP(d), W(a), y),
             Alu::Xor => a64!(self.ops ; eor WSP(d), W(a), y),
-            Alu::Shl | Alu::Shr | Alu::Sar if y.trailing_zeros() >= 5 => self.mov_reg(d, a),
+            Alu::Shl | Alu::Shr | Alu::Sar | Alu::Ror if y.trailing_zeros() >= 5 => self.mov_reg(d, a),
             Alu::Shl => a64!(self.ops ; lsl W(d), W(a), y & 31),
             Alu::Shr => a64!(self.ops ; lsr W(d), W(a), y & 31),
             Alu::Sar => a64!(self.ops ; asr W(d), W(a), y & 31),
+            Alu::Ror => a64!(self.ops ; ror W(d), W(a), y & 31),
+            Alu::Mul => self.via_reg(op, d, a, y),
         }
     }
 
@@ -490,6 +494,75 @@ impl Emit for A64 {
                 self.give_back(t);
             }
         }
+    }
+
+    #[allow(
+        clippy::eq_op,
+        clippy::absurd_extreme_comparisons,
+        reason = "dynasm!'s range checks of the constant bitfield operands"
+    )]
+    fn un(&mut self, op: Un, dst: V, src: V) {
+        let d = self.dst(dst);
+        let s = match self.op(src) {
+            Op::R(s) => s,
+            Op::I(x) => return self.mov_imm(d, op.eval(x)),
+        };
+        match op {
+            Un::Not => a64!(self.ops ; mvn W(d), W(s)),
+            Un::Neg => a64!(self.ops ; neg W(d), W(s)),
+            Un::ExtsB => a64!(self.ops ; sxtb W(d), W(s)),
+            Un::ExtsW => a64!(self.ops ; sxth W(d), W(s)),
+            Un::ExtuB => a64!(self.ops ; uxtb W(d), W(s)),
+            Un::ExtuW => a64!(self.ops ; uxth W(d), W(s)),
+            // The high halfword stays; bits 0..8 and 8..16 exchange.
+            Un::SwapB if d != s => {
+                self.mov_reg(d, s);
+                a64!(self.ops
+                    ; bfxil W(d), W(s), 8, 8
+                    ; bfi W(d), W(s), 8, 8
+                );
+            }
+            Un::SwapB => {
+                let t = self.borrow(&[d]);
+                a64!(self.ops
+                    ; rev16 W(t), W(d)
+                    ; bfxil W(d), W(t), 0, 16
+                );
+                self.give_back(t);
+            }
+        }
+    }
+
+    fn mul_wide(&mut self, signed: bool, a: V, b: V) {
+        if matches!(a, V::S(_)) || matches!(b, V::S(_)) {
+            self.fail(format!("mul_wide of scratch operands {a:?} {b:?}"));
+            return;
+        }
+        let (lo, hi) = (SCRATCH[0], SCRATCH[1]);
+        let ra = match self.op(a) {
+            Op::R(r) => r,
+            Op::I(x) => {
+                self.mov_imm(hi, x);
+                hi
+            }
+        };
+        let rb = match self.op(b) {
+            Op::R(r) => r,
+            Op::I(y) => {
+                self.mov_imm(SCRATCH[2], y);
+                SCRATCH[2]
+            }
+        };
+        if signed {
+            a64!(self.ops ; smull X(lo), W(ra), W(rb));
+        } else {
+            a64!(self.ops ; umull X(lo), W(ra), W(rb));
+        }
+        a64!(self.ops ; lsr X(hi), X(lo), 32);
+    }
+
+    fn in_memory(&self, v: V) -> bool {
+        matches!(v, V::G(g) if matches!(home(g), Home::Cpu(_)))
     }
 
     fn set_cond(&mut self, c: Cond, dst: V, a: V, b: V) {

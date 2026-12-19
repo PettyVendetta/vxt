@@ -41,7 +41,7 @@ mod tests {
 
     use super::Stubs;
     use crate::hand::arena::Arena;
-    use crate::hand::emit::{Alu, Cond, Emit, HostEmitter, V, V64};
+    use crate::hand::emit::{Alu, Cond, Emit, HostEmitter, Un, V, V64};
     use crate::hand::regmap::Gr;
     use crate::runtime::{self, BlockCtx, BlockFn, Link, STOP_BYTES};
     use crate::tests::{TestBus, TestHost, start_state};
@@ -668,5 +668,106 @@ mod tests {
         let chain = Chain { cycle_limit: u64::MAX, step_limit: u64::MAX };
         rig.run(&code, &mut cpu, &mut host(), chain);
         assert_eq!(format!("{cpu:?}"), format!("{expect:?}"));
+    }
+
+    /// Operand shapes for one-operand operations: `(dst, src)`, with every pairing of pinned and (on
+    /// x86-64) memory homes, the scratch registers (the `S(3)` slot included) and a constant.
+    fn unary_shapes(a: u32) -> Vec<(V, V)> {
+        use V::{G, Imm, S};
+        let r = |n| G(Gr::R(n));
+        vec![
+            (r(1), r(2)),
+            (r(2), r(2)),
+            (r(0), r(4)),
+            (r(4), r(4)),
+            (r(0), r(2)),
+            (r(1), r(4)),
+            (S(0), S(1)),
+            (S(1), S(1)),
+            (S(3), S(3)),
+            (S(3), S(1)),
+            (S(0), S(3)),
+            (r(1), S(3)),
+            (S(2), r(5)),
+            (S(3), r(3)),
+            (r(1), Imm(a)),
+            (r(5), Imm(a)),
+            (S(0), Imm(a)),
+        ]
+    }
+
+    #[test]
+    fn unary_ops_match_rust_for_every_operand_shape() {
+        let mut rig = Rig::new();
+        for op in Un::ALL {
+            for (av, _) in SAMPLES.into_iter().chain([(0x0000_8180, 0), (0xA5C3_7F80, 0), (0x1234_00FF, 0)]) {
+                for (dst, src) in unary_shapes(av) {
+                    let mut cpu = patterned_cpu(0, false, false);
+                    let (_, ea, moves) = place(&mut cpu, src, src, av, av);
+                    let ws = witnesses(&[dst, src]);
+                    let mut expect = cpu.clone();
+                    expect_witnesses(&mut expect, &ws);
+                    expect_result(&mut expect, dst, op.eval(ea));
+                    let code = Rig::build(0, |e| {
+                        set_witnesses(e, &ws);
+                        for (s, x) in &moves {
+                            e.mov(*s, V::Imm(*x));
+                        }
+                        e.un(op, dst, src);
+                        check_witnesses(e, &ws);
+                        if let V::S(_) = dst {
+                            e.mov(V::G(Gr::R(9)), dst);
+                        }
+                        e.leave();
+                    });
+                    rig.run(&code, &mut cpu, &mut host(), FREE);
+                    same(&cpu, &expect, &format!("{op:?} {dst:?} {src:?} a={av:#x}"));
+                }
+            }
+        }
+    }
+
+    /// `mul_wide`, signed and unsigned, of pinned and (on x86-64) memory registers, the same register
+    /// twice, and constants: the low word in `S(0)`, the high word in `S(1)`, every guest register
+    /// unchanged.
+    #[test]
+    fn mul_wide_matches_rust_for_every_operand_shape() {
+        use V::{G, Imm};
+        let mut rig = Rig::new();
+        let r = |n| G(Gr::R(n));
+        for signed in [false, true] {
+            for (av, bv) in SAMPLES {
+                let shapes = [
+                    (r(1), r(2)),
+                    (r(2), r(2)),
+                    (r(0), r(4)),
+                    (r(4), r(4)),
+                    (r(0), r(2)),
+                    (r(3), Imm(bv)),
+                    (Imm(av), r(5)),
+                    (Imm(av), Imm(bv)),
+                ];
+                for (a, b) in shapes {
+                    let mut cpu = patterned_cpu(0, false, false);
+                    let (ea, eb, _) = place(&mut cpu, a, b, av, bv);
+                    let p = if signed {
+                        (i64::from(ea as i32) * i64::from(eb as i32)) as u64
+                    } else {
+                        u64::from(ea) * u64::from(eb)
+                    };
+                    let mut expect = cpu.clone();
+                    expect.r[9] = p as u32;
+                    expect.r[10] = (p >> 32) as u32;
+                    let code = Rig::build(0, |e| {
+                        e.mul_wide(signed, a, b);
+                        e.mov(r(9), V::S(0));
+                        e.mov(r(10), V::S(1));
+                        e.leave();
+                    });
+                    rig.run(&code, &mut cpu, &mut host(), FREE);
+                    same(&cpu, &expect, &format!("signed {signed} {a:?} {b:?} a={av:#x} b={bv:#x}"));
+                }
+            }
+        }
     }
 }
