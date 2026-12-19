@@ -10,6 +10,8 @@ pub(crate) mod emit;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) mod lower;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) mod lower_fp;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) mod lower_mem;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod region;
@@ -31,11 +33,15 @@ use crate::inline::Mode;
 
 /// Whether the hand-written backend emits `op` inline in `mode`: the branches (BT, BF, BT/S, BF/S,
 /// BRA, BSR, BRAF, BSRF, JMP, JSR, RTS), the integer instructions without a memory access that
-/// `inline::plan` runs inline (STC SR only in privileged mode, where it does not raise), and its
-/// integer loads and stores (the SSR, SPC, VBR, DBR and SGR moves only in privileged mode). A step
-/// whose plan holds any other instruction runs on the helper. `lower::simple` has an arm for every
-/// instruction here that is neither a branch nor a memory instruction, and `lower_mem` for every
-/// memory instruction.
+/// `inline::plan` runs inline (STC SR only in privileged mode, where it does not raise), its
+/// integer loads and stores (the SSR, SPC, VBR, DBR and SGR moves only in privileged mode), and its
+/// FPU instructions: the single-precision arithmetic, conversions, FR moves and the FMOV family
+/// with the FPU enabled and FPSCR.PR clear, the FPSCR and FPUL moves with the FPU enabled. This is
+/// `inline::supported`'s set; FRCHG and FSCHG, which `inline::plan` runs inline outside of it, run
+/// on the helper here. A step whose plan holds any other instruction runs on the helper.
+/// `lower::simple` (and `lower_fp::simple` through it) has an arm for every instruction here that
+/// is neither a branch nor a memory instruction, and `lower_mem` (and `lower_fp`) for every memory
+/// instruction.
 #[allow(clippy::too_many_lines, reason = "flat opcode list; the arms are the table")]
 pub(crate) fn lowered(op: Op, mode: Mode) -> bool {
     match op {
@@ -151,6 +157,31 @@ pub(crate) fn lowered(op: Op, mode: Mode) -> bool {
         | Op::StsLMacl
         | Op::LdcLGbr
         | Op::StcLGbr => true,
+        Op::Fadd
+        | Op::Fsub
+        | Op::Fmul
+        | Op::Fdiv
+        | Op::Fmac
+        | Op::FcmpEq
+        | Op::FcmpGt
+        | Op::Fabs
+        | Op::Fneg
+        | Op::Fldi0
+        | Op::Fldi1
+        | Op::Flds
+        | Op::Fsts
+        | Op::Float
+        | Op::Ftrc
+        | Op::LdsFpul
+        | Op::StsFpul
+        | Op::Fmov
+        | Op::FmovLoad
+        | Op::FmovStore
+        | Op::FmovPop
+        | Op::FmovPush
+        | Op::FmovLoadR0
+        | Op::FmovStoreR0 => mode.fpu,
+        Op::LdsFpscr | Op::StsFpscr | Op::LdsLFpscr | Op::StsLFpscr | Op::LdsLFpul | Op::StsLFpul => !mode.fd,
         Op::StcSr
         | Op::LdcLSsr
         | Op::LdcLSpc

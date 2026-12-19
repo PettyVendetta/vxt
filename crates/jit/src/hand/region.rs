@@ -298,17 +298,19 @@ impl Gen<'_> {
         at
     }
 
-    /// Emit the non-branch instruction `op` (raw `raw` at `pc`) of unit `u` inline, from the state
-    /// `st` before its step (which a memory miss runs on the helper from the step at `step_pc`).
-    fn inline_op(&mut self, u: usize, st: St, step_pc: u32, op: Op, raw: u16, pc: u32) {
+    /// Emit the non-branch instruction `op` (raw `raw` at `pc`) of unit `u` inline in `mode`, from
+    /// the state `st` before its step (which a memory miss runs on the helper from the step at
+    /// `step_pc`).
+    #[allow(clippy::too_many_arguments, reason = "the step's facts, one value each")]
+    fn inline_op(&mut self, u: usize, st: St, step_pc: u32, op: Op, raw: u16, pc: u32, mode: Mode) {
         let pool = &self.region.units[u].pool;
         if let Some(v) = lower_mem::pool_value(pool, op, pc, raw) {
             self.e.mov(V::G(Gr::R(n(raw) as u8)), V::Imm(v));
         } else if lower_mem::is_mem(op) {
             let miss = self.slow(st, step_pc);
-            lower_mem::emit(&mut self.e, op, raw, pc, miss);
+            lower_mem::emit(&mut self.e, op, raw, pc, mode, miss);
         } else {
-            lower::simple(&mut self.e, op, raw, pc);
+            lower::simple(&mut self.e, op, raw, pc, mode);
         }
     }
 
@@ -379,7 +381,7 @@ impl Gen<'_> {
                 && let Some(Plan::Branch { op: br @ (Op::Bt | Op::Bf | Op::BtS | Op::BfS), slot }) =
                     hand_plan(step, key)
             {
-                self.conditional_end(st, u, step, br, slot, loop_head, loop_label);
+                self.conditional_end(st, u, step, key, br, slot, loop_head, loop_label);
                 return;
             } else if i + 1 == len && !step.delayed && op == Op::LdcSr && Mode::of(key).md {
                 self.ldc_sr_fast(&mut st, step);
@@ -409,12 +411,12 @@ impl Gen<'_> {
     fn step(&mut self, st: &mut St, u: usize, step: StepInfo, key: Key) {
         match hand_plan(step, key) {
             Some(Plan::Simple(op)) => {
-                self.inline_op(u, *st, step.pc, op, step.raw, step.pc);
+                self.inline_op(u, *st, step.pc, op, step.raw, step.pc, Mode::of(key));
                 *st = st.then(1, straight(step.pc));
             }
             Some(Plan::Branch { op, slot: Some(slot) }) if !matches!(op, Op::BtS | Op::BfS) => {
                 let miss = lower_mem::is_mem(slot).then(|| self.slow(*st, step.pc));
-                let next = match lower::delayed(&mut self.e, step, op, slot, miss) {
+                let next = match lower::delayed(&mut self.e, step, op, slot, Mode::of(key), miss) {
                     Target::Const(pc) => Pc::Const(pc),
                     Target::InCpu => Pc::Mem,
                 };
@@ -471,6 +473,7 @@ impl Gen<'_> {
         st: St,
         u: usize,
         step: StepInfo,
+        key: Key,
         op: Op,
         slot: Option<Op>,
         loop_head: Option<usize>,
@@ -483,11 +486,12 @@ impl Gen<'_> {
             // The slot runs on the taken side only; a memory miss there runs the whole step on the
             // helper from the state before it.
             let slot_pc = step.pc.wrapping_add(2);
+            let mode = Mode::of(key);
             if lower_mem::is_mem(slot) {
                 let miss = self.slow(st, step.pc);
-                lower_mem::emit(&mut self.e, slot, step.slot, slot_pc, miss);
+                lower_mem::emit(&mut self.e, slot, step.slot, slot_pc, mode, miss);
             } else {
-                lower::simple(&mut self.e, slot, step.slot, slot_pc);
+                lower::simple(&mut self.e, slot, step.slot, slot_pc, mode);
             }
             st.then(2, Meta::Known { next: Pc::Const(target), cur_pc: slot_pc, in_slot: true, last_pc: step.pc })
         } else {

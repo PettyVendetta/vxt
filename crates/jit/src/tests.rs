@@ -3139,45 +3139,65 @@ fn hand_side_exit_and_loop_match_cranelift_run_by_run() {
 /// a memory access that `inline::plan` runs inline, in every mode, is one the hand backend emits
 /// inline too, and every instruction the hand backend emits inline (other than NOP and the branches
 /// the region emits) is one `inline::supported` admits in that mode.
+/// The hand-written backend's inline set is exactly inline.rs's: in every mode (every key), every
+/// instruction `inline::supported` admits is one the hand backend emits inline, and every
+/// instruction the hand backend emits inline is one `supported` admits (NOP and the branches aside,
+/// which `inline::plan` handles itself). This is the parity check of the backends' inline sets.
+/// `plan` also runs FRCHG and FSCHG inline, outside `supported`: those two, and only those, are
+/// simple steps `plan` inlines that the hand backend runs on the helper.
 #[test]
-fn hand_lowers_every_integer_op_plan_inlines() {
+fn hand_lowers_every_op_plan_inlines() {
     use std::collections::BTreeSet;
 
     use sh4::decode::{Group, Op, decode};
 
-    use crate::inline::{Mode, is_int_mem, is_priv_mem, supported};
+    use crate::inline::{Mode, Plan, plan, supported};
 
-    let ops: Vec<Op> = {
-        let mut seen = Vec::new();
+    // Each instruction once, with one of its words.
+    let ops: Vec<(Op, u16)> = {
+        let mut seen: Vec<(Op, u16)> = Vec::new();
         for raw in 0..=u16::MAX {
             let op = decode(raw);
-            if !seen.contains(&op) {
-                seen.push(op);
+            if !seen.iter().any(|&(o, _)| o == op) {
+                seen.push((op, raw));
             }
         }
         seen
     };
     let mut missing = BTreeSet::new();
     let mut extra = BTreeSet::new();
-    let mut checked = 0;
+    let mut helper_only = BTreeSet::new();
+    let (mut checked, mut fpu) = (0, 0);
     for bits in 0..128u8 {
-        let mode = Mode::of(Key::from_bits(bits));
-        for &op in &ops {
+        let key = Key::from_bits(bits);
+        let mode = Mode::of(key);
+        for &(op, raw) in &ops {
             let lowered = crate::hand::lowered(op, mode);
-            if supported(op, mode) && !is_int_mem(op) && !is_priv_mem(op) && op.group() != Group::Fpu {
+            if supported(op, mode) {
                 checked += 1;
+                if op.group() == Group::Fpu {
+                    fpu += 1;
+                }
                 if !lowered {
-                    missing.insert(format!("{op:?} with MD {}", mode.md));
+                    missing.insert(format!("{op:?} in key {bits:#04x}"));
                 }
             }
             if lowered && op != Op::Nop && !op.is_branch() && !supported(op, mode) {
-                extra.insert(format!("{op:?} with MD {}", mode.md));
+                extra.insert(format!("{op:?} in key {bits:#04x}"));
+            }
+            let step = crate::StepInfo { pc: 0x0001_0000, raw, delayed: false, slot: 0 };
+            if let Some(Plan::Simple(p)) = plan(step, key)
+                && !crate::hand::lowered(p, mode)
+            {
+                helper_only.insert(format!("{p:?}"));
             }
         }
     }
-    assert!(checked > 0);
-    assert!(missing.is_empty(), "integer ops inline.rs runs inline but the hand backend does not: {missing:?}");
+    assert!(checked > 0 && fpu > 0);
+    assert!(missing.is_empty(), "ops inline.rs runs inline but the hand backend does not: {missing:?}");
     assert!(extra.is_empty(), "ops the hand backend lowers but inline.rs does not run inline: {extra:?}");
+    let expect: BTreeSet<String> = ["Frchg", "Fschg"].into_iter().map(str::to_owned).collect();
+    assert_eq!(helper_only, expect, "simple steps plan inlines that the hand backend runs on the helper");
 }
 
 /// Register values the integer differential test favours: the boundaries of the signed and
@@ -3260,11 +3280,11 @@ fn int_contexts(raw: u16) -> [(Vec<u16>, u64); 5] {
     ]
 }
 
-/// The instruction words the integer differential test runs for each instruction without a memory
-/// access the hand backend lowers: every word whose n and m fields are equal, and `extra` more picked
+/// The instruction words the integer differential test runs for each integer instruction without a
+/// memory access the hand backend lowers: every word whose n and m fields are equal, and `extra` more picked
 /// at random.
 fn int_samples(rng: &mut Rng, extra: usize) -> Vec<u16> {
-    use sh4::decode::{Op, decode};
+    use sh4::decode::{Group, Op, decode};
 
     use crate::inline::{is_int_mem, is_priv_mem};
 
@@ -3272,7 +3292,13 @@ fn int_samples(rng: &mut Rng, extra: usize) -> Vec<u16> {
     let mut by_op: Vec<(Op, Vec<u16>)> = Vec::new();
     for raw in 0..=u16::MAX {
         let op = decode(raw);
-        if op == Op::Nop || op.is_branch() || is_int_mem(op) || is_priv_mem(op) || !crate::hand::lowered(op, mode) {
+        if op == Op::Nop
+            || op.is_branch()
+            || is_int_mem(op)
+            || is_priv_mem(op)
+            || op.group() == Group::Fpu
+            || !crate::hand::lowered(op, mode)
+        {
             continue;
         }
         match by_op.iter_mut().find(|(o, _)| *o == op) {
@@ -3326,50 +3352,6 @@ fn hand_integer_ops_match_interpreter_on_random_states() {
             assert_eq!(format!("{cpu_i:?}"), format!("{cpu_j:?}"), "CPU state differs for {what}");
         }
     }
-}
-
-/// The hand-written backend's memory set is exactly inline.rs's: every load and store without an
-/// FPU register that `inline::plan` runs inline, in every mode, is one the hand backend emits inline
-/// too (the privileged system moves only in privileged mode), and every memory instruction the hand
-/// backend emits inline is one `inline::supported` admits in that mode.
-#[test]
-fn hand_lowers_every_memory_op_plan_inlines() {
-    use std::collections::BTreeSet;
-
-    use sh4::decode::{Group, Op, decode};
-
-    use crate::inline::{Mode, is_int_mem, is_priv_mem, supported};
-
-    let ops: Vec<Op> = {
-        let mut seen = Vec::new();
-        for raw in 0..=u16::MAX {
-            let op = decode(raw);
-            if !seen.contains(&op) {
-                seen.push(op);
-            }
-        }
-        seen
-    };
-    let mut missing = BTreeSet::new();
-    let mut extra = BTreeSet::new();
-    let mut checked = 0;
-    for bits in 0..128u8 {
-        let mode = Mode::of(Key::from_bits(bits));
-        for &op in ops.iter().filter(|&&op| (is_int_mem(op) || is_priv_mem(op)) && op.group() != Group::Fpu) {
-            let lowered = crate::hand::lowered(op, mode);
-            if supported(op, mode) {
-                checked += 1;
-                if !lowered {
-                    missing.insert(format!("{op:?} with MD {}", mode.md));
-                }
-            } else if lowered {
-                extra.insert(format!("{op:?} with MD {}", mode.md));
-            }
-        }
-    }
-    assert!(checked > 0);
-    assert!(missing.is_empty(), "memory ops inline.rs runs inline but the hand backend does not: {missing:?}");
-    assert!(extra.is_empty(), "memory ops the hand backend lowers but inline.rs does not run inline: {extra:?}");
 }
 
 /// Data area of the memory differential test, in a 1 MiB chunk without code.
@@ -3463,10 +3445,19 @@ fn mem_samples(rng: &mut Rng, same: usize, extra: usize) -> Vec<u16> {
 /// interpreter's, as do the bytes the interpreter wrote and the data area; at the end all of RAM.
 #[test]
 fn hand_memory_ops_match_interpreter_on_random_states() {
-    const BASE: u32 = 0x0010_0000;
-    const STATES: usize = 8;
     let mut rng = Rng(0x3E30_5EED_0B5E_55ED);
     let raws = mem_samples(&mut rng, 16, 16);
+    let jit = mem_differential(&raws, &mut rng, 8, |rng, pc, _| random_mem_state(rng, pc));
+    assert!(jit.stats.invalidated > 0, "no store reached compiled code");
+}
+
+/// Run each of `raws` in each of [`mem_contexts`] on the hand backend from `states` start states
+/// that `state(rng, pc, k)` gives (`k` counts the states of a place), and compare each run with
+/// the interpreter's: the whole CPU state, cycles and steps, the bytes the interpreter wrote and the
+/// data area; at the end all of RAM. The RAM holds random data at the bases [`mem_value`] uses, the
+/// compiled victim page and the exception handler. Returns the JIT.
+fn mem_differential(raws: &[u16], rng: &mut Rng, states: usize, state: impl Fn(&mut Rng, u32, usize) -> Cpu) -> Jit {
+    const BASE: u32 = 0x0010_0000;
     let mut bus_i = TestBus::new();
     let mut host = TestHost { bus: TestBus::new(), advances: Vec::new() };
     let mut jit = Jit::with_backend(Backend::Hand).expect("hand backend");
@@ -3491,8 +3482,8 @@ fn hand_memory_ops_match_interpreter_on_random_states() {
     }
     assert!(BASE + 16 * places.len() as u32 <= MEM_VBR, "the test code overlaps its data");
     for &(raw, c, pc, steps) in &places {
-        for k in 0..STATES {
-            let start = random_mem_state(&mut rng, pc);
+        for k in 0..states {
+            let start = state(rng, pc, k);
             let what = format!("{raw:04x} ({:?}) in context {c}, state {k}: {start:?}", sh4::decode::decode(raw));
             // The victim page holds compiled code again (a store there invalidated it).
             let victim = jit.lookup(&mut host.bus, MEM_VICTIM_CODE, Key::of_cpu(&start));
@@ -3514,7 +3505,7 @@ fn hand_memory_ops_match_interpreter_on_random_states() {
         }
     }
     assert!(bus_i.mem == host.bus.mem, "RAM differs at the end");
-    assert!(jit.stats.invalidated > 0, "no store reached compiled code");
+    jit
 }
 
 /// A memory slot whose access misses (misaligned, outside RAM or a store to compiled code) runs the
@@ -3670,4 +3661,348 @@ fn interpret_with(
     let (mut cpu, mut bus) = start_state(program, &setup);
     let totals = run_interpreter(&mut cpu, &mut bus, steps);
     (cpu, bus, totals)
+}
+
+/// FTRC on the hand backend gives the interpreter's values on both hosts: a NaN (quiet or
+/// signalling, either sign) gives `0x8000_0000`, the infinities and every value outside the i32 range
+/// saturate, and fractions truncate toward zero, with `FPSCR.DN` set and clear. `FR3` is pinned on
+/// both hosts, `FR13` is a memory home on x86-64.
+#[test]
+fn ftrc_saturates_and_maps_nan_on_both_arches() {
+    use sh4::cpu::fpscr;
+
+    use crate::hand::lower::hand_plan;
+    use crate::inline::Plan;
+
+    // (FR bits, FPUL after FTRC).
+    const CASES: [(u32, u32); 18] = [
+        (0x7FC0_0000, 0x8000_0000), // quiet NaN
+        (0xFFC1_2345, 0x8000_0000), // negative quiet NaN with a payload
+        (0x7F80_0001, 0x8000_0000), // signalling NaN
+        (0xFFA0_0F0F, 0x8000_0000), // negative signalling NaN
+        (0x7F80_0000, 0x7FFF_FFFF), // +inf
+        (0xFF80_0000, 0x8000_0000), // -inf
+        (0x4F00_0000, 0x7FFF_FFFF), // 2^31
+        (0x4EFF_FFFF, 0x7FFF_FF80), // the largest f32 below 2^31
+        (0xCF00_0000, 0x8000_0000), // -2^31, in range
+        (0xCF00_0001, 0x8000_0000), // the f32 next below -2^31, out of range
+        (0x7F7F_FFFF, 0x7FFF_FFFF), // the largest finite f32
+        (0xFF7F_FFFF, 0x8000_0000), // its negative
+        (0x3F00_0000, 0),           // 0.5
+        (0xBF00_0000, 0),           // -0.5
+        (0x3FC0_0000, 1),           // 1.5
+        (0xBFC0_0000, 0xFFFF_FFFF), // -1.5
+        (0x0000_0001, 0),           // the smallest denormal
+        (0x8000_0000, 0),           // -0.0
+    ];
+    // FTRC FR3,FPUL; STS FPUL,R5; FTRC FR13,FPUL; STS FPUL,R6.
+    let code = vec![0xF33D, 0x055A, 0xFD3D, 0x065A, 0xAFFE, NOP];
+    for dn in [0, fpscr::DN] {
+        for raw in [0xF33D, 0xFD3D] {
+            let step = crate::StepInfo { pc: 0x0001_0000, raw, delayed: false, slot: 0 };
+            assert!(matches!(hand_plan(step, Key::of(sr::MD, dn)), Some(Plan::Simple(_))), "{raw:04x} is not inline");
+        }
+        for (i, &(x, want_x)) in CASES.iter().enumerate() {
+            let (y, want_y) = CASES[(i + 7) % CASES.len()];
+            let (cpu, _) = compare_on(
+                Backend::Hand,
+                &[(0x0001_0000, code.clone())],
+                |cpu, _| {
+                    cpu.fpscr = dn;
+                    cpu.fr[0][3] = x;
+                    cpu.fr[0][13] = y;
+                },
+                5,
+            );
+            assert_eq!((cpu.r[5], cpu.r[6]), (want_x, want_y), "FTRC of {x:#010x} and {y:#010x}, DN {dn:#x}");
+        }
+    }
+}
+
+/// FMAC rounds twice, as the interpreter does: the f64 product and sum, then f32. With `FR0` =
+/// 2^-12 (1 + 2^-23) and `FRm` = 2^-12 (1 - 2^-23), the exact `FR0 * FRm + FRn` for `FRn` = 1 +
+/// 2^-23 lies just below the midpoint 1 + 3 * 2^-24 of two f32 values: the f64 sum rounds onto the
+/// midpoint, which rounds to even (1 + 2^-22), while a fused multiply-add (one rounding) gives 1 +
+/// 2^-23. An FMA in the emitted code fails this test. `FR1` and `FR2` are pinned on both hosts,
+/// `FR13` and `FR14` are memory homes on x86-64; both banks, DN set and clear.
+#[test]
+fn fmac_rounds_twice_and_is_never_fused() {
+    use sh4::cpu::fpscr;
+
+    use crate::hand::lower::hand_plan;
+    use crate::inline::Plan;
+
+    let (a, b, c) = (0x3980_0001u32, 0x397F_FFFEu32, 0x3F80_0001u32);
+    let (fa, fb, fc) = (f32::from_bits(a), f32::from_bits(b), f32::from_bits(c));
+    let fused = fa.mul_add(fb, fc).to_bits();
+    let twice = ((f64::from(fa) * f64::from(fb) + f64::from(fc)) as f32).to_bits();
+    assert_eq!((fused, twice), (0x3F80_0001, 0x3F80_0002), "the operands do not tell a fused result apart");
+    // FMAC FR0,FR1,FR2; FMAC FR0,FR13,FR14.
+    let code = vec![0xF21E, 0xFEDE, 0xAFFE, NOP];
+    for bank in 0..2usize {
+        for dn in [0, fpscr::DN] {
+            let f = dn | (bank as u32) << 21;
+            for raw in [0xF21E, 0xFEDE] {
+                let step = crate::StepInfo { pc: 0x0001_0000, raw, delayed: false, slot: 0 };
+                assert!(
+                    matches!(hand_plan(step, Key::of(sr::MD, f)), Some(Plan::Simple(_))),
+                    "{raw:04x} is not inline"
+                );
+            }
+            let (cpu, _) = compare_on(
+                Backend::Hand,
+                &[(0x0001_0000, code.clone())],
+                |cpu, _| {
+                    cpu.fpscr = f;
+                    for (i, r) in cpu.fr[bank ^ 1].iter_mut().enumerate() {
+                        *r = 0x7F80_0001 + i as u32;
+                    }
+                    let fr = &mut cpu.fr[bank];
+                    (fr[0], fr[1], fr[2], fr[13], fr[14]) = (a, b, c, b, c);
+                },
+                3,
+            );
+            assert_eq!((cpu.fr[bank][2], cpu.fr[bank][14]), (twice, twice), "bank {bank}, DN {dn:#x}");
+        }
+    }
+}
+
+/// FR and XF banks full of signalling NaNs, denormals, signed zeros and infinities; FRCHG (a helper
+/// step) between inline FADDs of one unit, so the pinned registers go to their bank and the other
+/// bank comes in mid-unit (and the x86-64 memory homes move to the other row); then 64-bit FMOVs
+/// between DR and XD registers, FRCHG back, and FADD and FMOV in the first bank. The final state
+/// equals the interpreter's bit for bit, from either bank, with DN set and clear.
+#[test]
+fn frchg_swaps_pinned_banks_bit_exact() {
+    use sh4::cpu::fpscr;
+    use sh4::decode::{Op, decode};
+
+    use crate::hand::lower::hand_plan;
+
+    let code = vec![
+        0xF120, // fadd fr2,fr1
+        0xFBFD, // frchg
+        0xFDE0, // fadd fr14,fr13
+        0xF3FD, // fschg
+        0xF43C, // fmov xd2,dr4
+        0xF96C, // fmov dr6,xd8
+        0xFFBC, // fmov xd10,xd14
+        0xF3FD, // fschg
+        0xFBFD, // frchg
+        0xFCD0, // fadd fr13,fr12
+        0xF56C, // fmov fr6,fr5
+        0xAFFE, // bra (itself)
+        NOP,
+    ];
+    for bank in 0..2u32 {
+        for dn in [0, fpscr::DN] {
+            let start = dn | bank << 21;
+            // Every FADD and FMOV is inline under the key it runs in.
+            let mut f = start;
+            for &raw in &code[..11] {
+                match decode(raw) {
+                    Op::Frchg => f ^= fpscr::FR,
+                    Op::Fschg => f ^= fpscr::SZ,
+                    op => {
+                        let step = crate::StepInfo { pc: 0x0001_0000, raw, delayed: false, slot: 0 };
+                        assert!(hand_plan(step, Key::of(sr::MD, f)).is_some(), "{op:?} is not inline");
+                    }
+                }
+            }
+            compare_on(
+                Backend::Hand,
+                &[(0x0001_0000, code.clone())],
+                |cpu, _| {
+                    cpu.fpscr = start;
+                    pair_test_fr(cpu);
+                },
+                12,
+            );
+        }
+    }
+}
+
+/// LDS Rm,FPSCR and LDS.L @Rm+,FPSCR inline, selecting the other FR bank (with SZ, DN or PR as well,
+/// or nothing new): the pinned registers go to the bank they came from before the write, and the
+/// next block (under the new key) works in the new bank.
+#[test]
+fn lds_fpscr_inline_switches_the_pinned_bank() {
+    use sh4::cpu::fpscr::{DN, FR, PR, SZ};
+
+    use crate::hand::lower::hand_plan;
+    use crate::inline::Plan;
+
+    let code = vec![
+        0xF120, // fadd fr2,fr1
+        0x436A, // lds r3,fpscr (ends the block)
+        0xF540, // fadd fr4,fr5
+        0xFCD0, // fadd fr13,fr12
+        0x4466, // lds.l @r4+,fpscr (ends the block)
+        0xF120, // fadd fr2,fr1
+        0x066A, // sts fpscr,r6
+        0xAFFE, // bra (itself)
+        NOP,
+    ];
+    for start in [0, FR, DN | FR, SZ] {
+        for flip in [FR, FR | SZ, FR | DN, 0, FR | PR] {
+            let r3 = start ^ flip | 0xFFC0_0000;
+            let loaded = r3 & sh4::cpu::fpscr::VALID;
+            let back = (start ^ FR) | 0x8000_0000;
+            let lds = crate::StepInfo { pc: 0x0001_0002, raw: 0x436A, delayed: false, slot: 0 };
+            assert!(matches!(hand_plan(lds, Key::of(sr::MD, start)), Some(Plan::Simple(_))), "LDS is not inline");
+            let lds_l = crate::StepInfo { pc: 0x0001_0008, raw: 0x4466, delayed: false, slot: 0 };
+            assert!(matches!(hand_plan(lds_l, Key::of(sr::MD, loaded)), Some(Plan::Simple(_))), "LDS.L is not inline");
+            let (cpu, _) = compare_on(
+                Backend::Hand,
+                &[(0x0001_0000, code.clone())],
+                |cpu, bus| {
+                    cpu.fpscr = start;
+                    pair_test_fr(cpu);
+                    cpu.r[3] = r3;
+                    cpu.r[4] = 0x0020_0100;
+                    bus.write32(0x0020_0100, back);
+                },
+                8,
+            );
+            assert_eq!(cpu.r[6], back & sh4::cpu::fpscr::VALID, "start {start:#x}, flip {flip:#x}");
+        }
+    }
+}
+
+/// FR bit patterns the FPU differential test favours: signed zeros, denormals, the smallest and
+/// largest normals, infinities, signalling and quiet NaNs with payloads, small exact values, FTRC's
+/// range edges, the FMAC operands that round differently in one step and in two, and values that
+/// are inexact in f32.
+const FP_EDGES: [u32; 34] = [
+    0x0000_0000,
+    0x8000_0000,
+    0x0000_0001,
+    0x8000_0001,
+    0x007F_FFFF,
+    0x807F_FFFF,
+    0x0040_0000,
+    0x0080_0000,
+    0x8080_0000,
+    0x7F7F_FFFF,
+    0xFF7F_FFFF,
+    0x7F80_0000,
+    0xFF80_0000,
+    0x7F80_0001,
+    0xFFA0_0F0F,
+    0x7FBF_FFFF,
+    0x7FC0_0000,
+    0xFFC0_0000,
+    0x7FC1_2345,
+    0xFFFF_FFFF,
+    0x3F80_0000,
+    0xBF80_0000,
+    0x3F00_0000,
+    0xBF00_0000,
+    0x3FC0_0000,
+    0x4F00_0000,
+    0xCF00_0000,
+    0x4EFF_FFFF,
+    0xCF00_0001,
+    0x3980_0001,
+    0x397F_FFFE,
+    0x3F80_0001,
+    0x3DCC_CCCD,
+    0x3EAA_AAAB,
+];
+
+/// FPUL values FLOAT rounds (above 2^24) or saturates the range of.
+const FPUL_EDGES: [u32; 6] = [0x0100_0001, 0x0100_0003, 0xFEFF_FFFF, 0x7FFF_FFC0, 0x7FFF_FFFF, 0x8000_0001];
+
+fn fp_value(rng: &mut Rng) -> u32 {
+    if rng.below(2) == 0 { FP_EDGES[rng.below(FP_EDGES.len() as u64) as usize] } else { special_f32(rng) }
+}
+
+/// A start state of the FPU differential test: the memory test's registers (so the FMOV family's
+/// addresses hit and miss RAM), both FR banks from [`fp_value`], FPUL an FP pattern, an integer edge
+/// or a value FLOAT rounds, FPSCR.RM random, and FPSCR.SZ, FR and DN from `k`: states 0 to 7 are the
+/// eight combinations, the ones after them random with PR set (state 8) or SR.FD set (state 9),
+/// whose FPU steps run on the helper.
+fn random_fpu_state(rng: &mut Rng, pc: u32, k: usize) -> Cpu {
+    use sh4::cpu::fpscr::{DN, FR, PR, SZ};
+
+    let mut cpu = random_mem_state(rng, pc);
+    for bank in &mut cpu.fr {
+        for r in bank.iter_mut() {
+            *r = fp_value(rng);
+        }
+    }
+    cpu.fpul = match rng.below(3) {
+        0 => int_value(rng),
+        1 => FPUL_EDGES[rng.below(FPUL_EDGES.len() as u64) as usize],
+        _ => fp_value(rng),
+    };
+    let modes = if k < 8 { k as u32 } else { rng.below(8) as u32 };
+    let bit = |b: u32, f: u32| if modes & b != 0 { f } else { 0 };
+    cpu.fpscr = bit(1, SZ) | bit(2, FR) | bit(4, DN) | rng.below(2) as u32;
+    match k {
+        8 => cpu.fpscr |= PR,
+        9 => cpu.sr |= sr::FD,
+        _ => {}
+    }
+    cpu
+}
+
+/// The instruction words the FPU differential test runs for each FPU instruction the hand backend
+/// lowers (the ones it no longer lowers with SR.FD set): up to `same` words whose n and m fields are
+/// equal and `extra` others, at random.
+fn fpu_samples(rng: &mut Rng, same: usize, extra: usize) -> Vec<u16> {
+    use sh4::decode::{Op, decode};
+
+    let mode = crate::inline::Mode::of(Key::of(sr::MD, 0));
+    let disabled = crate::inline::Mode::of(Key::of(sr::MD | sr::FD, 0));
+    let mut by_op: Vec<(Op, Vec<u16>)> = Vec::new();
+    for raw in 0..=u16::MAX {
+        let op = decode(raw);
+        if !crate::hand::lowered(op, mode) || crate::hand::lowered(op, disabled) {
+            continue;
+        }
+        match by_op.iter_mut().find(|(o, _)| *o == op) {
+            Some((_, raws)) => raws.push(raw),
+            None => by_op.push((op, vec![raw])),
+        }
+    }
+    let mut out = Vec::new();
+    for (_, raws) in by_op {
+        let (mut eq, mut other): (Vec<u16>, Vec<u16>) = raws.into_iter().partition(|r| (r >> 8) & 15 == (r >> 4) & 15);
+        for (pool, k) in [(&mut eq, same), (&mut other, extra)] {
+            for _ in 0..k.min(pool.len()) {
+                let i = rng.below(pool.len() as u64) as usize;
+                out.push(pool.swap_remove(i));
+            }
+        }
+    }
+    out
+}
+
+/// Every FPU instruction the hand backend lowers, alone and in each kind of delay slot, in each of
+/// the FPSCR modes it is inline in (SZ, FR and DN, with RM random, which the interpreter ignores) and
+/// in the PR and FD modes it is not, on FR banks of adversarial bit patterns (signalling and quiet
+/// NaNs with payloads, signed zeros, denormals, infinities, values that round differently in f32
+/// and f64) and the memory test's registers: after each run the whole CPU state, cycles, steps and
+/// RAM equal the interpreter's. On x86-64 the n and m fields reach both the pinned and the memory
+/// homes of FR.
+#[test]
+fn hand_fpu_ops_match_interpreter_on_adversarial_states() {
+    use sh4::cpu::fpscr::{DN, FR, SZ};
+
+    use crate::hand::lower::hand_plan;
+
+    let mut rng = Rng(0xF0F0_5EED_ADD5_0001);
+    let raws = fpu_samples(&mut rng, 4, 8);
+    let ops: std::collections::BTreeSet<String> =
+        raws.iter().map(|&r| format!("{:?}", sh4::decode::decode(r))).collect();
+    assert_eq!(ops.len(), 30, "FPU instructions sampled: {ops:?}");
+    for &raw in &raws {
+        for modes in 0..8u32 {
+            let f = [SZ, FR, DN].iter().enumerate().fold(0, |f, (i, &b)| if modes & 1 << i != 0 { f | b } else { f });
+            let step = crate::StepInfo { pc: 0x0001_0000, raw, delayed: false, slot: 0 };
+            assert!(hand_plan(step, Key::of(sr::MD, f)).is_some(), "{raw:04x} is not inline with FPSCR {f:#x}");
+        }
+    }
+    mem_differential(&raws, &mut rng, 10, random_fpu_state);
 }

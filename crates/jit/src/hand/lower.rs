@@ -1,10 +1,10 @@
 //! The SH-4 instructions the hand-written backend emits inline, with the semantics of `inline.rs`
-//! and the interpreter. So far: the branches (BT, BF, BT/S, BF/S, BRA, BSR, BRAF, BSRF, JMP, JSR,
-//! RTS), the integer instructions without a memory access that `inline::plan` runs inline (moves,
-//! ALU, compares, shifts and rotates, multiplies, extensions, SWAP/XTRCT, the MACH/MACL/PR moves,
-//! MOVT, MOVA and, in privileged mode, STC SR) here, and the integer loads and stores in
-//! `lower_mem`. Every other step runs on the helper (see `region`). The `LDC Rm,SR` fast path is
-//! the region's (`region::Gen::ldc_sr_fast`).
+//! and the interpreter: the branches (BT, BF, BT/S, BF/S, BRA, BSR, BRAF, BSRF, JMP, JSR, RTS), the
+//! integer instructions without a memory access that `inline::plan` runs inline (moves, ALU,
+//! compares, shifts and rotates, multiplies, extensions, SWAP/XTRCT, the MACH/MACL/PR moves, MOVT,
+//! MOVA and, in privileged mode, STC SR) here, the integer loads and stores in `lower_mem`, and the
+//! FPU instructions `inline::supported` admits in `lower_fp`. Every other step runs on the helper
+//! (see `region`). The `LDC Rm,SR` fast path is the region's (`region::Gen::ldc_sr_fast`).
 //!
 //! T lives in its home as 0 or 1: every instruction that sets it leaves exactly 0 or 1. On x86-64
 //! most guest registers live in `Cpu`; when both operands of an instruction would be memory words,
@@ -21,9 +21,9 @@ use sh4::cpu::jit_layout as cpu_off;
 use sh4::decode::{Op, m, n, s8imm, u8imm};
 
 use super::emit::{Alu, Cond, Emit, Label, Un, V};
-use super::lower_mem;
 use super::lowered;
 use super::regmap::Gr;
+use super::{lower_fp, lower_mem};
 use crate::Key;
 use crate::discover::StepInfo;
 use crate::inline::{Mode, Plan, branch_target, plan};
@@ -56,13 +56,13 @@ fn split(e: &mut impl Emit, v: V, other: V, s: u8) -> V {
 }
 
 /// `dst = src`, through `S(0)` when both live in memory.
-fn mov(e: &mut impl Emit, dst: V, src: V) {
+pub(crate) fn mov(e: &mut impl Emit, dst: V, src: V) {
     let src = split(e, src, dst, 0);
     e.mov(dst, src);
 }
 
 /// `dst = *(cpu + off)`, through `S(0)` when `dst` lives in memory.
-fn load_cpu(e: &mut impl Emit, dst: V, off: i32) {
+pub(crate) fn load_cpu(e: &mut impl Emit, dst: V, off: i32) {
     if e.in_memory(dst) {
         e.load_cpu(V::S(0), off);
         e.mov(dst, V::S(0));
@@ -96,13 +96,14 @@ fn un(e: &mut impl Emit, op: Un, dst: V, src: V) {
     }
 }
 
-/// Emit the effect of the non-branch instruction `op` (raw `raw` at `pc`) on the guest state, as
-/// `inline::effect` gives it. Only instructions [`lowered`] accepts reach here, and every one of
-/// them has an arm below (the branches are emitted by the region's control flow, the memory
-/// instructions by `lower_mem`, never here): widening `lowered` without an arm here panics when the
-/// guest code is compiled instead of emitting nothing. Every scratch register may change.
+/// Emit the effect of the non-branch instruction `op` (raw `raw` at `pc`, in `mode`) on the guest
+/// state, as `inline::effect` gives it. Only instructions [`lowered`] accepts reach here, and every
+/// one of them has an arm below or in `lower_fp::simple` (the FPU instructions without a memory
+/// access; the branches are emitted by the region's control flow, the memory instructions by
+/// `lower_mem`, never here): widening `lowered` without an arm panics when the guest code is
+/// compiled instead of emitting nothing. Every scratch register may change.
 #[allow(clippy::too_many_lines, reason = "flat opcode dispatch; the arms are the table")]
-pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, pc: u32) {
+pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, pc: u32, mode: Mode) {
     let rn = V::G(Gr::R(n(raw) as u8));
     let rm = V::G(Gr::R(m(raw) as u8));
     let r0 = V::G(Gr::R(0));
@@ -271,6 +272,26 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, pc: u32) {
             e.alu(Alu::Or, V::S(0), V::S(0), t);
             e.mov(rn, V::S(0));
         }
+        Op::Fadd
+        | Op::Fsub
+        | Op::Fmul
+        | Op::Fdiv
+        | Op::Fmac
+        | Op::FcmpEq
+        | Op::FcmpGt
+        | Op::Fabs
+        | Op::Fneg
+        | Op::Fldi0
+        | Op::Fldi1
+        | Op::Flds
+        | Op::Fsts
+        | Op::Fmov
+        | Op::Float
+        | Op::Ftrc
+        | Op::LdsFpul
+        | Op::StsFpul
+        | Op::LdsFpscr
+        | Op::StsFpscr => lower_fp::simple(e, op, raw, mode),
         Op::Bt | Op::Bf | Op::BtS | Op::BfS | Op::Bra | Op::Bsr | Op::Braf | Op::Bsrf | Op::Jmp | Op::Jsr | Op::Rts => {
             unreachable!("{op:?} is a branch: the region emits it, not lower::simple")
         }
@@ -297,7 +318,7 @@ pub(crate) enum Target {
 /// before the step), and the region runs the whole step on the helper. Between the check and the
 /// access only `S(0)` is used, so the host pointer stays in `S(2)`. `miss` is needed only for a
 /// memory slot.
-pub(crate) fn delayed(e: &mut impl Emit, step: StepInfo, op: Op, slot: Op, miss: Option<Label>) -> Target {
+pub(crate) fn delayed(e: &mut impl Emit, step: StepInfo, op: Op, slot: Op, mode: Mode, miss: Option<Label>) -> Target {
     let pc = step.pc;
     let slot_pc = pc.wrapping_add(2);
     let rn = V::G(Gr::R(n(step.raw) as u8));
@@ -305,7 +326,7 @@ pub(crate) fn delayed(e: &mut impl Emit, step: StepInfo, op: Op, slot: Op, miss:
     let memory = lower_mem::is_mem(slot);
     if memory {
         let miss = miss.expect("a memory slot needs a miss label");
-        lower_mem::check(e, slot, step.slot, slot_pc, miss);
+        lower_mem::check(e, slot, step.slot, slot_pc, mode, miss);
     }
     let target = match op {
         Op::Bra | Op::Bsr => Target::Const(branch_target(pc, step.raw, true)),
@@ -328,9 +349,9 @@ pub(crate) fn delayed(e: &mut impl Emit, step: StepInfo, op: Op, slot: Op, miss:
         e.mov(V::G(Gr::Pr), V::Imm(pc.wrapping_add(4)));
     }
     if memory {
-        lower_mem::effect(e, slot, step.slot);
+        lower_mem::effect(e, slot, step.slot, mode);
     } else {
-        simple(e, slot, step.slot, slot_pc);
+        simple(e, slot, step.slot, slot_pc, mode);
     }
     target
 }

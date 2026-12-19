@@ -1,0 +1,241 @@
+//! The FPU instructions the hand-written backend emits inline: the ones `inline::supported` admits
+//! (single precision with the FPU enabled, and the FPSCR and FPUL moves whenever the FPU is
+//! enabled), with the semantics of `inline::effect` and the interpreter.
+//!
+//! The arithmetic is one host instruction each on the pinned FR registers (`Emit::fbin`,
+//! `Emit::fmac`, `Emit::fcmp`, `Emit::float`, `Emit::ftrc`), which carry the interpreter's NaN
+//! choice and FTRC's saturation. Everything else moves bits: FABS and FNEG flip the sign in an
+//! integer register, FMOV, FLDS, FSTS and the FMOV loads and stores never pass through an FP
+//! instruction, so neither the DN flush of the hardware nor a NaN quieting can touch them.
+//!
+//! With `FPSCR.SZ` set the FMOV family moves register pairs: an even register number is `DRn` of
+//! the visible bank, an odd one `XD(n - 1)` of the other bank, which lives in `Cpu` (only the
+//! visible bank is pinned). In memory the pair's high word (the lower register) comes first.
+//!
+//! A write to FPSCR (LDS, LDS.L) may select the other bank: the pinned FR registers go to the bank
+//! they belong to before the write and come from the new one after it, so the pinned registers
+//! always hold the bank `cpu.fpscr` selects (what helper calls and the exit assume). FPSCR writes
+//! end the block, so no later step of the unit sees a stale bank.
+//!
+//! The memory forms are split like `lower_mem`'s: [`check`] computes the address and runs the RAM
+//! check, [`effect`] makes the access through the pointer in `S(2)` and updates the registers.
+
+use sh4::cpu::fpscr;
+use sh4::decode::{Op, m, n};
+
+use super::emit::{Alu, Emit, FBin, Label, V, V64};
+use super::lower;
+use super::regmap::{FPSCR, FR, Gr};
+use crate::inline::Mode;
+
+/// Whether `op` is one of the FPU memory instructions this module emits.
+pub(crate) const fn is_mem(op: Op) -> bool {
+    matches!(
+        op,
+        Op::FmovLoad
+            | Op::FmovStore
+            | Op::FmovPop
+            | Op::FmovPush
+            | Op::FmovLoadR0
+            | Op::FmovStoreR0
+            | Op::LdsLFpul
+            | Op::StsLFpul
+            | Op::LdsLFpscr
+            | Op::StsLFpscr
+    )
+}
+
+/// Whether `op` moves FR registers through memory (the FMOV family).
+const fn is_fmov_mem(op: Op) -> bool {
+    matches!(op, Op::FmovLoad | Op::FmovStore | Op::FmovPop | Op::FmovPush | Op::FmovLoadR0 | Op::FmovStoreR0)
+}
+
+/// The bytes the memory instruction `op` accesses: 8 for the FMOV family with `FPSCR.SZ` set.
+fn width(op: Op, mode: Mode) -> u8 {
+    if mode.fmov_pairs && is_fmov_mem(op) { 8 } else { 4 }
+}
+
+/// The bank and index of the high word of the pair register number `i` names (`FPSCR.SZ = 1`):
+/// `DRi` of the visible bank for an even `i`, `XD(i - 1)` of the other bank for an odd one. The low
+/// word is the next index.
+const fn pair(bank: usize, i: u8) -> (usize, u8) {
+    (bank ^ (i as usize & 1), i & !1)
+}
+
+/// `dst` = the bits of word `i` of FR bank `bank`: a pinned register for the visible bank, `Cpu` for
+/// the other. `dst` is a scratch register.
+fn get_word(e: &mut impl Emit, mode: Mode, bank: usize, i: u8, dst: V) {
+    if bank == mode.bank {
+        e.fr_bits(dst, i);
+    } else {
+        e.load_cpu(dst, FR + 64 * bank as i32 + 4 * i32::from(i));
+    }
+}
+
+/// Word `i` of FR bank `bank` = the bits of `src`, a scratch register.
+fn set_word(e: &mut impl Emit, mode: Mode, bank: usize, i: u8, src: V) {
+    if bank == mode.bank {
+        e.set_fr_bits(i, src);
+    } else {
+        e.store_cpu(FR + 64 * bank as i32 + 4 * i32::from(i), src);
+    }
+}
+
+/// `cpu.fpscr = S(0)` (already masked with `fpscr::VALID`), the pinned FR registers stored to the
+/// old bank before and loaded from the new one after.
+fn set_fpscr(e: &mut impl Emit) {
+    e.spill_fr();
+    e.store_cpu(FPSCR, V::S(0));
+    e.reload_fr();
+}
+
+/// Emit the FPU instruction `op` (raw `raw`) without a memory access, in `mode` (whose bank must be
+/// the emitter's, `Emit::set_fr_bank`). Only instructions `super::lowered` accepts reach here.
+/// Every scratch register may change.
+pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
+    let (ni, mi) = (n(raw) as u8, m(raw) as u8);
+    let rn = V::G(Gr::R(ni));
+    let fpul = V::G(Gr::Fpul);
+    match op {
+        Op::Fadd => e.fbin(FBin::Add, ni, mi),
+        Op::Fsub => e.fbin(FBin::Sub, ni, mi),
+        Op::Fmul => e.fbin(FBin::Mul, ni, mi),
+        Op::Fdiv => e.fbin(FBin::Div, ni, mi),
+        Op::Fmac => e.fmac(ni, mi),
+        Op::FcmpEq => e.fcmp(false, ni, mi),
+        Op::FcmpGt => e.fcmp(true, ni, mi),
+        // The sign bit alone, in an integer register: NaN payloads and denormals stay as they are.
+        Op::Fabs | Op::Fneg => {
+            e.fr_bits(V::S(0), ni);
+            if op == Op::Fabs {
+                e.alu(Alu::And, V::S(0), V::S(0), V::Imm(0x7FFF_FFFF));
+            } else {
+                e.alu(Alu::Xor, V::S(0), V::S(0), V::Imm(0x8000_0000));
+            }
+            e.set_fr_bits(ni, V::S(0));
+        }
+        Op::Fldi0 => e.set_fr_bits(ni, V::Imm(0)),
+        Op::Fldi1 => e.set_fr_bits(ni, V::Imm(1.0f32.to_bits())),
+        Op::Flds => e.fr_bits(fpul, ni),
+        Op::Fsts => e.set_fr_bits(ni, fpul),
+        // Pair m to pair n, both words read before either is written.
+        Op::Fmov if mode.fmov_pairs => {
+            let (sb, si) = pair(mode.bank, mi);
+            let (db, di) = pair(mode.bank, ni);
+            get_word(e, mode, sb, si, V::S(0));
+            get_word(e, mode, sb, si + 1, V::S(1));
+            set_word(e, mode, db, di, V::S(0));
+            set_word(e, mode, db, di + 1, V::S(1));
+        }
+        Op::Fmov => {
+            e.fr_bits(V::S(0), mi);
+            e.set_fr_bits(ni, V::S(0));
+        }
+        Op::Float => e.float(ni),
+        Op::Ftrc => e.ftrc(ni),
+        Op::LdsFpul => lower::mov(e, fpul, rn),
+        Op::StsFpul => lower::mov(e, rn, fpul),
+        Op::LdsFpscr => {
+            e.alu(Alu::And, V::S(0), rn, V::Imm(fpscr::VALID));
+            set_fpscr(e);
+        }
+        Op::StsFpscr => lower::load_cpu(e, rn, FPSCR),
+        _ => unreachable!("{op:?} is not an FPU instruction lower_fp emits without memory"),
+    }
+}
+
+/// The RAM check of the FPU memory instruction `op` (raw `raw`) in `mode`: its address (computed
+/// into `S(1)` where it is not a register), then `Emit::access`, which jumps to `miss` when the
+/// access is not plain RAM and otherwise leaves the host pointer in `S(2)`. Nothing of the guest
+/// state changes.
+pub(crate) fn check(e: &mut impl Emit, op: Op, raw: u16, mode: Mode, miss: Label) {
+    let rn = V::G(Gr::R(n(raw) as u8));
+    let rm = V::G(Gr::R(m(raw) as u8));
+    let r0 = V::G(Gr::R(0));
+    let w = width(op, mode);
+    let (addr, write) = match op {
+        Op::FmovLoad | Op::FmovPop => (rm, false),
+        Op::FmovLoadR0 => {
+            e.alu(Alu::Add, V::S(1), r0, rm);
+            (V::S(1), false)
+        }
+        Op::FmovStore => (rn, true),
+        Op::FmovStoreR0 => {
+            e.alu(Alu::Add, V::S(1), r0, rn);
+            (V::S(1), true)
+        }
+        Op::LdsLFpul | Op::LdsLFpscr => (rn, false),
+        Op::FmovPush | Op::StsLFpul | Op::StsLFpscr => {
+            e.alu(Alu::Sub, V::S(1), rn, V::Imm(u32::from(w)));
+            (V::S(1), true)
+        }
+        _ => unreachable!("{op:?} is not an FPU memory instruction lower_fp emits"),
+    };
+    e.access(w, write, addr, miss);
+}
+
+/// The access of the FPU memory instruction `op` through the pointer [`check`] left in `S(2)`, and
+/// its register updates, as `inline::effect` gives them. A pair's high word is at the pointer, its
+/// low word four bytes after it. Every scratch register but `S(3)` may change.
+pub(crate) fn effect(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
+    let (ni, mi) = (n(raw) as u8, m(raw) as u8);
+    let rn = V::G(Gr::R(ni));
+    let rm = V::G(Gr::R(mi));
+    let fpul = V::G(Gr::Fpul);
+    let w = width(op, mode);
+    let step = V::Imm(u32::from(w));
+    match op {
+        Op::FmovLoad | Op::FmovLoadR0 | Op::FmovPop => {
+            if mode.fmov_pairs {
+                let (b, i) = pair(mode.bank, ni);
+                e.load_ptr(4, false, V::S(0));
+                set_word(e, mode, b, i, V::S(0));
+                e.add64(V::S(2), V64::S(2), 4);
+                e.load_ptr(4, false, V::S(0));
+                set_word(e, mode, b, i + 1, V::S(0));
+            } else {
+                e.load_ptr(4, false, V::S(0));
+                e.set_fr_bits(ni, V::S(0));
+            }
+            if op == Op::FmovPop {
+                e.alu(Alu::Add, rm, rm, step);
+            }
+        }
+        Op::FmovStore | Op::FmovStoreR0 | Op::FmovPush => {
+            if mode.fmov_pairs {
+                let (b, i) = pair(mode.bank, mi);
+                get_word(e, mode, b, i, V::S(0));
+                e.store_ptr(4, V::S(0));
+                e.add64(V::S(2), V64::S(2), 4);
+                get_word(e, mode, b, i + 1, V::S(0));
+                e.store_ptr(4, V::S(0));
+            } else {
+                e.fr_bits(V::S(0), mi);
+                e.store_ptr(4, V::S(0));
+            }
+            if op == Op::FmovPush {
+                e.alu(Alu::Sub, rn, rn, step);
+            }
+        }
+        Op::LdsLFpul => {
+            e.load_ptr(4, false, fpul);
+            e.alu(Alu::Add, rn, rn, step);
+        }
+        Op::StsLFpul => {
+            e.store_ptr(4, fpul);
+            e.alu(Alu::Sub, rn, rn, step);
+        }
+        Op::LdsLFpscr => {
+            e.load_ptr(4, false, V::S(0));
+            e.alu(Alu::And, V::S(0), V::S(0), V::Imm(fpscr::VALID));
+            set_fpscr(e);
+            e.alu(Alu::Add, rn, rn, step);
+        }
+        Op::StsLFpscr => {
+            e.load_cpu(V::S(0), FPSCR);
+            e.store_ptr(4, V::S(0));
+            e.alu(Alu::Sub, rn, rn, step);
+        }
+        _ => unreachable!("{op:?} is not an FPU memory instruction lower_fp emits"),
+    }
+}

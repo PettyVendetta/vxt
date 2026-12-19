@@ -118,6 +118,15 @@ impl Un {
     }
 }
 
+/// A single-precision arithmetic operation `FRn = FRn op FRm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FBin {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
 /// A comparison of `a` with `b`, unsigned (`U*`) or signed (`S*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cond {
@@ -250,6 +259,33 @@ pub(crate) trait Emit {
     fn fr_bits(&mut self, dst: V, n: u8);
     /// `FRn = bits of src` (visible bank).
     fn set_fr_bits(&mut self, n: u8, src: V);
+    /// `FRn = FRn op FRm` (visible bank, single precision): one host instruction with `FRn` as its
+    /// first operand, the interpreter's order (which decides the NaN an FSUB or FDIV returns). For
+    /// FADD and FMUL a NaN result then becomes the first NaN of `FRn` and `FRm` with the quiet bit
+    /// set, when either is one (the interpreter's `first_nan`), out of line. Never fused, never a
+    /// different precision. May change `S(0)`, `S(1)` and the FP scratch registers.
+    fn fbin(&mut self, op: FBin, n: u8, m: u8);
+    /// FMAC: `FRn = FR0 * FRm + FRn`, as the interpreter computes it: the three operands widened to
+    /// f64, an f64 multiply, then an f64 add (never a fused multiply-add), then one rounding to f32.
+    /// A NaN sum becomes the first NaN of `FR0`, `FRm`, `FRn` (widened, so quieted), out of line. May
+    /// change `S(0)`, `S(1)` and the FP scratch registers.
+    fn fmac(&mut self, n: u8, m: u8);
+    /// FCMP/EQ (`gt` false) or FCMP/GT: `T = FRn == FRm` or `T = FRn > FRm`, an ordered comparison
+    /// (a NaN gives 0). May change `S(0)`, `S(1)` and the FP scratch registers.
+    fn fcmp(&mut self, gt: bool, n: u8, m: u8);
+    /// FLOAT: `FRn = FPUL as i32 as f32` (one rounding, to nearest). May change `S(0)`, `S(1)` and
+    /// the FP scratch registers.
+    fn float(&mut self, n: u8);
+    /// FTRC: `FPUL = FRn` truncated to an i32, saturating (`0x7FFF_FFFF` above the range,
+    /// `0x8000_0000` below it), with a NaN giving `0x8000_0000`. May change `S(0)`, `S(1)` and the
+    /// FP scratch registers.
+    fn ftrc(&mut self, n: u8);
+    /// Store the pinned FR registers to the row of `Cpu::fr` that `cpu.fpscr` selects now (before
+    /// an FPSCR write that may select the other bank). Uses `S(1)`.
+    fn spill_fr(&mut self);
+    /// Load the pinned FR registers from the row of `Cpu::fr` that `cpu.fpscr` selects now (after an
+    /// FPSCR write). Uses `S(1)`.
+    fn reload_fr(&mut self);
     /// Add `n` to the run's cycle counter.
     fn add_cycles(&mut self, n: u32);
     /// Add `n` to the run's step counter.

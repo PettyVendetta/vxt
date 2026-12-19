@@ -23,7 +23,7 @@ use sh4::cpu::jit_layout as cpu_off;
 
 use super::emit::{
     Alu, CTX_CODE_BITS, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_RAM_MAP, CTX_STEPS, CTX_WRITE_MAP, Cond, Emit,
-    Label, Un, V, V64,
+    FBin, Label, Un, V, V64,
 };
 use super::regmap::{CPU, CTX, CYCLES, FPSCR, FPSCR_FR_SHIFT, FR, Gr, Home, RAM_MAP, SCRATCH, SR, STEPS, fr_home, home};
 use crate::runtime::{RAM_MAP_CODE, RAM_MAP_INVALID};
@@ -52,6 +52,16 @@ macro_rules! op_ml {
             Loc::R(x) => x64!($ops ; $mn DWORD [Rq($b) + $o], Rd(x)),
             Loc::I(v) => x64!($ops ; $mn DWORD [Rq($b) + $o], v as i32),
             Loc::M(..) => unreachable!("memory source of a memory destination"),
+        }
+    };
+}
+
+/// `$mn xmm(d), f` for an FR operand in an xmm register or in `Cpu`.
+macro_rules! op_xf {
+    ($ops:expr, $mn:ident, $d:expr, $s:expr) => {
+        match $s {
+            FLoc::X(x) => x64!($ops ; $mn Rx($d), Rx(x)),
+            FLoc::M(o) => x64!($ops ; $mn Rx($d), DWORD [Rq(CPU) + o]),
         }
     };
 }
@@ -104,6 +114,24 @@ impl Loc {
     }
 }
 
+/// Where an FR register of the visible bank is: an xmm register, or a word at `[cpu + offset]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FLoc {
+    X(u8),
+    M(i32),
+}
+
+/// An out-of-line FP fix-up, placed after the fragment: entered at `at` when an FP result is a
+/// NaN, it puts the interpreter's NaN in place of the host's and returns to `back`.
+enum FpFix {
+    /// FADD or FMUL: the result in xmm0 becomes the first NaN of `a` (`FRn`) and `b` (`FRm`),
+    /// quieted, when either is one.
+    FirstNan { at: Label, back: Label, a: FLoc, b: FLoc },
+    /// FMAC: the sum in xmm0 becomes the first NaN of `FR0` (`fr0`, widened again into xmm3), xmm1
+    /// (`FRm`) and xmm2 (`FRn`), when any is one.
+    Fmac { at: Label, back: Label, fr0: FLoc },
+}
+
 /// The out-of-line part of a store's RAM check (see [`Emit::access`]), placed after the fragment:
 /// entered at `at` when the write map's test fails (the address in ecx, the pointer in rdx), it
 /// jumps to `miss` unless only the chunk's code flag was set and the address's own page holds no
@@ -121,11 +149,119 @@ pub(crate) struct X64 {
     fr_bank: u8,
     err: Option<String>,
     code_checks: Vec<CodeCheck>,
+    fp_fixes: Vec<FpFix>,
 }
 
 impl X64 {
     pub(crate) fn new() -> Self {
-        Self { ops: VecAssembler::new(0), fr_bank: 0, err: None, code_checks: Vec::new() }
+        Self { ops: VecAssembler::new(0), fr_bank: 0, err: None, code_checks: Vec::new(), fp_fixes: Vec::new() }
+    }
+
+    /// Where `FRn` of the visible bank is (the bank of [`Emit::set_fr_bank`]).
+    fn floc(&self, n: u8) -> FLoc {
+        match fr_home(n) {
+            Home::Host(x) => FLoc::X(x),
+            Home::Cpu(off) => FLoc::M(FR + 64 * i32::from(self.fr_bank) + off),
+        }
+    }
+
+    /// `xmm(x) = f` (the low lane; a copy, no FP operation).
+    fn fld(&mut self, x: u8, f: FLoc) {
+        match f {
+            FLoc::X(y) if y == x => {}
+            FLoc::X(y) => x64!(self.ops ; movaps Rx(x), Rx(y)),
+            FLoc::M(o) => x64!(self.ops ; movss Rx(x), DWORD [Rq(CPU) + o]),
+        }
+    }
+
+    /// `f = xmm(x)` (the low lane; a copy, no FP operation).
+    fn fst(&mut self, f: FLoc, x: u8) {
+        match f {
+            FLoc::X(y) if y == x => {}
+            FLoc::X(y) => x64!(self.ops ; movaps Rx(y), Rx(x)),
+            FLoc::M(o) => x64!(self.ops ; movss DWORD [Rq(CPU) + o], Rx(x)),
+        }
+    }
+
+    /// `r = bits of f` (32-bit).
+    fn fbits(&mut self, r: u8, f: FLoc) {
+        match f {
+            FLoc::X(x) => x64!(self.ops ; movd Rd(r), Rx(x)),
+            FLoc::M(o) => x64!(self.ops ; mov Rd(r), DWORD [Rq(CPU) + o]),
+        }
+    }
+
+    /// Store the pinned FR registers to the row `cpu.fpscr` selects. Uses `t` as a temporary.
+    fn store_fr(&mut self, t: u8) {
+        self.fr_row(t);
+        for n in 0..16u8 {
+            if let Home::Host(x) = fr_home(n) {
+                x64!(self.ops ; movss DWORD [Rq(t) + 4 * i32::from(n)], Rx(x));
+            }
+        }
+    }
+
+    /// Load the pinned FR registers from the row `cpu.fpscr` selects. Uses `t` as a temporary.
+    fn load_fr(&mut self, t: u8) {
+        self.fr_row(t);
+        for n in 0..16u8 {
+            if let Home::Host(x) = fr_home(n) {
+                x64!(self.ops ; movss Rx(x), DWORD [Rq(t) + 4 * i32::from(n)]);
+            }
+        }
+    }
+
+    /// `eax = bits of f`, then jump to `nan` when they are a NaN. Uses ecx.
+    fn jump_if_nan(&mut self, f: FLoc, nan: Label) {
+        self.fbits(RAX, f);
+        x64!(self.ops
+            ; mov ecx, eax
+            ; and ecx, 0x7FFF_FFFF
+            ; cmp ecx, 0x7F80_0000
+            ; ja =>nan
+        );
+    }
+
+    /// The out-of-line part of an FP result fix-up (see [`FpFix`]).
+    fn fp_fix(&mut self, f: &FpFix) {
+        match *f {
+            FpFix::FirstNan { at, back, a, b } => {
+                let quiet = self.label();
+                self.bind(at);
+                self.jump_if_nan(a, quiet);
+                self.jump_if_nan(b, quiet);
+                x64!(self.ops
+                    ; jmp =>back
+                    ; =>quiet
+                    ; or eax, 0x0040_0000
+                    ; movd xmm0, eax
+                    ; jmp =>back
+                );
+            }
+            FpFix::Fmac { at, back, fr0 } => {
+                let (take3, take1, take2) = (self.label(), self.label(), self.label());
+                self.bind(at);
+                op_xf!(self.ops, cvtss2sd, 3, fr0);
+                x64!(self.ops
+                    ; ucomisd xmm3, xmm3
+                    ; jp =>take3
+                    ; ucomisd xmm1, xmm1
+                    ; jp =>take1
+                    ; ucomisd xmm2, xmm2
+                    ; jp =>take2
+                    ; jmp =>back
+                    ; =>take3
+                    ; movapd xmm0, xmm3
+                    ; jmp =>back
+                    ; =>take1
+                    ; movapd xmm0, xmm1
+                    ; jmp =>back
+                    ; =>take2
+                    ; movapd xmm0, xmm2
+                    ; jmp =>back
+                );
+            }
+        }
     }
 
     fn fail(&mut self, what: String) {
@@ -521,12 +657,7 @@ impl X64 {
                 (_, Home::Cpu(_)) => {}
             }
         }
-        self.fr_row(t);
-        for n in 0..16u8 {
-            if let Home::Host(x) = fr_home(n) {
-                x64!(self.ops ; movss DWORD [Rq(t) + 4 * i32::from(n)], Rx(x));
-            }
-        }
+        self.store_fr(t);
     }
 
     /// Load every pinned guest register from `Cpu` (T from `sr`, FR from the row `cpu.fpscr`
@@ -542,12 +673,7 @@ impl X64 {
                 (_, Home::Cpu(_)) => {}
             }
         }
-        self.fr_row(t);
-        for n in 0..16u8 {
-            if let Home::Host(x) = fr_home(n) {
-                x64!(self.ops ; movss Rx(x), DWORD [Rq(t) + 4 * i32::from(n)]);
-            }
-        }
+        self.load_fr(t);
     }
 
     fn store_counters(&mut self) {
@@ -874,6 +1000,116 @@ impl Emit for X64 {
         }
     }
 
+    fn fbin(&mut self, op: FBin, n: u8, m: u8) {
+        let (a, b) = (self.floc(n), self.floc(m));
+        self.fld(0, a);
+        match op {
+            FBin::Add => op_xf!(self.ops, addss, 0, b),
+            FBin::Sub => op_xf!(self.ops, subss, 0, b),
+            FBin::Mul => op_xf!(self.ops, mulss, 0, b),
+            FBin::Div => op_xf!(self.ops, divss, 0, b),
+        }
+        if matches!(op, FBin::Add | FBin::Mul) {
+            let (at, back) = (self.label(), self.label());
+            x64!(self.ops
+                ; ucomiss xmm0, xmm0
+                ; jp =>at
+            );
+            self.bind(back);
+            self.fp_fixes.push(FpFix::FirstNan { at, back, a, b });
+        }
+        self.fst(a, 0);
+    }
+
+    fn fmac(&mut self, n: u8, m: u8) {
+        let (fr0, b, c) = (self.floc(0), self.floc(m), self.floc(n));
+        let (at, back) = (self.label(), self.label());
+        op_xf!(self.ops, cvtss2sd, 0, fr0);
+        op_xf!(self.ops, cvtss2sd, 1, b);
+        x64!(self.ops ; mulsd xmm0, xmm1);
+        op_xf!(self.ops, cvtss2sd, 2, c);
+        x64!(self.ops
+            ; addsd xmm0, xmm2
+            ; ucomisd xmm0, xmm0
+            ; jp =>at
+        );
+        self.bind(back);
+        x64!(self.ops ; cvtsd2ss xmm0, xmm0);
+        self.fst(c, 0);
+        self.fp_fixes.push(FpFix::Fmac { at, back, fr0 });
+    }
+
+    fn fcmp(&mut self, gt: bool, n: u8, m: u8) {
+        let (a, b) = (self.floc(n), self.floc(m));
+        let x = if let FLoc::X(x) = a {
+            x
+        } else {
+            self.fld(0, a);
+            0
+        };
+        op_xf!(self.ops, ucomiss, x, b);
+        // Unordered sets ZF, PF and CF: EQ needs ZF without PF, GT neither ZF nor CF.
+        if gt {
+            x64!(self.ops ; seta al);
+        } else {
+            x64!(self.ops
+                ; sete al
+                ; setnp cl
+                ; and al, cl
+            );
+        }
+        x64!(self.ops ; movzx eax, al);
+        if let Some(t) = self.dst(V::G(Gr::T)) {
+            self.st(t, RAX);
+        }
+    }
+
+    fn float(&mut self, n: u8) {
+        let f = self.floc(n);
+        x64!(self.ops ; xorps xmm0, xmm0);
+        match self.loc(V::G(Gr::Fpul)) {
+            Loc::R(r) => x64!(self.ops ; cvtsi2ss xmm0, Rd(r)),
+            Loc::M(b, o) => x64!(self.ops ; cvtsi2ss xmm0, DWORD [Rq(b) + o]),
+            Loc::I(_) => self.fail("constant FPUL".to_owned()),
+        }
+        self.fst(f, 0);
+    }
+
+    fn ftrc(&mut self, n: u8) {
+        let f = self.floc(n);
+        let done = self.label();
+        // cvttss2si gives 0x8000_0000 for a NaN and for any value out of range: a positive one
+        // that is not a NaN saturates to 0x7FFF_FFFF instead.
+        match f {
+            FLoc::X(x) => x64!(self.ops ; cvttss2si eax, Rx(x)),
+            FLoc::M(o) => x64!(self.ops ; cvttss2si eax, DWORD [Rq(CPU) + o]),
+        }
+        x64!(self.ops
+            ; cmp eax, i32::MIN
+            ; jne =>done
+        );
+        self.fbits(RCX, f);
+        x64!(self.ops
+            ; test ecx, ecx
+            ; js =>done
+            ; cmp ecx, 0x7F80_0000
+            ; ja =>done
+            ; mov eax, 0x7FFF_FFFF
+            ; =>done
+        );
+        if let Some(d) = self.dst(V::G(Gr::Fpul)) {
+            self.st(d, RAX);
+        }
+    }
+
+    fn spill_fr(&mut self) {
+        self.store_fr(RCX);
+    }
+
+    fn reload_fr(&mut self) {
+        self.load_fr(RCX);
+    }
+
     fn add64(&mut self, dst: V, a: V64, k: u32) {
         let Some(d) = self.scratch64(dst) else { return };
         let a = self.loc64(a);
@@ -1079,6 +1315,9 @@ impl Emit for X64 {
     fn finish(mut self) -> Result<Vec<u8>, String> {
         for c in std::mem::take(&mut self.code_checks) {
             self.code_check(&c);
+        }
+        for f in std::mem::take(&mut self.fp_fixes) {
+            self.fp_fix(&f);
         }
         if let Some(err) = self.err {
             return Err(err);

@@ -1,6 +1,7 @@
 //! The loads and stores the hand-written backend emits inline: the integer memory instructions
 //! `inline::plan` runs inline (`inline::is_int_mem`, and `inline::is_priv_mem` in privileged mode),
-//! with the semantics of `inline::effect` and the interpreter.
+//! with the semantics of `inline::effect` and the interpreter. The FPU ones (`lower_fp`) are
+//! emitted through the same entry points.
 //!
 //! Each instruction is emitted in two parts. [`check`] computes the guest address and runs the RAM
 //! check ([`Emit::access`]): it changes no guest state, and when the access is not plain RAM it
@@ -18,13 +19,14 @@ use std::mem::offset_of;
 use sh4::decode::{Op, d4, m, n, u8imm};
 
 use super::emit::{Alu, Emit, Label, V};
+use super::lower_fp;
 use super::regmap::Gr;
-use crate::inline::{is_int_mem, is_priv_mem, mem_width};
+use crate::inline::{Mode, is_int_mem, is_priv_mem, mem_width};
 
 /// Whether `op` is one of the memory instructions this module emits (in privileged mode, for the
-/// privileged system moves: [`super::lowered`] decides).
+/// privileged system moves: [`super::lowered`] decides), its own or, through `lower_fp`, an FPU one.
 pub(crate) const fn is_mem(op: Op) -> bool {
-    is_int_mem(op) || is_priv_mem(op)
+    is_int_mem(op) || is_priv_mem(op) || lower_fp::is_mem(op)
 }
 
 /// The `Cpu` field a system-register memory move reads or writes.
@@ -78,8 +80,11 @@ fn offset(e: &mut impl Emit, base: V, disp: i32) -> V {
 /// The RAM check of the memory instruction `op` (raw `raw` at `pc`): its address (computed into
 /// `S(1)` where it is not a register), then [`Emit::access`], which jumps to `miss` when the access
 /// is not plain RAM and otherwise leaves the host pointer in `S(2)`. Nothing of the guest state
-/// changes.
-pub(crate) fn check(e: &mut impl Emit, op: Op, raw: u16, pc: u32, miss: Label) {
+/// changes. The FPU memory instructions go to `lower_fp::check`, in `mode`.
+pub(crate) fn check(e: &mut impl Emit, op: Op, raw: u16, pc: u32, mode: Mode, miss: Label) {
+    if lower_fp::is_mem(op) {
+        return lower_fp::check(e, op, raw, mode, miss);
+    }
     let rn = V::G(Gr::R(n(raw) as u8));
     let rm = V::G(Gr::R(m(raw) as u8));
     let r0 = V::G(Gr::R(0));
@@ -130,8 +135,12 @@ pub(crate) fn check(e: &mut impl Emit, op: Op, raw: u16, pc: u32, miss: Label) {
 /// The access of the memory instruction `op` through the pointer [`check`] left in `S(2)`, and its
 /// register updates, as `inline::effect` gives them: a load writes its destination (a post-increment
 /// `@Rm+` load into Rm itself keeps the loaded value), a pre-decrement store stores the old value
-/// first. Every scratch register but `S(3)` may change.
-pub(crate) fn effect(e: &mut impl Emit, op: Op, raw: u16) {
+/// first. Every scratch register but `S(3)` may change. The FPU memory instructions go to
+/// `lower_fp::effect`, in `mode`.
+pub(crate) fn effect(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
+    if lower_fp::is_mem(op) {
+        return lower_fp::effect(e, op, raw, mode);
+    }
     let (ni, mi) = (n(raw) as u8, m(raw) as u8);
     let rn = V::G(Gr::R(ni));
     let rm = V::G(Gr::R(mi));
@@ -200,8 +209,8 @@ pub(crate) fn effect(e: &mut impl Emit, op: Op, raw: u16) {
     }
 }
 
-/// The whole memory instruction `op` (raw `raw` at `pc`): [`check`], then [`effect`].
-pub(crate) fn emit(e: &mut impl Emit, op: Op, raw: u16, pc: u32, miss: Label) {
-    check(e, op, raw, pc, miss);
-    effect(e, op, raw);
+/// The whole memory instruction `op` (raw `raw` at `pc`, in `mode`): [`check`], then [`effect`].
+pub(crate) fn emit(e: &mut impl Emit, op: Op, raw: u16, pc: u32, mode: Mode, miss: Label) {
+    check(e, op, raw, pc, mode, miss);
+    effect(e, op, raw, mode);
 }

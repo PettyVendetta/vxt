@@ -20,7 +20,7 @@ use sh4::cpu::jit_layout as cpu_off;
 
 use super::emit::{
     Alu, CTX_CODE_BITS, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_RAM_MAP, CTX_STEPS, CTX_WRITE_MAP, Cond, Emit,
-    Label, Un, V, V64,
+    FBin, Label, Un, V, V64,
 };
 use super::regmap::{CPU, CTX, CYCLES, FPSCR, FPSCR_FR_SHIFT, FR, Gr, Home, RAM_MAP, SCRATCH, SR, STEPS, fr_home, home};
 use crate::runtime::{RAM_MAP_CODE, RAM_MAP_INVALID};
@@ -69,17 +69,108 @@ struct CodeCheck {
     addr: u8,
 }
 
+/// An out-of-line FP fix-up, placed after the fragment: entered at `at` when an FP result is a
+/// NaN, it puts the interpreter's NaN in place of the host's and returns to `back`.
+enum FpFix {
+    /// FADD or FMUL: the result in `s0` becomes the first NaN of `a` (`FRn`) and `b` (`FRm`),
+    /// quieted, when either is one.
+    FirstNan { at: Label, back: Label, a: u8, b: u8 },
+    /// FMAC: the sum in `d0` becomes the first NaN of `FR0` (`fr0`, widened again into `d3`), `d1`
+    /// (`FRm`) and `d2` (`FRn`), when any is one.
+    Fmac { at: Label, back: Label, fr0: u8 },
+}
+
 /// The arm64 fragment emitter.
 pub(crate) struct A64 {
     ops: VecAssembler<Aarch64Relocation>,
     fr_bank: u8,
     err: Option<String>,
     code_checks: Vec<CodeCheck>,
+    fp_fixes: Vec<FpFix>,
 }
 
 impl A64 {
     pub(crate) fn new() -> Self {
-        Self { ops: VecAssembler::new(0), fr_bank: 0, err: None, code_checks: Vec::new() }
+        Self { ops: VecAssembler::new(0), fr_bank: 0, err: None, code_checks: Vec::new(), fp_fixes: Vec::new() }
+    }
+
+    /// The vector register of `FRn` (visible bank). Every FR register is pinned on arm64.
+    fn fr(&mut self, n: u8) -> u8 {
+        if let Home::Host(v) = fr_home(n) {
+            v
+        } else {
+            self.fail(format!("FR{n} has a memory home, which the arm64 emitter does not support"));
+            16
+        }
+    }
+
+    /// Store the pinned FR registers to the row `cpu.fpscr` selects. Uses `t` as a temporary.
+    fn store_fr(&mut self, t: u8) {
+        self.fr_row(t);
+        for n in (0..16u8).step_by(2) {
+            if let (Home::Host(a), Home::Host(b)) = (fr_home(n), fr_home(n + 1)) {
+                a64!(self.ops ; stp S(a), S(b), [X(t), 4 * i32::from(n)]);
+            }
+        }
+    }
+
+    /// Load the pinned FR registers from the row `cpu.fpscr` selects. Uses `t` as a temporary.
+    fn load_fr(&mut self, t: u8) {
+        self.fr_row(t);
+        for n in (0..16u8).step_by(2) {
+            if let (Home::Host(a), Home::Host(b)) = (fr_home(n), fr_home(n + 1)) {
+                a64!(self.ops ; ldp S(a), S(b), [X(t), 4 * i32::from(n)]);
+            }
+        }
+    }
+
+    /// The out-of-line part of an FP result fix-up (see [`FpFix`]).
+    fn fp_fix(&mut self, f: &FpFix) {
+        match *f {
+            FpFix::FirstNan { at, back, a, b } => {
+                let (pick_a, pick_b, quiet) = (self.label(), self.label(), self.label());
+                self.bind(at);
+                a64!(self.ops
+                    ; fcmp S(a), S(a)
+                    ; b.vs =>pick_a
+                    ; fcmp S(b), S(b)
+                    ; b.vs =>pick_b
+                    ; b =>back
+                    ; =>pick_a
+                    ; fmov W(SCRATCH[0]), S(a)
+                    ; b =>quiet
+                    ; =>pick_b
+                    ; fmov W(SCRATCH[0]), S(b)
+                    ; =>quiet
+                    ; orr WSP(SCRATCH[0]), W(SCRATCH[0]), 0x0040_0000
+                    ; fmov s0, W(SCRATCH[0])
+                    ; b =>back
+                );
+            }
+            FpFix::Fmac { at, back, fr0 } => {
+                let (take3, take1, take2) = (self.label(), self.label(), self.label());
+                self.bind(at);
+                a64!(self.ops
+                    ; fcvt d3, S(fr0)
+                    ; fcmp d3, d3
+                    ; b.vs =>take3
+                    ; fcmp d1, d1
+                    ; b.vs =>take1
+                    ; fcmp d2, d2
+                    ; b.vs =>take2
+                    ; b =>back
+                    ; =>take3
+                    ; fmov d0, d3
+                    ; b =>back
+                    ; =>take1
+                    ; fmov d0, d1
+                    ; b =>back
+                    ; =>take2
+                    ; fmov d0, d2
+                    ; b =>back
+                );
+            }
+        }
     }
 
     fn fail(&mut self, what: String) {
@@ -372,12 +463,7 @@ impl A64 {
                 (_, Home::Cpu(_)) => {}
             }
         }
-        self.fr_row(t);
-        for n in (0..16u8).step_by(2) {
-            if let (Home::Host(a), Home::Host(b)) = (fr_home(n), fr_home(n + 1)) {
-                a64!(self.ops ; stp S(a), S(b), [X(t), 4 * i32::from(n)]);
-            }
-        }
+        self.store_fr(t);
     }
 
     /// Load every pinned guest register from `Cpu` (T from `sr`, FR from the row `cpu.fpscr`
@@ -393,12 +479,7 @@ impl A64 {
                 (_, Home::Cpu(_)) => {}
             }
         }
-        self.fr_row(t);
-        for n in (0..16u8).step_by(2) {
-            if let (Home::Host(a), Home::Host(b)) = (fr_home(n), fr_home(n + 1)) {
-                a64!(self.ops ; ldp S(a), S(b), [X(t), 4 * i32::from(n)]);
-            }
-        }
+        self.load_fr(t);
     }
 
     fn store_counters(&mut self) {
@@ -728,6 +809,81 @@ impl Emit for A64 {
         }
     }
 
+    fn fbin(&mut self, op: FBin, n: u8, m: u8) {
+        let (a, b) = (self.fr(n), self.fr(m));
+        match op {
+            FBin::Add => a64!(self.ops ; fadd s0, S(a), S(b)),
+            FBin::Sub => a64!(self.ops ; fsub s0, S(a), S(b)),
+            FBin::Mul => a64!(self.ops ; fmul s0, S(a), S(b)),
+            FBin::Div => a64!(self.ops ; fdiv s0, S(a), S(b)),
+        }
+        if matches!(op, FBin::Add | FBin::Mul) {
+            let (at, back) = (self.label(), self.label());
+            a64!(self.ops
+                ; fcmp s0, s0
+                ; b.vs =>at
+            );
+            self.bind(back);
+            self.fp_fixes.push(FpFix::FirstNan { at, back, a, b });
+        }
+        a64!(self.ops ; fmov S(a), s0);
+    }
+
+    fn fmac(&mut self, n: u8, m: u8) {
+        let (fr0, b, c) = (self.fr(0), self.fr(m), self.fr(n));
+        let (at, back) = (self.label(), self.label());
+        a64!(self.ops
+            ; fcvt d0, S(fr0)
+            ; fcvt d1, S(b)
+            ; fmul d0, d0, d1
+            ; fcvt d2, S(c)
+            ; fadd d0, d0, d2
+            ; fcmp d0, d0
+            ; b.vs =>at
+        );
+        self.bind(back);
+        a64!(self.ops ; fcvt S(c), d0);
+        self.fp_fixes.push(FpFix::Fmac { at, back, fr0 });
+    }
+
+    fn fcmp(&mut self, gt: bool, n: u8, m: u8) {
+        let (a, b) = (self.fr(n), self.fr(m));
+        let t = self.dst(V::G(Gr::T));
+        a64!(self.ops ; fcmp S(a), S(b));
+        if gt {
+            a64!(self.ops ; cset W(t), gt);
+        } else {
+            a64!(self.ops ; cset W(t), eq);
+        }
+    }
+
+    fn float(&mut self, n: u8) {
+        let d = self.fr(n);
+        let fpul = self.dst(V::G(Gr::Fpul));
+        a64!(self.ops ; scvtf S(d), W(fpul));
+    }
+
+    fn ftrc(&mut self, n: u8) {
+        let a = self.fr(n);
+        let fpul = self.dst(V::G(Gr::Fpul));
+        let (s0, s1) = (SCRATCH[0], SCRATCH[1]);
+        // fcvtzs saturates and gives 0 for a NaN, which the SH-4 maps to 0x8000_0000.
+        a64!(self.ops
+            ; fcvtzs W(s0), S(a)
+            ; fcmp S(a), S(a)
+            ; movz W(s1), 0x8000, lsl #16
+            ; csel W(fpul), W(s1), W(s0), vs
+        );
+    }
+
+    fn spill_fr(&mut self) {
+        self.store_fr(SCRATCH[1]);
+    }
+
+    fn reload_fr(&mut self) {
+        self.load_fr(SCRATCH[1]);
+    }
+
     fn add64(&mut self, dst: V, a: V64, k: u32) {
         let d = self.scratch64(dst);
         let r = match self.op64(a) {
@@ -951,6 +1107,9 @@ impl Emit for A64 {
     fn finish(mut self) -> Result<Vec<u8>, String> {
         for c in std::mem::take(&mut self.code_checks) {
             self.code_check(&c);
+        }
+        for f in std::mem::take(&mut self.fp_fixes) {
+            self.fp_fix(&f);
         }
         if let Some(err) = self.err {
             return Err(err);
