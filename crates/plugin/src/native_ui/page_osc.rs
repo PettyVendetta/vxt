@@ -25,6 +25,7 @@ use vxt_engine::synth_state::{
 
 use super::kit::{self, RingSize, RingSpec};
 use super::theme::{self, font_ui_bold, with_alpha};
+use super::typed;
 use super::{ActivePicker, NativeAction, NativeUiState, OscSel};
 
 /// Vertical layout of the page, relative to its top edge (the selector row takes the first 24 px).
@@ -582,24 +583,26 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
         }
     }
 
-    // Name row: the wave, big, with chevrons (analog and PCM) and scroll. PCM opens the picker.
+    // Name row: the wave, big, with chevrons (analog and PCM) and scroll. PCM's name also opens the
+    // picker. The name and the caption's number take a typed value (not EXT IN).
     let name_r = Rect::from_min_max(Pos2::new(left + NAME_X, top + 34.0), Pos2::new(right, top + 66.0));
-    let (name, caption, pickable) = match o.osc_type {
+    let (name, number, caption) = match o.osc_type {
         0 => {
             let idx = usize::from(o.ana_wave);
             (
                 ANALOG_WAVES.get(idx).copied().unwrap_or("SAW").to_owned(),
+                format!("WAVE {:02}", idx + 1),
                 format!("WAVE {:02} OF {}", idx + 1, ANALOG_WAVES.len()),
-                false,
             )
         }
         1 => (
             pcm_name(o.wave_num, catalog),
+            format!("WAVE {:03}", o.wave_num),
             format!("WAVE {:03}  •  CLICK TO CHOOSE", o.wave_num),
-            true,
         ),
-        _ => ("EXTERNAL INPUT".to_owned(), "LIVE DAW STEREO AUDIO".to_owned(), false),
+        _ => ("EXTERNAL INPUT".to_owned(), String::new(), "LIVE DAW STEREO AUDIO".to_owned()),
     };
+    let pickable = o.osc_type == 1;
     let mut step = 0;
     if o.osc_type != 2 {
         let prev = Rect::from_min_size(Pos2::new(left, top + 42.0), Vec2::new(16.0, 16.0));
@@ -612,10 +615,32 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
         }
     }
     let name_resp = ui.interact(name_r, ui.id().with(("osc_name", osc2)), Sense::click());
-    if pickable && name_resp.clicked() {
-        state.open_picker(ActivePicker::PcmWave { osc2 });
+    let painter = ui.painter().clone();
+    let (shown, size) = kit::fit_name(&painter, &name, name_r.width(), 30.0, 18.0);
+    let name_at = kit::numeral_rect(&painter, Pos2::new(name_r.left(), top + NAME_Y), Align2::LEFT_CENTER, &shown, size);
+    let number_at = kit::numeral_rect(&painter, Pos2::new(name_r.left(), top + CAPTION_Y), Align2::LEFT_CENTER, &caption, 7.5);
+    let caption_resp = ui.interact(number_at, ui.id().with(("osc_caption", osc2)), Sense::click());
+
+    // Typed values: the analog wave by name (`SAW`) or number (`WAVE 05`), the PCM wave by name or
+    // number (`WAVE 005`). Both take the value read back, and the name's list opens when due.
+    let analog = o.osc_type == 0;
+    let (lo, hi) = if analog { (0, ANALOG_WAVES.len() as i32 - 1) } else { (0, 511) };
+    let name_label = |v: i32| if analog { ANALOG_WAVES.get(v as usize).copied().unwrap_or("").to_owned() } else { pcm_name(v as u16, catalog) };
+    let number_label = |v: i32| if analog { format!("WAVE {:02}", v + 1) } else { format!("WAVE {v:03}") };
+    let read_name = |t: &str| typed::read(t, lo, hi, &name_label);
+    let read_number = |t: &str| typed::read(t, lo, hi, &number_label);
+    let (mut picked, mut name_editing, mut number_editing) = (None, false, false);
+    if o.osc_type != 2 {
+        let by_name = typed::name_entry(ui, &name_resp, name_at, &name, &read_name, pickable);
+        let by_number = typed::name_entry(ui, &caption_resp, number_at, &number, &read_number, false);
+        picked = by_name.value.or(by_number.value);
+        name_editing = by_name.editing;
+        number_editing = by_number.editing;
+        if by_name.list_opens {
+            state.open_picker(ActivePicker::PcmWave { osc2 });
+        }
     }
-    if o.osc_type != 2 && name_resp.hovered() {
+    if o.osc_type != 2 && name_resp.hovered() && !name_editing {
         let scroll = ui.input_mut(|i| {
             let s = i.smooth_scroll_delta.y;
             if s.abs() > 0.01 {
@@ -630,11 +655,17 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
     if step != 0 && let Some(bytes) = wave_step(state, osc2, step) {
         state.emit(actions, bytes);
     }
-    let painter = ui.painter();
-    let (shown, size) = kit::fit_name(painter, &name, name_r.width(), 30.0, 18.0);
+    if let Some(v) = picked {
+        let bytes = if analog { ana_wave_write(state, osc2, v as u8) } else { pcm_wave_write(state, osc2, v as u16) };
+        state.emit(actions, bytes);
+    }
     let color = if pickable && name_resp.hovered() { theme::INK_SEC } else { theme::INK };
-    painter.text(Pos2::new(name_r.left(), top + NAME_Y), Align2::LEFT_CENTER, shown, font_ui_bold(painter, size), color);
-    let _ = kit::spaced_label(painter, Pos2::new(name_r.left(), top + CAPTION_Y), Align2::LEFT_CENTER, &caption, 7.5, 1.2, theme::INK_SEC);
+    if !name_editing {
+        painter.text(Pos2::new(name_r.left(), top + NAME_Y), Align2::LEFT_CENTER, shown, font_ui_bold(&painter, size), color);
+    }
+    if !number_editing {
+        let _ = kit::spaced_label(&painter, Pos2::new(name_r.left(), top + CAPTION_Y), Align2::LEFT_CENTER, &caption, 7.5, 1.2, theme::INK_SEC);
+    }
 
     // Hero: the wave as line art on a dotted grid
     let hero = Rect::from_min_size(Pos2::new(left, top + HERO_Y), Vec2::new(width, HERO_H));

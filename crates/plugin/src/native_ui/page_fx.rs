@@ -21,6 +21,7 @@ use vxt_engine::synth_state::{
 use super::kit::{self, RingSize, RingSpec};
 use super::page_amp;
 use super::theme::{self, font_ui_bold};
+use super::typed;
 use super::{ActivePicker, NativeAction, NativeUiState};
 
 /// The three effects of the rack.
@@ -247,20 +248,26 @@ fn draw_column(ui: &mut egui::Ui, x: f32, w: f32, top: f32, fx: Fx, state: &mut 
             apply(state, actions, fx, Field::Type, next as i32);
         }
     }
+    // The name takes a typed type name for all three effects; the MFX name's list opens too.
     let name_rect = Rect::from_min_max(Pos2::new(x + 20.0, name_y - 14.0), Pos2::new(x + w - 20.0, name_y + 14.0));
     let name_resp = ui.interact(name_rect, ui.id().with(("fx_name", tag)), Sense::click());
     let name = col.names.get(idx).copied().unwrap_or("Off");
-    let (shown, size) = kit::fit_name(ui.painter(), name, w - 40.0, 20.0, 18.0);
-    let name_color = if name_resp.hovered() { theme::INK_SEC } else { theme::INK };
-    ui.painter().text(
-        Pos2::new(x + w * 0.5, name_y),
-        Align2::CENTER_CENTER,
-        &shown,
-        font_ui_bold(ui.painter(), size),
-        name_color,
-    );
-    if fx == Fx::Mfx && name_resp.clicked() {
+    let painter = ui.painter().clone();
+    let (shown, size) = kit::fit_name(&painter, name, w - 40.0, 20.0, 18.0);
+    let at = kit::numeral_rect(&painter, Pos2::new(x + w * 0.5, name_y), Align2::CENTER_CENTER, &shown, size);
+    let names = col.names;
+    let label = |v: i32| names.get(v as usize).copied().unwrap_or("").to_owned();
+    let read = |t: &str| typed::read(t, 0, names.len() as i32 - 1, &label);
+    let entry = typed::name_entry(ui, &name_resp, at, name, &read, fx == Fx::Mfx);
+    if let Some(v) = entry.value {
+        apply(state, actions, fx, Field::Type, v);
+    }
+    if entry.list_opens {
         state.open_picker(ActivePicker::MfxType);
+    }
+    let name_color = if name_resp.hovered() { theme::INK_SEC } else { theme::INK };
+    if !entry.editing {
+        painter.text(Pos2::new(x + w * 0.5, name_y), Align2::CENTER_CENTER, &shown, font_ui_bold(&painter, size), name_color);
     }
 
     // Level: big numeral, thin bar underneath

@@ -3,6 +3,8 @@
 //! Double-click a value to type it: the field opens over the value with its text selected, Enter
 //! sets the value read from the text, Escape or a click elsewhere cancels.
 
+use std::time::Duration;
+
 use nih_plug_egui::egui::{self, Color32, CornerRadius, FontId, Rect, vec2};
 
 use super::theme;
@@ -119,9 +121,76 @@ pub(crate) fn alt_clicked(ui: &egui::Ui, resp: &egui::Response) -> bool {
 }
 
 /// `resp.clicked()` without Alt, and not the second click of a double-click.
-#[allow(dead_code, reason = "the pickers and lists that use it arrive in a later task")]
 pub(crate) fn plain_clicked(ui: &egui::Ui, resp: &egui::Response) -> bool {
     resp.clicked() && !resp.double_clicked() && !ui.input(|i| i.modifiers.alt)
+}
+
+/// How long a plain click on a list name waits for a second click. A second click inside it makes
+/// the two a double-click, which types the value instead of opening the list.
+const LIST_DELAY: f64 = 0.3;
+
+/// The egui temp memory slot of the list name whose list is pending: its id and when its click came.
+const LIST_PENDING: &str = "list-pending";
+
+/// What a name or caption does this frame.
+pub(crate) struct NameEntry {
+    /// The value Enter read, if it read one.
+    pub value: Option<i32>,
+    /// Whether the name's list opens on this frame.
+    pub list_opens: bool,
+    /// Whether the name's typed-value field is open: the name is then not drawn.
+    pub editing: bool,
+}
+
+/// A name or caption that takes a typed value, and for a list name the list too: a double-click opens the
+/// field over `at`, the rect of the drawn text, with `shown` as its text. Nothing is sent on the
+/// double-click frame. `read` reads the typed text back. A plain click on a list name schedules its list
+/// (see [`list_opens`]).
+pub(crate) fn name_entry(
+    ui: &mut egui::Ui,
+    resp: &egui::Response,
+    at: Rect,
+    shown: &str,
+    read: &dyn Fn(&str) -> Option<i32>,
+    list: bool,
+) -> NameEntry {
+    let key = resp.id.with("typed");
+    let list_opens = list && list_opens(ui, resp, key);
+    let open = (resp.double_clicked() && !ui.input(|i| i.modifiers.alt)).then(|| shown.to_owned());
+    let value = entry(ui, key, open, at, read);
+    NameEntry { value, list_opens, editing: is_open(ui.ctx(), key) }
+}
+
+/// Whether the list of the list name `resp` opens on this frame. A list picker covers the whole body,
+/// so a list opened on the first click would take the second. A plain click therefore only schedules
+/// the list for [`LIST_DELAY`] later, and asks for the frame. A double-click cancels the schedule, and
+/// Alt-click never schedules it. A due list does not open while the name's field `key` is open.
+fn list_opens(ui: &egui::Ui, resp: &egui::Response, key: egui::Id) -> bool {
+    let slot = egui::Id::new(LIST_PENDING);
+    let now = ui.input(|i| i.time);
+    let pending = ui.memory(|m| m.data.get_temp::<Option<(egui::Id, f64)>>(slot)).flatten();
+    let mine = pending.filter(|(id, _)| *id == resp.id);
+    if resp.double_clicked() {
+        if mine.is_some() {
+            ui.memory_mut(|m| m.data.insert_temp(slot, None::<(egui::Id, f64)>));
+        }
+        return false;
+    }
+    if plain_clicked(ui, resp) {
+        ui.memory_mut(|m| m.data.insert_temp(slot, Some((resp.id, now))));
+        ui.ctx().request_repaint_after(Duration::from_secs_f64(LIST_DELAY));
+        return false;
+    }
+    let Some((_, since)) = mine else {
+        return false;
+    };
+    let waited = now - since;
+    if waited < LIST_DELAY {
+        ui.ctx().request_repaint_after(Duration::from_secs_f64(LIST_DELAY - waited));
+        return false;
+    }
+    ui.memory_mut(|m| m.data.insert_temp(slot, None::<(egui::Id, f64)>));
+    !is_open(ui.ctx(), key)
 }
 
 /// Draws the shared field over `at` while it is open for `key`, and returns the value Enter read.

@@ -1179,7 +1179,8 @@ pub(crate) mod tests {
         if source { st.local.matrix[0].source } else { st.local.matrix[0].dest1 }
     }
 
-    /// One click at `at` on a fresh context, after the pointer has rested there.
+    /// One click at `at` on a fresh context, after the pointer has rested there, then frames until
+    /// the double-click window of a list name has passed (at 60 frames a second, 0.3 s is 19 frames).
     fn click_at(st: &mut NativeUiState, catalog: &SynthCatalog, at: Pos2) {
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
@@ -1196,6 +1197,9 @@ pub(crate) mod tests {
         let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         frame(st, vec![press(true)]);
         frame(st, vec![press(false)]);
+        for _ in 0..20 {
+            frame(st, vec![]);
+        }
     }
 
     /// While SETUP is open (the editor locks the overlays), a click on the oscillator's wave name
@@ -1765,5 +1769,180 @@ pub(crate) mod tests {
         let at = centre(&s, root.with("key_out"));
         let (sent, _) = level_frame(&mut s, &levels, click(at, Modifiers::ALT), Modifiers::ALT);
         assert_eq!(gain_edits(&sent), vec![GainEdit::Begin(Gain::Output), GainEdit::Set(Gain::Output, 0.5), GainEdit::End(Gain::Output)]);
+    }
+
+    /// The body rect the pages draw in, as [`draw`] lays it out on the 640 × 480 screen.
+    fn content_rect() -> Rect {
+        let body = Rect::from_min_max(Pos2::new(0.0, STATUS_H), Pos2::new(640.0, 480.0 - NAV_H));
+        Rect::from_min_max(Pos2::new(body.left() + BODY_MARGIN, body.top() + PAGE_TOP), Pos2::new(body.right() - BODY_MARGIN, body.bottom()))
+    }
+
+    /// A page's `draw`, as [`draw`] calls it.
+    type PageDraw = fn(&mut egui::Ui, Rect, &mut NativeUiState, Option<&SynthCatalog>, &mut Vec<NativeAction>);
+
+    /// One frame of `page` on `s` with `events` and `modifiers` held: the actions it sent, and the id of
+    /// the frame's root `Ui` (the page's widgets hang off it).
+    fn page_frame(
+        s: &mut Screen,
+        st: &mut NativeUiState,
+        catalog: &SynthCatalog,
+        page: PageDraw,
+        events: Vec<Event>,
+        modifiers: Modifiers,
+    ) -> (Vec<NativeAction>, egui::Id) {
+        let content = content_rect();
+        let (mut actions, mut root) = (Vec::new(), None);
+        s.frame(events, modifiers, |ui| {
+            root = Some(ui.id());
+            page(ui, content, &mut *st, Some(catalog), &mut actions);
+        });
+        (actions, root.expect("the frame drew the page"))
+    }
+
+    /// Whether the typed-value field of the name or caption `id` is open.
+    fn typing_at(s: &Screen, id: egui::Id) -> bool {
+        typed::is_open(&s.ctx, id.with("typed"))
+    }
+
+    /// `n` frames with no input: time runs on, and a list whose click was pending opens if it is due.
+    fn wait(s: &mut Screen, st: &mut NativeUiState, catalog: &SynthCatalog, page: PageDraw, n: usize) {
+        for _ in 0..n {
+            page_frame(s, st, catalog, page, vec![], Modifiers::NONE);
+        }
+    }
+
+    #[test]
+    fn typing_a_matrix_source_sets_it_and_opens_no_list() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Matrix, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_matrix::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let source = root.with(("mx_source", 0usize));
+        let at = centre(&s, source);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(sent.is_empty(), "the double-click sends nothing: {sent:?}");
+        assert!(typing_at(&s, source), "the double-click opens the field");
+        page_frame(&mut s, &mut st, &catalog, page, vec![text("cc07")], Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, vec![enter()], Modifiers::NONE);
+        assert_eq!(st.local.matrix[0].source, 7, "CC07 is typed in");
+        assert!(!sent.is_empty(), "the typed source is sent");
+        wait(&mut s, &mut st, &catalog, page, 8);
+        assert_eq!(st.picker, None, "no list opens after the typing");
+    }
+
+    #[test]
+    fn a_single_click_on_a_matrix_source_opens_its_list_after_the_double_click_window() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Matrix, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_matrix::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let at = centre(&s, root.with(("mx_source", 0usize)));
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        wait(&mut s, &mut st, &catalog, page, 2);
+        assert_eq!(st.picker, None, "the list waits out the double-click window");
+        wait(&mut s, &mut st, &catalog, page, 5);
+        assert_eq!(st.picker, Some(ActivePicker::MatrixSource { slot: 0 }), "the list opens after 0.3 s");
+    }
+
+    #[test]
+    fn alt_click_on_a_matrix_destination_opens_no_list() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Matrix, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_matrix::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let at = centre(&s, root.with(("mx_dest", 0usize, 0usize)));
+        let before = st.local.matrix[0].dest1;
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::ALT), Modifiers::ALT);
+        wait(&mut s, &mut st, &catalog, page, 8);
+        assert_eq!(st.picker, None, "Alt-click opens no list");
+        assert_eq!(st.local.matrix[0].dest1, before, "Alt-click writes nothing");
+    }
+
+    #[test]
+    fn typing_a_wave_number_on_the_caption_selects_it() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_osc::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let caption = root.with(("osc_caption", false));
+        let at = centre(&s, caption);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(sent.is_empty(), "the double-click sends nothing: {sent:?}");
+        assert!(typing_at(&s, caption), "the double-click opens the field on the caption");
+        page_frame(&mut s, &mut st, &catalog, page, vec![text("5")], Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, vec![enter()], Modifiers::NONE);
+        let zone = usize::from(st.active_zone);
+        assert_eq!(st.local.zones[zone].osc1.wave_num, 5, "wave 5 is typed in");
+        assert!(!sent.is_empty(), "the typed wave is sent");
+    }
+
+    #[test]
+    fn double_clicking_the_pcm_wave_name_types_and_opens_no_picker() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_osc::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let name = root.with(("osc_name", false));
+        let at = centre(&s, name);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(typing_at(&s, name), "the double-click opens the field on the name");
+        wait(&mut s, &mut st, &catalog, page, 8);
+        assert_eq!(st.picker, None, "no picker opens");
+    }
+
+    #[test]
+    fn a_single_click_on_the_pcm_wave_name_opens_its_list_after_the_double_click_window() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_osc::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let at = centre(&s, root.with(("osc_name", false)));
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        wait(&mut s, &mut st, &catalog, page, 2);
+        assert_eq!(st.picker, None, "the list waits out the double-click window");
+        wait(&mut s, &mut st, &catalog, page, 5);
+        assert_eq!(st.picker, Some(ActivePicker::PcmWave { osc2: false }), "the list opens after 0.3 s");
+    }
+
+    #[test]
+    fn alt_click_on_the_pcm_wave_name_opens_no_list() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_osc::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let at = centre(&s, root.with(("osc_name", false)));
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::ALT), Modifiers::ALT);
+        wait(&mut s, &mut st, &catalog, page, 8);
+        assert_eq!(st.picker, None, "Alt-click opens no list");
+    }
+
+    #[test]
+    fn typing_an_fx_type_name_selects_it() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Fx, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_fx::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let name = root.with(("fx_name", "mfx"));
+        let at = centre(&s, name);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(typing_at(&s, name), "the double-click opens the field on the MFX name");
+        page_frame(&mut s, &mut st, &catalog, page, vec![text("graphic")], Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, vec![enter()], Modifiers::NONE);
+        assert_eq!(st.local.mfx_type, 2, "Graphic EQ is typed in");
+        assert!(!sent.is_empty(), "the typed type is sent");
+        wait(&mut s, &mut st, &catalog, page, 8);
+        assert_eq!(st.picker, None, "no list opens after the typing");
     }
 }
