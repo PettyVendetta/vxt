@@ -34,6 +34,11 @@ const MARKER_FLOOR_DB: f32 = DB_BOT + 12.0;
 const FRAMES_PER_SECOND: f32 = 60.0;
 /// The longest step one advance takes. A longer gap between frames is one step of this length.
 const MAX_STEP_S: f32 = 0.1;
+/// Silence is fed only after this long with no frames. Longer than any host block (8192 samples at 44.1 kHz
+/// is 186 ms), so the gap between blocks never splices zeros into live audio.
+const STALL_SECONDS: f32 = 0.25;
+/// Largest sample kept. Full scale is 1, so this is far above any signal, and it keeps the squares finite.
+const SAMPLE_LIMIT: f32 = 1.0e6;
 /// Differences below this snap to the target, so a value falling toward the floor reaches it
 /// exactly instead of stalling a float short of it.
 const SNAP: f32 = 0.001;
@@ -151,8 +156,10 @@ pub(crate) struct Analyzer {
     /// oldest frame.
     history: Vec<[f32; 2]>,
     head: usize,
-    /// Whether a frame arrived since the last advance. Without one, advance feeds silence.
+    /// Whether a frame arrived since the last advance.
     pending: bool,
+    /// Seconds advanced with no frame since the last one arrived.
+    idle_s: f32,
     /// Largest absolute sample per channel since the last advance.
     frame_peak: [f32; 2],
     /// The peak each channel measured last, in dB. `reset_peaks` drops the dots to it.
@@ -186,6 +193,7 @@ impl Analyzer {
             history: Vec::new(),
             head: 0,
             pending: false,
+            idle_s: 0.0,
             frame_peak: [0.0; 2],
             last_peak_db: [LEVEL_FLOOR_DB; 2],
             scope_amp: SCOPE_SCALE_FLOOR,
@@ -235,17 +243,22 @@ impl Analyzer {
         self.pending |= !frames.is_empty();
     }
 
-    /// Recomputes the display from the history and applies the ballistics for `dt` seconds. Feeds
-    /// `dt` seconds of silence first if no frame arrived since the last call, so a stalled copy
-    /// decays to the floor instead of freezing.
+    /// Recomputes the display from the history and applies the ballistics for `dt` seconds. Once no
+    /// frame has arrived for [`STALL_SECONDS`], each call first feeds `dt` seconds of silence, so a
+    /// stalled copy decays to the floor instead of freezing. Shorter gaps leave the history alone.
     pub(crate) fn advance(&mut self, dt: f32) {
         if self.rate <= 0.0 {
             return;
         }
         let dt = if dt.is_finite() { dt.clamp(0.0, MAX_STEP_S) } else { 0.0 };
-        if !self.pending {
-            let silence = samples_in(dt, self.rate);
-            self.push_silence(silence);
+        if self.pending {
+            self.idle_s = 0.0;
+        } else {
+            self.idle_s += dt;
+            if self.idle_s >= STALL_SECONDS {
+                let silence = samples_in(dt, self.rate);
+                self.push_silence(silence);
+            }
         }
         self.pending = false;
         self.fill_picked();
@@ -318,6 +331,7 @@ impl Analyzer {
         self.wave = vec![0.0; span];
         self.head = 0;
         self.pending = false;
+        self.idle_s = 0.0;
         self.frame_peak = [0.0; 2];
         self.last_peak_db = [LEVEL_FLOOR_DB; 2];
         self.scope_amp = SCOPE_SCALE_FLOOR;
@@ -461,7 +475,9 @@ impl Analyzer {
             var_r += dr * dr;
         }
         // A silent side has no correlation to read; render.py reads it as 1.
-        let target = if var_l <= SILENT_VARIANCE || var_r <= SILENT_VARIANCE {
+        let mean_square_l = var_l / count_f32(window);
+        let mean_square_r = var_r / count_f32(window);
+        let target = if mean_square_l <= SILENT_VARIANCE || mean_square_r <= SILENT_VARIANCE {
             1.0
         } else {
             (cov / (var_l * var_r).sqrt()).clamp(-1.0, 1.0)
@@ -565,9 +581,10 @@ fn count_f32(n: usize) -> f32 {
     n as f32
 }
 
-/// Replaces a non-finite sample with silence, so no displayed value can be NaN or infinite.
+/// Replaces a non-finite sample with silence and limits the rest, so no displayed value can be NaN or
+/// infinite.
 fn clean(sample: f32) -> f32 {
-    if sample.is_finite() { sample } else { 0.0 }
+    if sample.is_finite() { sample.clamp(-SAMPLE_LIMIT, SAMPLE_LIMIT) } else { 0.0 }
 }
 
 /// The signal the chosen input shows, from one frame.
@@ -642,6 +659,9 @@ fn ease(coef: f32, dt: f32) -> f32 {
 
 /// Moves `value` toward `target` by the share `coef`, snapping once it is within [`SNAP`].
 fn approach(value: f32, target: f32, coef: f32) -> f32 {
+    if !value.is_finite() {
+        return target;
+    }
     if (target - value).abs() < SNAP { target } else { value + (target - value) * coef }
 }
 
@@ -857,5 +877,90 @@ mod tests {
         settle(&mut fall, 48_000.0, 2.0, sine(1000.0, 0.5));
         let v = fall.view();
         assert!(v.scope[120] > v.scope[130], "a falling trigger drops through the centre");
+    }
+
+    #[test]
+    fn empty_reads_between_blocks_do_not_splice_silence() {
+        const RATE: f32 = 48_000.0;
+        const BLOCK: usize = 2048;
+        // A continuous 1 kHz sine in blocks of BLOCK frames; `empty` advances with no frames follow each block.
+        let run = |empty: usize| -> Analyzer {
+            let mut a = Analyzer::new();
+            let mut from = 0;
+            for _ in 0..120 {
+                let frames: Vec<[f32; 2]> = (from..from + BLOCK)
+                    .map(|i| {
+                        let s = (TAU * 1000.0 * count_f32(i) / RATE).sin();
+                        [s, s]
+                    })
+                    .collect();
+                a.feed(&frames, tap::Read::Fresh { rate: RATE });
+                a.advance(1.0 / 60.0);
+                for _ in 0..empty {
+                    a.feed(&[], tap::Read::Fresh { rate: RATE });
+                    a.advance(1.0 / 60.0);
+                }
+                from += BLOCK;
+            }
+            a
+        };
+        let control = run(0);
+        for empty in [2, 3] {
+            let gapped = run(empty);
+            for (c, m) in gapped.view().meters.iter().enumerate() {
+                assert!(
+                    (m.rms_db - -3.01).abs() < 0.1,
+                    "{empty} empty reads per block: channel {c} RMS {} dB",
+                    m.rms_db
+                );
+            }
+            assert_eq!(
+                gapped.view().marker.map(|m| m.0),
+                control.view().marker.map(|m| m.0),
+                "{empty} empty reads per block move the marker"
+            );
+        }
+    }
+
+    #[test]
+    fn a_silent_side_reads_full_correlation() {
+        // R is a 3 kHz tone at -140 dB: silent by render.py's standard (std 1e-6), so the correlation reads 1.
+        let mut a = Analyzer::new();
+        settle(&mut a, 48_000.0, 2.0, |t| [0.5 * (TAU * 1000.0 * t).sin(), 1e-7 * (TAU * 3000.0 * t).sin()]);
+        assert!(a.view().corr > 0.99, "a silent right side gives correlation {}", a.view().corr);
+    }
+
+    #[test]
+    fn huge_samples_stay_finite() {
+        let mut a = Analyzer::new();
+        let loud = [[1e30_f32, -1e30_f32]; 2048];
+        for _ in 0..10 {
+            a.feed(&loud, tap::Read::Fresh { rate: 48_000.0 });
+            a.advance(1.0 / 60.0);
+        }
+        assert_view_finite(a.view());
+
+        let mut from = 0;
+        play(&mut a, 48_000.0, &mut from, 2.0, sine(1000.0, 1.0));
+        assert_view_finite(a.view());
+        for (c, m) in a.view().meters.iter().enumerate() {
+            assert!((m.rms_db - -3.01).abs() < 0.1, "channel {c} RMS {} dB two seconds after the sine", m.rms_db);
+        }
+        // The peak dot falls 0.4 dB a frame, so it takes about 5 s to come down from 120 dB.
+        play(&mut a, 48_000.0, &mut from, 4.0, sine(1000.0, 1.0));
+        for (c, m) in a.view().meters.iter().enumerate() {
+            assert!(m.peak_db.abs() < 0.05, "channel {c} peak {} dB six seconds after the sine", m.peak_db);
+        }
+    }
+
+    fn assert_view_finite(v: &View) {
+        let mut all = vec![v.rate, count_f32(v.fft_size), v.rms_db, v.peak_db, v.corr, v.trigger, v.scope_ms];
+        all.extend(v.curve);
+        all.extend(v.hold);
+        all.extend(v.scope);
+        for m in v.meters {
+            all.extend([m.rms_db, m.peak_db]);
+        }
+        assert!(all.iter().all(|x| x.is_finite()), "a View number is not finite");
     }
 }
