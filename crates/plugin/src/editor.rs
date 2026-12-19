@@ -1831,18 +1831,24 @@ mod tests {
         assert!(rms > -20.0, "frames after entry reach the analyzer: {rms} dB");
 
         // Away again: the last drain renewed the lease 0.5 s ahead, so the copy takes exactly that
-        // much and then copies nothing.
+        // much and stops at the lease end. The block that follows the end is dropped whole, and its
+        // mark sits at the end, so the reader gets an overrun and no frame from before the cut.
         st.analyzer_drained = None;
-        let mut cursor = st.analyzer_cursor;
+        let start = st.analyzer_cursor;
+        let mut cursor = start;
         let mut out = Vec::new();
         st.hub.analyzer.write(&tone_frames(&mut at, 24_000, 0.5));
         st.hub.analyzer.write(&tone_frames(&mut at, 24_000, 0.5));
-        let _ = st.hub.analyzer.read_since(&mut cursor, &mut out);
-        assert_eq!(out.len(), 24_000, "the copy stops at the lease's end");
-        out.clear();
+        assert!(matches!(
+            st.hub.analyzer.read_since(&mut cursor, &mut out),
+            crate::analyzer::tap::Read::Overrun { .. }
+        ));
+        assert!(out.is_empty(), "no frame from before the lease's end");
+        assert_eq!(cursor, start + 24_000, "the copy took exactly 0.5 s");
         st.hub.analyzer.write(&tone_frames(&mut at, 24_000, 0.5));
-        let _ = st.hub.analyzer.read_since(&mut cursor, &mut out);
+        st.hub.analyzer.read_since(&mut cursor, &mut out);
         assert!(out.is_empty(), "a write past the lease copies nothing");
+        assert_eq!(cursor, start + 24_000, "the cursor does not move past the lease's end");
     }
 
     /// Reopening the editor starts the analysis afresh: the window's build clears the drain flag, so
