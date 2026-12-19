@@ -31,7 +31,9 @@ profiling = ["machine/profiling"]
 lazy-check = ["machine/lazy-check"]
 
 [dev-dependencies]
-assert_no_alloc = "1.1"
+# Keep the allocator check in release test builds: its default `disable_release` feature removes
+# `AllocDisabler`, and the no-allocation tests in resample.rs would not compile or check anything.
+assert_no_alloc = { version = "1.1", default-features = false }
 png.workspace = true
 
 [lints.rust]
