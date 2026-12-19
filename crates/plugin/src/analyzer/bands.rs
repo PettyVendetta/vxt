@@ -2,7 +2,7 @@
 //! biquads. The filters run in f64, coefficients and state alike: a 25 Hz band at 192 kHz has a
 //! pole too close to 1 for f32 to hold.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{LN_2, TAU};
 
 /// Bands on the 1/3-octave axis, 20 Hz to 20 kHz.
 pub(crate) const BANDS: usize = 31;
@@ -17,8 +17,8 @@ pub(crate) const CENTRES: [f32; BANDS] = [
 
 /// The level a band reads when nothing reached it: the same floor as the meters.
 const FLOOR_DB: f32 = -120.0;
-/// Quality factor of a one-third-octave band-pass.
-const Q: f64 = 4.318;
+/// Bandwidth of one band in octaves: a third.
+const BANDWIDTH_OCTAVES: f64 = 1.0 / 3.0;
 /// Biquads cascaded per band.
 const STAGES: usize = 2;
 /// A band whose upper edge is above this share of the sample rate is not run and reads the floor.
@@ -45,10 +45,15 @@ struct Filter {
 impl Filter {
     const INERT: Self = Self { active: false, b0: 0.0, a1: 0.0, a2: 0.0, state: [[0.0; 2]; STAGES], energy: 0.0 };
 
-    /// A constant 0 dB peak-gain band-pass at `centre` Hz (RBJ cookbook).
+    /// A constant 0 dB peak-gain band-pass at `centre` Hz (RBJ cookbook). Alpha comes from the
+    /// bandwidth in octaves, not a fixed Q: the bilinear transform warps frequency, so a fixed Q
+    /// narrows the band as the centre nears Nyquist (the 16 kHz band at 44.1 kHz came out about
+    /// 2.9 times too narrow). The RBJ form pre-warps the bandwidth with w0 / sin(w0). At low centres
+    /// it reduces to Q of about 4.318.
     fn design(centre: f64, rate: f64) -> Self {
         let w0 = TAU * centre / rate;
-        let alpha = w0.sin() / (2.0 * Q);
+        let sin = w0.sin();
+        let alpha = sin * (LN_2 / 2.0 * BANDWIDTH_OCTAVES * w0 / sin).sinh();
         let a0 = 1.0 + alpha;
         Self {
             active: true,
@@ -200,6 +205,22 @@ mod tests {
             let neighbour = band_at(&levels, hz);
             assert!(own >= neighbour + 6.0, "the {hz} Hz band reads {neighbour} dB against {own} dB");
         }
+    }
+
+    #[test]
+    fn the_top_bands_are_accurate() {
+        // A 15 kHz tone sits 5.6 % under the 16 kHz band's exact centre. The analog band-pass of Q 4.318,
+        // two cascaded stages, gives |H| = 1 / (1 + Q^2 x^2) at offset x; the tone's RMS is -3.01 dB.
+        const ANALOG_Q: f64 = 4.318;
+        let levels = steady(44_100.0, 15_000.0, 1.0);
+        let centre = centre_hz(29);
+        let x = 15_000.0 / centre - centre / 15_000.0;
+        let expected = -3.01 - 20.0 * (1.0 + ANALOG_Q * ANALOG_Q * x * x).log10();
+        let level = band_at(&levels, 16_000.0);
+        assert!(
+            (f64::from(level) - expected).abs() < 3.0,
+            "the 16 kHz band reads {level} dB for a 15 kHz tone at 44.1 kHz, expected {expected} dB"
+        );
     }
 
     #[test]
