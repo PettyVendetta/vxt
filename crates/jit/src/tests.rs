@@ -249,13 +249,23 @@ fn compare_with(
     steps: u64,
     window: Option<u64>,
 ) -> (Cpu, Jit) {
-    compare_mode(program, setup, steps, window, false)
+    compare_mode(None, program, setup, steps, window, false)
+}
+
+/// As [`compare`], on `backend` whatever `SH4_JIT_BACKEND` says.
+fn compare_on(
+    backend: Backend,
+    program: &[(u32, Vec<u16>)],
+    setup: impl Fn(&mut Cpu, &mut TestBus),
+    steps: u64,
+) -> (Cpu, Jit) {
+    compare_mode(Some(backend), program, setup, steps, None, false)
 }
 
 /// As [`compare`], with the compile worker (`asynchronous`): blocks are interpreted while their
 /// compile is pending, and the run alternates between waiting for the worker and not.
 fn compare_async(program: &[(u32, Vec<u16>)], setup: impl Fn(&mut Cpu, &mut TestBus), steps: u64) -> (Cpu, Jit) {
-    compare_mode(program, setup, steps, None, true)
+    compare_mode(None, program, setup, steps, None, true)
 }
 
 /// The start state of the differential tests: `program` loaded, PC at 0x10000, privileged mode,
@@ -273,6 +283,7 @@ pub(crate) fn start_state(program: &[(u32, Vec<u16>)], setup: &impl Fn(&mut Cpu,
 }
 
 fn compare_mode(
+    backend: Option<Backend>,
     program: &[(u32, Vec<u16>)],
     setup: impl Fn(&mut Cpu, &mut TestBus),
     steps: u64,
@@ -284,7 +295,11 @@ fn compare_mode(
 
     let (mut cpu_j, bus_j) = start_state(program, &setup);
     let mut host = TestHost { bus: bus_j, advances: Vec::new() };
-    let mut jit = Jit::new().expect("JIT");
+    let mut jit = match backend {
+        Some(backend) => Jit::with_backend(backend),
+        None => Jit::new(),
+    }
+    .expect("JIT");
     if asynchronous {
         jit.set_async(true).expect("compile worker");
     } else {
@@ -3505,7 +3520,7 @@ fn hand_memory_ops_match_interpreter_on_random_states() {
 /// A memory slot whose access misses (misaligned, outside RAM or a store to compiled code) runs the
 /// whole branch step on the helper from its start: `cpu.pc` is still the branch's and PR the old
 /// one, though the branch's target and PR are emitted before the slot's access. Each step plan is
-/// inline; the hits run inline.
+/// inline; the hits run inline. It runs on the hand backend whatever `SH4_JIT_BACKEND` says.
 #[test]
 fn hand_delay_slot_memory_miss_runs_the_whole_step_on_the_helper() {
     use crate::hand::lower::hand_plan;
@@ -3540,7 +3555,8 @@ fn hand_delay_slot_memory_miss_runs_the_whole_step_on_the_helper() {
             for r4 in bases {
                 let handler = vec![0xAFFE, NOP];
                 let code = vec![br, slot, 0xAFFE, NOP];
-                let (cpu, _) = compare(
+                let (cpu, _) = compare_on(
+                    Backend::Hand,
                     &[(0x1_0000, code), (0x100, handler), (0x1_0020, vec![0xAFFE, NOP])],
                     |cpu, bus| {
                         cpu.r[0] = 0x1234_5678;
@@ -3590,6 +3606,52 @@ fn literal_pool_loads_in_regions_match_interpreter() {
         assert_eq!(format!("{cpu_i:?}"), format!("{cpu_j:?}"), "{backend:?}");
         assert!(bus_i.mem == host.bus.mem, "{backend:?}: RAM differs");
         assert!(jit.stats.regions_formed > 0, "{backend:?}: no region");
+    }
+}
+
+/// A region folds its literal-pool loads into constants, as `inline.rs`'s `set_pool` does: once the
+/// loop runs as a region, a change to the pool word that bypasses the code-page protocol (so the
+/// region is not dropped) is not seen, and the loads still give the values read at compile time.
+/// The hand backend folds exactly where Cranelift does.
+#[test]
+fn literal_pool_loads_in_regions_read_the_folded_constant() {
+    let code = vec![
+        0xD105, // mov.l @(20,pc),r1     0x10000 -> 0x10018
+        0x920A, // mov.w @(20,pc),r2     0x10002 -> 0x1001A (the high half: negative)
+        0x4710, // dt r7                 0x10004
+        0x8BFB, // bf 0x10000            0x10006
+        0xAFFE, // bra self              0x10008
+        NOP,    // slot                  0x1000A
+        NOP,    //                       0x1000C
+        NOP,    //                       0x1000E
+        NOP,    //                       0x10010
+        NOP,    //                       0x10012
+        NOP,    //                       0x10014
+        NOP,    //                       0x10016
+        0x4321, // pool: 0x8765_4321     0x10018 (little-endian: the low half first)
+        0x8765, //                       0x1001A
+    ];
+    for backend in [Backend::Cranelift, Backend::Hand] {
+        let (mut cpu, bus) = start_state(&[(0x1_0000, code.clone())], &|cpu: &mut Cpu, _: &mut TestBus| {
+            cpu.r[7] = 100_000;
+        });
+        let mut host = TestHost { bus, advances: Vec::new() };
+        let mut jit = Jit::with_backend(backend).expect("JIT");
+        jit.set_region_hot(TEST_REGION_HOT);
+        run_jit(&mut cpu, &mut host, &mut jit, 400);
+        assert_eq!(cpu.pc, 0x1_0000, "{backend:?}: not at the loop head");
+        // Behind the JIT's back: no write is noted, so the code page stays clean and the region stays.
+        host.bus.mem[0x1_0018..0x1_001C].copy_from_slice(&0x1111_2222u32.to_le_bytes());
+        cpu.r[1] = 0;
+        cpu.r[2] = 0;
+        // A pass of the loop in compiled code only: `run_jit` would interpret a tail shorter than the
+        // region's head, which reads the pool from memory.
+        let id = jit.lookup(&mut host.bus, cpu.pc, Key::of_cpu(&cpu)).expect("compiled loop");
+        assert!(jit.entries[id.0 as usize].as_ref().expect("live entry").region, "{backend:?}: no region");
+        let chain = Chain { cycle_limit: u64::MAX, step_limit: 8 };
+        let out = jit.run(id, &mut cpu, &mut host, Start { cycles: 0, steps: 0 }, chain);
+        assert!(out.steps >= 4, "{backend:?}: the region ran {} steps, not a pass of the loop", out.steps);
+        assert_eq!((cpu.r[1], cpu.r[2]), (0x8765_4321, 0xFFFF_8765), "{backend:?}: the pool loads were not folded");
     }
 }
 

@@ -787,9 +787,11 @@ mod tests {
     }
 
     /// Guest addresses for the memory-access tests: hits in a clean chunk and its P1/P2/P3 aliases,
-    /// in a clean page of a chunk with code, and misses outside the RAM bank, misaligned, in P4,
-    /// and (stores only) in the code page itself.
-    const ADDRS: [u32; 10] = [
+    /// in a clean page of a chunk with code and its aliases, and misses outside the RAM bank,
+    /// misaligned (in a clean chunk, and in a clean page of a chunk with code, where a store passes
+    /// the page check and only the alignment re-check catches it), in P4, and (stores only) in the
+    /// code page itself, directly and through an alias.
+    const ADDRS: [u32; 16] = [
         DATA,
         DATA + 6,
         DATA | 0x8000_0000,
@@ -799,7 +801,13 @@ mod tests {
         DATA + 2,
         0xE000_0100,
         CODE_PAGE + 0x1000 + 0x40,
+        (CODE_PAGE + 0x1000 + 0x40) | 0x8000_0000,
+        CODE_PAGE + 0x1000 + 0x41,
+        CODE_PAGE + 0x1000 + 0x42,
+        (CODE_PAGE + 0x1000 + 0x43) | 0xC000_0000,
+        (CODE_PAGE + 0x1000 + 0x42) | 0xA000_0000,
         CODE_PAGE + 0x40,
+        (CODE_PAGE + 0x40) | 0xA000_0000,
     ];
 
     /// Address operand shapes: pinned and (on x86-64) memory guest registers, every scratch register
