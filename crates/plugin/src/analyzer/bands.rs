@@ -112,6 +112,11 @@ impl Bands {
         self.frames = 0.0;
     }
 
+    /// Whether any frame was processed since the last take.
+    pub(crate) fn processed(&self) -> bool {
+        self.frames > 0.0
+    }
+
     /// The RMS level of each band in dB since the last call. A band with no frames since then, or
     /// one that is inactive at this rate, reads the floor.
     pub(crate) fn take_levels_db(&mut self) -> [f32; BANDS] {
@@ -199,7 +204,9 @@ mod tests {
 
     #[test]
     fn bands_above_nyquist_read_the_floor() {
-        let levels = steady(44_100.0, 1000.0, 1.0);
+        let levels = steady(44_100.0, 15_000.0, 1.0);
+        let lit = band_at(&levels, 16_000.0);
+        assert!(lit > -30.0, "the 16 kHz band reads {lit} dB for a 15 kHz tone at 44.1 kHz");
         assert_eq!(band_at(&levels, 20_000.0), -120.0, "the 20 kHz band at 44.1 kHz");
     }
 }

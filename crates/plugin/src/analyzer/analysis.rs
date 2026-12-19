@@ -183,6 +183,8 @@ pub(crate) struct Analyzer {
     bands: [Band; POINTS],
     /// The 1/3-octave filters, run on every frame of the chosen input that enters the history.
     filters: Bands,
+    /// The bars' target in dB: the last band levels measured, kept across advances that process nothing.
+    band_target: [f32; BANDS],
     /// The chosen input, oldest first, the length of the history.
     picked: Vec<f32>,
     lowpass: Vec<f32>,
@@ -214,6 +216,7 @@ impl Analyzer {
             power: Vec::new(),
             bands: [Band::Interp { k: 0, frac: 0.0 }; POINTS],
             filters: Bands::new(0.0),
+            band_target: [DB_BOT; BANDS],
             picked: Vec::new(),
             lowpass: Vec::new(),
             wave: Vec::new(),
@@ -342,6 +345,7 @@ impl Analyzer {
         self.power = vec![0.0; fft_size / 2 + 1];
         self.bands = bands_for(fft_size, rate);
         self.filters = Bands::new(rate);
+        self.band_target = [DB_BOT; BANDS];
         self.history = vec![[0.0; 2]; len];
         self.picked = vec![0.0; len];
         self.lowpass = vec![0.0; len];
@@ -452,15 +456,20 @@ impl Analyzer {
         self.view.marker = marker.filter(|_| strongest > MARKER_FLOOR_DB);
     }
 
-    /// Moves the bars toward the band levels since the last advance, with the spectrum's rise, fall
-    /// and hold. A band with no new frames reads the floor and eases down as well.
+    /// Moves the bars toward their target with the spectrum's rise, fall and hold. The target is the
+    /// band levels of the last advance that processed frames; an advance that processed none keeps
+    /// it, so a gap between blocks does not drop the bars. Stall silence is processed, so the bars
+    /// still fall once audio stops.
     fn update_bands(&mut self, dt: f32) {
+        let processed = self.filters.processed();
         let levels = self.filters.take_levels_db();
+        if processed {
+            self.band_target = levels.map(|level| level.clamp(DB_BOT, DB_TOP));
+        }
         let rise = ease(SPECTRUM_RISE, dt);
         let fall = ease(SPECTRUM_FALL, dt);
         let hold_step = HOLD_FALL_DB * dt * FRAMES_PER_SECOND;
-        for (i, &level) in levels.iter().enumerate() {
-            let target = level.clamp(DB_BOT, DB_TOP);
+        for (i, &target) in self.band_target.iter().enumerate() {
             let value = self.view.bands[i];
             let coef = if target > value { rise } else { fall };
             let bar = approach(value, target, coef);
@@ -750,7 +759,7 @@ mod tests {
         play(a, rate, &mut from, seconds, sample);
     }
 
-    fn assert_all_at_floor(curve: &[f32; POINTS]) {
+    fn assert_all_at_floor(curve: &[f32]) {
         for (i, &db) in curve.iter().enumerate() {
             assert!((db - DB_BOT).abs() < 1e-3, "point {i} is {db} dB, not the floor");
         }
@@ -809,6 +818,7 @@ mod tests {
             a.advance(1.0 / 60.0);
         }
         assert_all_at_floor(&a.view().curve);
+        assert_all_at_floor(&a.view().bands);
     }
 
     #[test]
@@ -908,6 +918,59 @@ mod tests {
         let expected = DB_BOT + 0.65 * (steady_db - DB_BOT);
         let bar = a.view().bands[index];
         assert!((bar - expected).abs() < 1.0, "the 1 kHz bar is {bar} dB after one frame, expected {expected} dB");
+    }
+
+    /// The 1 kHz bar's index among the bars.
+    fn kilohertz_bar() -> usize {
+        CENTRES.iter().position(|&hz| (hz - 1000.0).abs() < 0.01).expect("a 1 kHz band")
+    }
+
+    /// A half-scale sine's 1 kHz band reads -9.03 dB, under the bars' -6 dB ceiling. A full-scale
+    /// one would read -3.01 dB and clamp to -6.
+    #[test]
+    fn empty_reads_do_not_saw_the_bars() {
+        const BLOCK: usize = 2048;
+        let mut a = Analyzer::new();
+        let mut from = 0;
+        let bar = kilohertz_bar();
+        for cycle in 0..200 {
+            let frames: Vec<[f32; 2]> = (from..from + BLOCK)
+                .map(|i| {
+                    let s = 0.5 * (TAU * 1000.0 * count_f32(i) / 48_000.0).sin();
+                    [s, s]
+                })
+                .collect();
+            from += BLOCK;
+            a.feed(&frames, tap::Read::Fresh { rate: 48_000.0 });
+            a.advance(1.0 / 60.0);
+            // Two or three advances with no frames, short of the stall, between feeds.
+            for _ in 0..(2 + cycle % 2) {
+                a.advance(1.0 / 60.0);
+                if cycle >= 30 {
+                    let level = a.view().bands[bar];
+                    assert!((level - -9.03).abs() < 1.0, "cycle {cycle}: the 1 kHz bar reads {level} dB between feeds");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn changing_the_input_clears_the_filters() {
+        let mut a = Analyzer::new();
+        a.set_input(Input::Left);
+        let mut from = 0;
+        let bar = CENTRES.iter().position(|&hz| (hz - 25.0).abs() < 0.01).expect("a 25 Hz band");
+        play(&mut a, 48_000.0, &mut from, 2.0, |t| [0.5 * (TAU * 25.0 * t).sin(), 0.0]);
+        let before = a.view().bands[bar];
+        a.set_input(Input::Right);
+        // One 1/60 s block of the same audio: the left tone carries on, the right channel is silent.
+        let block: Vec<[f32; 2]> = (from..from + 800)
+            .map(|i| [0.5 * (TAU * 25.0 * count_f32(i) / 48_000.0).sin(), 0.0])
+            .collect();
+        a.feed(&block, tap::Read::Fresh { rate: 48_000.0 });
+        a.advance(1.0 / 60.0);
+        let after = a.view().bands[bar];
+        assert!(after <= before - 10.0, "the 25 Hz bar fell from {before} to {after} dB after the switch to silent R");
     }
 
     #[test]
