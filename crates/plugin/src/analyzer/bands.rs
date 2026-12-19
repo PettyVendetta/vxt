@@ -25,8 +25,17 @@ const EDGE_SHARE: f64 = 0.45;
 /// Ratio between a band's centre and its upper edge: half a third-octave step is 2^(1/6).
 const UPPER_EDGE: f64 = 1.122_462_048_309_373;
 
-/// One band: its coefficients, two cascaded direct-form-II-transposed stages and the energy since
-/// the last take.
+/// The shortest window a band's power is averaged over, in seconds.
+const MIN_WINDOW_S: f64 = 0.1;
+/// Periods of a band's centre frequency its power is averaged over: a low band's power is steady
+/// over two of its cycles at least, so a 20 Hz tone does not swing the bar with the 15 ms advance.
+const WINDOW_PERIODS: f64 = 2.0;
+/// Filter registers and powers below this are set to zero on each take. Decay toward silence would
+/// otherwise run into subnormal values, which are slow on x86.
+const FLUSH_BELOW: f64 = 1e-20;
+
+/// One band: its coefficients, two cascaded direct-form-II-transposed stages and the mean power of
+/// its output.
 #[derive(Clone, Copy)]
 struct Filter {
     /// Whether the band lies below the rate's usable range.
@@ -37,12 +46,22 @@ struct Filter {
     a2: f64,
     /// Per stage, the two state registers.
     state: [[f64; 2]; STAGES],
-    /// Sum of the squared outputs since the last take.
-    energy: f64,
+    /// Mean of the squared output, a one-pole with the band's window as its time constant.
+    power: f64,
+    /// The share of the squared output the mean takes in each sample.
+    gain: f64,
 }
 
 impl Filter {
-    const INERT: Self = Self { active: false, b0: 0.0, a1: 0.0, a2: 0.0, state: [[0.0; 2]; STAGES], energy: 0.0 };
+    const INERT: Self = Self {
+        active: false,
+        b0: 0.0,
+        a1: 0.0,
+        a2: 0.0,
+        state: [[0.0; 2]; STAGES],
+        power: 0.0,
+        gain: 0.0,
+    };
 
     /// A constant 0 dB peak-gain band-pass at `centre` Hz (RBJ cookbook). Alpha comes from the
     /// bandwidth in octaves, not a fixed Q: the bilinear transform warps frequency, so a fixed Q
@@ -54,11 +73,13 @@ impl Filter {
         let sin = w0.sin();
         let alpha = sin * (LN_2 / 2.0 * BANDWIDTH_OCTAVES * w0 / sin).sinh();
         let a0 = 1.0 + alpha;
+        let window = (WINDOW_PERIODS / centre).max(MIN_WINDOW_S);
         Self {
             active: true,
             b0: alpha / a0,
             a1: -2.0 * w0.cos() / a0,
             a2: (1.0 - alpha) / a0,
+            gain: 1.0 - (-1.0 / (window * rate)).exp(),
             ..Self::INERT
         }
     }
@@ -103,17 +124,22 @@ impl Bands {
         self.frames += 1.0;
         for filter in self.filters.iter_mut().filter(|filter| filter.active) {
             let y = filter.run(x);
-            filter.energy += y * y;
+            filter.power += filter.gain * (y * y - filter.power);
         }
     }
 
-    /// Clears the filter state and the energy, as on a change of input.
+    /// Clears the filter state and the power, as on a change of input.
     pub(crate) fn reset(&mut self) {
         for filter in &mut self.filters {
             filter.state = [[0.0; 2]; STAGES];
-            filter.energy = 0.0;
+            filter.power = 0.0;
         }
         self.frames = 0.0;
+    }
+
+    /// Whether band `index` runs at this rate. A band above the rate's usable range does not.
+    pub(crate) fn is_active(&self, index: usize) -> bool {
+        self.filters[index].active
     }
 
     /// Whether any frame was processed since the last take.
@@ -121,22 +147,33 @@ impl Bands {
         self.frames > 0.0
     }
 
-    /// The RMS level of each band in dB since the last call. A band with no frames since then, or
-    /// one that is inactive at this rate, reads the floor.
+    /// The RMS level of each band in dB, over its window, at this call. A band with no frames since
+    /// the last call, or one that is inactive at this rate, reads the floor. Takes flush the tiny
+    /// values of silence to zero.
     pub(crate) fn take_levels_db(&mut self) -> [f32; BANDS] {
         let frames = self.frames;
         let mut levels = [FLOOR_DB; BANDS];
         for (level, filter) in levels.iter_mut().zip(&mut self.filters) {
+            flush(&mut filter.power);
+            for [z1, z2] in &mut filter.state {
+                flush(z1);
+                flush(z2);
+            }
             if filter.active && frames > 0.0 {
-                let power = filter.energy / frames;
                 #[allow(clippy::cast_possible_truncation, reason = "the level is within the f32 range, at most 0 dB")]
-                let db = (10.0 * (power + 1e-12).log10()).max(f64::from(FLOOR_DB)) as f32;
+                let db = (10.0 * (filter.power + 1e-12).log10()).max(f64::from(FLOOR_DB)) as f32;
                 *level = db;
             }
-            filter.energy = 0.0;
         }
         self.frames = 0.0;
         levels
+    }
+}
+
+/// Sets a value below [`FLUSH_BELOW`] in magnitude to zero.
+fn flush(value: &mut f64) {
+    if value.abs() < FLUSH_BELOW {
+        *value = 0.0;
     }
 }
 
@@ -220,6 +257,63 @@ mod tests {
             (f64::from(level) - expected).abs() < 3.0,
             "the 16 kHz band reads {level} dB for a 15 kHz tone at 44.1 kHz, expected {expected} dB"
         );
+    }
+
+    /// After a tone and ten seconds of digital silence, taken every 1/60 s, no filter register is
+    /// subnormal and every one has decayed to exactly zero.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "block sizes are small whole numbers")]
+    #[test]
+    fn silence_flushes_the_filter_state() {
+        for rate in [48_000.0_f32, 192_000.0] {
+            let mut bands = Bands::new(rate);
+            let mut from = 0;
+            run_tone(&mut bands, f64::from(rate), 25.0, 1.0, &mut from, 1.0);
+            bands.take_levels_db();
+            let per_block = (rate / 60.0).round() as usize;
+            for _ in 0..600 {
+                for _ in 0..per_block {
+                    bands.process(0.0);
+                }
+                bands.take_levels_db();
+            }
+            for (index, filter) in bands.filters.iter().enumerate().filter(|(_, filter)| filter.active) {
+                for [z1, z2] in filter.state {
+                    for x in [z1, z2] {
+                        assert!(x.is_normal() || x == 0.0, "band {index} at {rate} Hz holds a subnormal {x}");
+                        assert_eq!(x, 0.0, "band {index} at {rate} Hz still holds {x} after ten seconds of silence");
+                    }
+                }
+                assert_eq!(filter.power, 0.0, "band {index} at {rate} Hz still averages {} after ten seconds of silence", filter.power);
+            }
+        }
+    }
+
+    /// A 20 Hz tone at half scale holds its bar steady once the window has filled: every advance of
+    /// 15 ms, from two seconds on, reads -9.03 dB within half a decibel.
+    #[allow(clippy::cast_precision_loss, reason = "frame indices stay far below 2^24")]
+    #[test]
+    fn low_bands_hold_steady() {
+        let rate = 48_000.0_f32;
+        let mut a = crate::analyzer::analysis::Analyzer::new();
+        let mut from = 0;
+        let per_step = 720;
+        for step in 0..200 {
+            let frames: Vec<[f32; 2]> = (from..from + per_step)
+                .map(|i| {
+                    let s = 0.5 * (std::f32::consts::TAU * 20.0 * i as f32 / rate).sin();
+                    [s, s]
+                })
+                .collect();
+            from += per_step;
+            for block in frames.chunks(512) {
+                a.feed(block, crate::analyzer::tap::Read::Fresh { rate });
+            }
+            a.advance(0.015);
+            if step >= 133 {
+                let bar = a.view().bands[0];
+                assert!((bar - -9.03).abs() < 0.5, "step {step}: the 20 Hz bar reads {bar} dB");
+            }
+        }
     }
 
     #[test]
