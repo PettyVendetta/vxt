@@ -27,6 +27,7 @@ mod page_patches;
 mod picker;
 mod random;
 mod random_run;
+pub(crate) mod typed;
 
 use std::time::{Duration, Instant};
 
