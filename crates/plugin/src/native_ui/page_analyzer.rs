@@ -314,9 +314,9 @@ fn option(
     let color = if on {
         theme::INK
     } else if resp.hovered() {
-        theme::INK_SEC
+        theme::INK
     } else {
-        theme::INK_MUTED
+        theme::INK_SEC
     };
     let painter = ui.painter();
     let width = kit::spaced_label(
@@ -426,7 +426,7 @@ fn fft_curve(painter: &Painter, area: Rect, view: &View) {
         painter,
         &curve,
         area.bottom(),
-        theme::with_alpha(theme::INK, 26),
+        theme::INK.gamma_multiply(26.0 / 255.0),
     );
     painter.line(hold, Stroke::new(1.0_f32, theme::INK_MUTED));
     painter.line(curve, Stroke::new(2.0_f32, theme::INK));
