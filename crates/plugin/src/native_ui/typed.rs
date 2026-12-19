@@ -129,6 +129,10 @@ pub(crate) fn plain_clicked(ui: &egui::Ui, resp: &egui::Response) -> bool {
 /// the two a double-click, which types the value instead of opening the list.
 const LIST_DELAY: f64 = 0.3;
 
+/// How late a pending list may still open. Past this the pending open is dropped, not opened: a page
+/// switch, a SETUP lock or missed frames must not open a list long after the click.
+const LIST_EXPIRY: f64 = LIST_DELAY + 0.2;
+
 /// The egui temp memory slot of the list name whose list is pending: its id and when its click came.
 const LIST_PENDING: &str = "list-pending";
 
@@ -164,7 +168,8 @@ pub(crate) fn name_entry(
 /// Whether the list of the list name `resp` opens on this frame. A list picker covers the whole body,
 /// so a list opened on the first click would take the second. A plain click therefore only schedules
 /// the list for [`LIST_DELAY`] later, and asks for the frame. A double-click cancels the schedule, and
-/// Alt-click never schedules it. A due list does not open while the name's field `key` is open.
+/// Alt-click never schedules it. A due list does not open while the name's field `key` is open, and a
+/// pending open more than [`LIST_EXPIRY`] late is dropped.
 fn list_opens(ui: &egui::Ui, resp: &egui::Response, key: egui::Id) -> bool {
     let slot = egui::Id::new(LIST_PENDING);
     let now = ui.input(|i| i.time);
@@ -190,7 +195,7 @@ fn list_opens(ui: &egui::Ui, resp: &egui::Response, key: egui::Id) -> bool {
         return false;
     }
     ui.memory_mut(|m| m.data.insert_temp(slot, None::<(egui::Id, f64)>));
-    !is_open(ui.ctx(), key)
+    waited < LIST_EXPIRY && !is_open(ui.ctx(), key)
 }
 
 /// Draws the shared field over `at` while it is open for `key`, and returns the value Enter read.

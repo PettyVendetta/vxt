@@ -586,22 +586,15 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
     // Name row: the wave, big, with chevrons (analog and PCM) and scroll. PCM's name also opens the
     // picker. The name and the caption's number take a typed value (not EXT IN).
     let name_r = Rect::from_min_max(Pos2::new(left + NAME_X, top + 34.0), Pos2::new(right, top + 66.0));
-    let (name, number, caption) = match o.osc_type {
+    let (name, number) = match o.osc_type {
         0 => {
             let idx = usize::from(o.ana_wave);
-            (
-                ANALOG_WAVES.get(idx).copied().unwrap_or("SAW").to_owned(),
-                format!("WAVE {:02}", idx + 1),
-                format!("WAVE {:02} OF {}", idx + 1, ANALOG_WAVES.len()),
-            )
+            (ANALOG_WAVES.get(idx).copied().unwrap_or("SAW").to_owned(), format!("WAVE {:02}", idx + 1))
         }
-        1 => (
-            pcm_name(o.wave_num, catalog),
-            format!("WAVE {:03}", o.wave_num),
-            format!("WAVE {:03}  •  CLICK TO CHOOSE", o.wave_num),
-        ),
-        _ => ("EXTERNAL INPUT".to_owned(), String::new(), "LIVE DAW STEREO AUDIO".to_owned()),
+        1 => (pcm_name(o.wave_num, catalog), format!("WAVE {:03}", o.wave_num)),
+        _ => ("EXTERNAL INPUT".to_owned(), String::new()),
     };
+    let caption = wave_caption(o.osc_type, o.ana_wave, o.wave_num);
     let pickable = o.osc_type == 1;
     let mut step = 0;
     if o.osc_type != 2 {
@@ -877,6 +870,16 @@ fn mod_ring(ui: &mut egui::Ui, state: &mut NativeUiState, actions: &mut Vec<Nati
 // Waveforms
 // ============================================================================
 
+/// The caption under an oscillator's name: the wave's number, and the gestures that act on it. EXT IN
+/// has no wave.
+fn wave_caption(osc_type: u8, ana_wave: u8, wave_num: u16) -> String {
+    match osc_type {
+        0 => format!("WAVE {:02} OF {}  •  DOUBLE-CLICK TO TYPE", usize::from(ana_wave) + 1, ANALOG_WAVES.len()),
+        1 => format!("WAVE {wave_num:03}  •  CLICK TO CHOOSE · DOUBLE-CLICK TO TYPE"),
+        _ => "LIVE DAW STEREO AUDIO".to_owned(),
+    }
+}
+
 fn pcm_name(wave_num: u16, catalog: Option<&SynthCatalog>) -> String {
     if wave_num == 0 {
         return "OFF".to_owned();
@@ -1020,6 +1023,28 @@ mod tests {
         st.local.zones[0].osc1.osc_type = 0;
         st.local.zones[0].osc2.osc_type = 1;
         st
+    }
+
+    /// The caption says what a click and a double-click do: the PCM list, and typing the wave.
+    #[test]
+    fn the_wave_captions_say_double_click_types() {
+        assert_eq!(wave_caption(0, 0, 0), format!("WAVE 01 OF {}  •  DOUBLE-CLICK TO TYPE", ANALOG_WAVES.len()));
+        assert_eq!(wave_caption(1, 0, 117), "WAVE 117  •  CLICK TO CHOOSE · DOUBLE-CLICK TO TYPE");
+    }
+
+    /// The longest PCM caption, with its hints, fits the name row beside the chevrons' margin.
+    #[test]
+    fn the_pcm_caption_with_its_hints_fits_the_name_row() {
+        use crate::native_ui::typed::harness::Screen;
+        use nih_plug_egui::egui::{Align2, Modifiers, Pos2};
+        let caption = wave_caption(1, 0, 511);
+        let mut s = Screen::new();
+        let mut width = 0.0;
+        s.frame(vec![], Modifiers::NONE, |ui| {
+            width = kit::spaced_label(ui.painter(), Pos2::ZERO, Align2::LEFT_CENTER, &caption, 7.5, 1.2, theme::INK);
+        });
+        let room = 592.0 - NAME_X;
+        assert!(width <= room, "{caption:?} is {width} pt, the row has {room} pt");
     }
 
     /// The OSC parameters send the same `SysEx` as the old `draw_osc` edits (same address, encoding).

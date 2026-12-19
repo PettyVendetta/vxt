@@ -1913,6 +1913,22 @@ pub(crate) mod tests {
         assert_eq!(st.picker, Some(ActivePicker::PcmWave { osc2: false }), "the list opens after 0.3 s");
     }
 
+    /// A list click left pending when the page is switched away does not open the list when the page
+    /// comes back, however late that is: the pending open expires.
+    #[test]
+    fn a_list_click_left_behind_by_a_page_switch_opens_no_list() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let (osc, matrix): (PageDraw, PageDraw) = (page_osc::draw, page_matrix::draw);
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, osc, vec![], Modifiers::NONE);
+        let at = centre(&s, root.with(("osc_name", false)));
+        page_frame(&mut s, &mut st, &catalog, osc, click(at, Modifiers::NONE), Modifiers::NONE);
+        wait(&mut s, &mut st, &catalog, matrix, 12);
+        wait(&mut s, &mut st, &catalog, osc, 1);
+        assert_eq!(st.picker, None, "the stale click opens no list on the page's return");
+    }
+
     #[test]
     fn alt_click_on_the_pcm_wave_name_opens_no_list() {
         let (mut st, catalog) = sample_state();
