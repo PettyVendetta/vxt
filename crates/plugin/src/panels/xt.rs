@@ -160,8 +160,8 @@ fn encoders_and_dial(ui: &mut egui::Ui, state: &mut State, origin: Pos2) {
     );
 }
 
-/// The INPUT and VOLUME level knobs: a drag, wheel or double-click sets the level, and the pointer
-/// shows it.
+/// The INPUT and VOLUME level knobs: a drag or wheel sets the level, Alt-click returns it to 0 dB, and
+/// the pointer shows it.
 fn level_knobs(ui: &mut egui::Ui, state: &mut State, origin: Pos2) {
     let knobs = [
         (Gain::Input, geo::INPUT_KNOB, "knob_input", "INPUT"),

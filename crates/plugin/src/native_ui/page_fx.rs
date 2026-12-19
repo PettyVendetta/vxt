@@ -21,6 +21,7 @@ use vxt_engine::synth_state::{
 use super::kit::{self, RingSize, RingSpec};
 use super::page_amp;
 use super::theme::{self, font_ui_bold};
+use super::typed;
 use super::{ActivePicker, NativeAction, NativeUiState};
 
 /// The three effects of the rack.
@@ -131,14 +132,17 @@ struct Column {
     type_idx: usize,
     level: i32,
     level_default: i32,
-    /// `(label, field, value, default)` of each send ring.
+    /// `(label, field, value, default)` of each send ring; the default is the loaded patch's.
     sends: Vec<(&'static str, Field, i32, i32)>,
-    /// `(label, value)` of each type parameter ring (parameter `i` is `Field::Param(i)`).
-    params: Vec<(&'static str, i32)>,
+    /// `(label, value, default)` of each type parameter ring (parameter `i` is `Field::Param(i)`).
+    params: Vec<(&'static str, i32, i32)>,
 }
 
+/// The column of `fx`: its values from the local copy, and each one's Alt-click default from the
+/// loaded patch.
 fn column(state: &NativeUiState, fx: Fx) -> Column {
     let s = &state.local;
+    let r = state.stored();
     match fx {
         Fx::Mfx => Column {
             caption: "MFX",
@@ -146,12 +150,12 @@ fn column(state: &NativeUiState, fx: Fx) -> Column {
             on: s.mfx_sw,
             type_idx: usize::from(s.mfx_type),
             level: i32::from(s.mfx_level),
-            level_default: 127,
+            level_default: i32::from(r.mfx_level),
             sends: vec![
-                ("CHO SEND", Field::ChoSend, i32::from(s.mfx_cho_send), 0),
-                ("REV SEND", Field::RevSend, i32::from(s.mfx_rev_send), 0),
+                ("CHO SEND", Field::ChoSend, i32::from(s.mfx_cho_send), i32::from(r.mfx_cho_send)),
+                ("REV SEND", Field::RevSend, i32::from(s.mfx_rev_send), i32::from(r.mfx_rev_send)),
             ],
-            params: (0..6).map(|i| (PARAM_LABELS[i], i32::from(s.mfx_params[i]))).collect(),
+            params: (0..6).map(|i| (PARAM_LABELS[i], i32::from(s.mfx_params[i]), param_default(s.mfx_type == r.mfx_type, r.mfx_params[i]))).collect(),
         },
         Fx::Chorus => Column {
             caption: "CHORUS",
@@ -159,9 +163,9 @@ fn column(state: &NativeUiState, fx: Fx) -> Column {
             on: s.cho_sw,
             type_idx: usize::from(s.cho_type),
             level: i32::from(s.cho_level),
-            level_default: 64,
-            sends: vec![("REV SEND", Field::RevSend, i32::from(s.cho_rev_send), 0)],
-            params: (0..4).map(|i| (PARAM_LABELS[i], i32::from(s.cho_params[i]))).collect(),
+            level_default: i32::from(r.cho_level),
+            sends: vec![("REV SEND", Field::RevSend, i32::from(s.cho_rev_send), i32::from(r.cho_rev_send))],
+            params: (0..4).map(|i| (PARAM_LABELS[i], i32::from(s.cho_params[i]), param_default(s.cho_type == r.cho_type, r.cho_params[i]))).collect(),
         },
         Fx::Reverb => Column {
             caption: "REVERB",
@@ -169,11 +173,22 @@ fn column(state: &NativeUiState, fx: Fx) -> Column {
             on: s.rev_sw,
             type_idx: usize::from(s.rev_type),
             level: i32::from(s.rev_level),
-            level_default: 64,
+            level_default: i32::from(r.rev_level),
             sends: Vec::new(),
-            params: REVERB_PARAM_LABELS.iter().enumerate().map(|(i, &l)| (l, i32::from(s.rev_params[i]))).collect(),
+            params: REVERB_PARAM_LABELS
+                .iter()
+                .enumerate()
+                .map(|(i, &l)| (l, i32::from(s.rev_params[i]), param_default(s.rev_type == r.rev_type, r.rev_params[i])))
+                .collect(),
         },
     }
+}
+
+/// The Alt-click default of a type parameter: the loaded patch's value while the effect still has its
+/// loaded type (`same_type`), else 64, the default every such ring had before the typed values. The
+/// loaded value of another type's parameter is not a default for this one.
+fn param_default(same_type: bool, loaded: i16) -> i32 {
+    if same_type { i32::from(loaded) } else { 64 }
 }
 
 const PARAM_LABELS: [&str; 6] = ["PARAM 1", "PARAM 2", "PARAM 3", "PARAM 4", "PARAM 5", "PARAM 6"];
@@ -240,20 +255,26 @@ fn draw_column(ui: &mut egui::Ui, x: f32, w: f32, top: f32, fx: Fx, state: &mut 
             apply(state, actions, fx, Field::Type, next as i32);
         }
     }
+    // The name takes a typed type name for all three effects; the MFX name's list opens too.
     let name_rect = Rect::from_min_max(Pos2::new(x + 20.0, name_y - 14.0), Pos2::new(x + w - 20.0, name_y + 14.0));
     let name_resp = ui.interact(name_rect, ui.id().with(("fx_name", tag)), Sense::click());
     let name = col.names.get(idx).copied().unwrap_or("Off");
-    let (shown, size) = kit::fit_name(ui.painter(), name, w - 40.0, 20.0, 18.0);
-    let name_color = if name_resp.hovered() { theme::INK_SEC } else { theme::INK };
-    ui.painter().text(
-        Pos2::new(x + w * 0.5, name_y),
-        Align2::CENTER_CENTER,
-        &shown,
-        font_ui_bold(ui.painter(), size),
-        name_color,
-    );
-    if fx == Fx::Mfx && name_resp.clicked() {
+    let painter = ui.painter().clone();
+    let (shown, size) = kit::fit_name(&painter, name, w - 40.0, 20.0, 18.0);
+    let at = kit::numeral_rect(&painter, Pos2::new(x + w * 0.5, name_y), Align2::CENTER_CENTER, &shown, size);
+    let names = col.names;
+    let label = |v: i32| names.get(v as usize).copied().unwrap_or("").to_owned();
+    let read = |t: &str| typed::read(t, 0, names.len() as i32 - 1, &label);
+    let entry = typed::name_entry(ui, &name_resp, at, name, &read, fx == Fx::Mfx);
+    if let Some(v) = entry.value {
+        apply(state, actions, fx, Field::Type, v);
+    }
+    if entry.list_opens {
         state.open_picker(ActivePicker::MfxType);
+    }
+    let name_color = if name_resp.hovered() { theme::INK_SEC } else { theme::INK };
+    if !entry.editing {
+        painter.text(Pos2::new(x + w * 0.5, name_y), Align2::CENTER_CENTER, &shown, font_ui_bold(&painter, size), name_color);
     }
 
     // Level: big numeral, thin bar underneath
@@ -279,7 +300,7 @@ fn draw_column(ui: &mut egui::Ui, x: f32, w: f32, top: f32, fx: Fx, state: &mut 
         let slot = Rect::from_min_size(Pos2::new(x + slot_w * i as f32, top + SENDS_RING_Y), Vec2::new(slot_w, RingSize::Small.slot_height()));
         match col.sends.get(i) {
             Some(&(label, field, value, default)) => {
-                let spec = RingSpec { label, value, min: 0, max: 127, default, signed: false };
+                let spec = RingSpec { label, value, min: 0, max: 127, default, signed: false, entry_at: None };
                 if let Some(v) = kit::value_ring(ui, &format!("fx_{tag}_send{i}"), slot, RingSize::Small, &spec) {
                     apply(state, actions, fx, field, v);
                 }
@@ -290,13 +311,13 @@ fn draw_column(ui: &mut egui::Ui, x: f32, w: f32, top: f32, fx: Fx, state: &mut 
 
     // Type parameters: small rings, three to a row, two rows
     let _ = kit::spaced_label(ui.painter(), Pos2::new(x, top + PARAMS_Y), Align2::LEFT_CENTER, "PARAMS", 7.5, 1.2, theme::INK_SEC);
-    for (i, &(label, value)) in col.params.iter().enumerate() {
+    for (i, &(label, value, default)) in col.params.iter().enumerate() {
         let (c, r) = (i % 3, i / 3);
         let slot = Rect::from_min_size(
             Pos2::new(x + slot_w * c as f32, top + PARAMS_ROW_Y + PARAM_ROW_H * r as f32),
             Vec2::new(slot_w, RingSize::Small.slot_height()),
         );
-        let spec = RingSpec { label, value, min: 0, max: 127, default: 64, signed: false };
+        let spec = RingSpec { label, value, min: 0, max: 127, default, signed: false, entry_at: None };
         if let Some(v) = kit::value_ring(ui, &format!("fx_{tag}_p{i}"), slot, RingSize::Small, &spec) {
             apply(state, actions, fx, Field::Param(i), v);
         }
@@ -333,5 +354,35 @@ mod tests {
     fn reverb_has_no_sends() {
         let mut st = NativeUiState::default();
         assert!(write_fx(&mut st, Fx::Reverb, Field::RevSend, 10).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod default_tests {
+    use super::*;
+
+    /// After an effect's type changed, its parameter rings reset to 64 rather than to the loaded value
+    /// of the old type's parameter; the loaded type's own rings still reset to the loaded value.
+    #[test]
+    fn a_type_parameter_after_a_type_change_resets_to_64() {
+        let mut st = NativeUiState::default();
+        let loaded = vxt_engine::synth_state::SynthState {
+            mfx_type: 2,
+            mfx_params: [90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            cho_type: 1,
+            cho_params: [30, 0, 0, 0, 0, 0, 0, 0],
+            rev_type: 3,
+            rev_params: [15, 0, 0, 0, 0, 0, 0, 0],
+            ..vxt_engine::synth_state::SynthState::default()
+        };
+        st.sync_from_engine(Some(loaded), false);
+        st.local.mfx_type = 5;
+        st.local.cho_type = 4;
+        st.local.rev_type = 6;
+        assert_eq!(column(&st, Fx::Mfx).params[0].2, 64);
+        assert_eq!(column(&st, Fx::Chorus).params[0].2, 64);
+        assert_eq!(column(&st, Fx::Reverb).params[0].2, 64);
+        st.local.mfx_type = 2;
+        assert_eq!(column(&st, Fx::Mfx).params[0].2, 90);
     }
 }

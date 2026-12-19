@@ -127,6 +127,7 @@ impl CardUiState {
             return;
         }
         let Some(model) = self.model else { return };
+        self.following = false;
         let target = roll(model, &self.local, self.random.amount, &mut Rng::new(seed));
         if target == self.local {
             return;
@@ -145,6 +146,7 @@ impl CardUiState {
             return;
         }
         let Some(model) = self.model else { return };
+        self.following = false;
         let Some(target) = self.random.undo.clone() else { return };
         if target == self.local {
             return;

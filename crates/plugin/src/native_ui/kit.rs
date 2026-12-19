@@ -3,7 +3,8 @@
 //!
 //! Colours come from `theme` only. Drag and scroll conventions: a drag maps the
 //! value linearly over about 130 px (520 px with Shift), a scroll step moves by one, a double-click
-//! resets to the caller's default, and a changed value is reported as `Some(new_value)`.
+//! opens a field to type the value, Alt-click resets to the caller's default, and a changed value is
+//! reported as `Some(new_value)`.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -22,6 +23,7 @@ use vxt_engine::synth_state::EnvState;
 
 use super::random::AMOUNT_DEFAULT;
 use super::theme::{self, font_mono, font_ui_bold};
+use super::typed;
 
 /// Ring arc start (bottom-left, 135°) and sweep (270°), in screen coordinates (+Y down).
 const RING_START: f32 = 0.75 * PI;
@@ -76,6 +78,8 @@ pub struct RingSpec<'a> {
     pub default: i32,
     /// Prefix positive values with `+` (bipolar parameters).
     pub signed: bool,
+    /// The rect the typed-value field centres on; `None` centres it on the ring.
+    pub entry_at: Option<Rect>,
 }
 
 /// A 1 px circle with a white dot riding the ring at the value's angle (-135°…+135°), the value in
@@ -83,7 +87,7 @@ pub struct RingSpec<'a> {
 /// from the start angle to the dot turn orange.
 ///
 /// `rect` is the slot: the ring sits centred at its top, the label under it. Returns `Some(new)`
-/// when the user drags, scrolls or resets the value.
+/// when the user drags, scrolls, types or resets the value. Double-click to type, Alt-click to reset.
 pub fn value_ring(ui: &mut egui::Ui, id_salt: &str, rect: Rect, size: RingSize, spec: &RingSpec<'_>) -> Option<i32> {
     let signed = spec.signed;
     value_ring_with(ui, id_salt, rect, size, spec, &|v| if signed && v > 0 { format!("+{v}") } else { v.to_string() })
@@ -104,16 +108,17 @@ pub fn value_ring_with(
     let circle = Rect::from_center_size(center, Vec2::splat(dia));
     let id = ui.id().with(("kit_ring", id_salt));
     let response = ui.interact(circle, id, Sense::click_and_drag());
+    let key = typing_key(ui, id_salt);
 
     let span = (spec.max - spec.min).max(1) as f32;
     let mut next: Option<i32> = None;
 
-    if response.double_clicked() {
+    if typed::alt_clicked(ui, &response) {
         let clamped = spec.default.clamp(spec.min, spec.max);
         if clamped != spec.value {
             next = Some(clamped);
         }
-    } else {
+    } else if !response.double_clicked() && !typed::is_open(ui.ctx(), key) {
         // The fractional value accumulates in egui memory so small drags add up.
         let acc_id = id.with("acc");
         if response.drag_started() {
@@ -150,6 +155,15 @@ pub fn value_ring_with(
         }
     }
 
+    // Double-click opens the field over the ring with the value as shown; Enter sets what it reads.
+    let double_clicked = response.double_clicked() && !ui.input(|i| i.modifiers.alt);
+    let open = double_clicked.then(|| text(spec.value));
+    let read = |t: &str| typed::read(t, spec.min, spec.max, text);
+    if let Some(v) = typed::entry(ui, key, open, spec.entry_at.unwrap_or(circle), &read) {
+        next = Some(v);
+    }
+    let editing = typed::is_open(ui.ctx(), key);
+
     let shown = next.unwrap_or(spec.value).clamp(spec.min, spec.max);
     let norm = ((shown - spec.min) as f32 / span).clamp(0.0, 1.0);
     let dragging = response.dragged();
@@ -167,17 +181,19 @@ pub fn value_ring_with(
     painter.circle_filled(dot, 2.5, if dragging { theme::ACCENT } else { theme::INK });
 
     if size != RingSize::Mini {
-        let text = text(shown);
-        // Longer words step the size down so they stay inside the ring.
-        let chars = text.chars().count().max(1) as f32;
-        let font_size = size.value_font().min(dia * 0.62 / (chars * 0.6));
-        painter.text(
-            center,
-            Align2::CENTER_CENTER,
-            text,
-            font_mono(painter, font_size),
-            if dragging { theme::ACCENT } else { theme::INK },
-        );
+        if !editing {
+            let text = text(shown);
+            // Longer words step the size down so they stay inside the ring.
+            let chars = text.chars().count().max(1) as f32;
+            let font_size = size.value_font().min(dia * 0.62 / (chars * 0.6));
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                text,
+                font_mono(painter, font_size),
+                if dragging { theme::ACCENT } else { theme::INK },
+            );
+        }
         let _ = spaced_label(
             painter,
             Pos2::new(rect.center().x, center.y + dia * 0.5 + 8.0),
@@ -190,6 +206,17 @@ pub fn value_ring_with(
     }
 
     next
+}
+
+/// The key of a ring's typed-value field: the same one [`value_ring_with`] uses for `id_salt`.
+fn typing_key(ui: &egui::Ui, id_salt: &str) -> egui::Id {
+    ui.id().with(("kit_ring", id_salt)).with("typed")
+}
+
+/// Whether the ring `id_salt` is being typed into. Its value is then not drawn beside the ring.
+#[must_use]
+pub fn ring_typing(ui: &egui::Ui, id_salt: &str) -> bool {
+    typed::is_open(ui.ctx(), typing_key(ui, id_salt))
 }
 
 /// A ring that does not exist for this effect or patch: the outline in hairline with a dim dash
@@ -206,6 +233,29 @@ pub fn empty_ring(painter: &Painter, slot: Rect, size: RingSize) {
 #[must_use]
 pub fn big_numeral(painter: &Painter, pos: Pos2, align: Align2, text: &str, size: f32, color: Color32) -> Rect {
     painter.text(pos, align, text, font_mono(painter, size), color)
+}
+
+/// The rect a numeral drawn as `text` at `pos` with `align`, in `size`-point mono, covers.
+#[must_use]
+pub(crate) fn numeral_rect(painter: &Painter, pos: Pos2, align: Align2, text: &str, size: f32) -> Rect {
+    let galley = painter.layout_no_wrap(text.to_owned(), font_mono(painter, size), Color32::WHITE);
+    align.anchor_size(pos, galley.size())
+}
+
+/// The rect `text` takes drawn in `font` at `pos` with `align`: the rect a typed field centres on.
+#[must_use]
+pub fn text_rect(painter: &Painter, pos: Pos2, align: Align2, text: &str, font: FontId) -> Rect {
+    let galley = painter.layout_no_wrap(text.to_owned(), font, Color32::WHITE);
+    align.anchor_size(pos, galley.size())
+}
+
+/// The rect [`spaced_label`] takes drawn with `text` at `pos` and `align`, letter spacing included.
+#[must_use]
+pub fn spaced_rect(painter: &Painter, pos: Pos2, align: Align2, text: &str, size: f32, spacing: f32) -> Rect {
+    let font = font_mono(painter, size);
+    let width = spaced_width(painter, &font, text, spacing);
+    let height = painter.layout_no_wrap(text.to_owned(), font, Color32::WHITE).size().y;
+    align.anchor_size(pos, nih_plug_egui::egui::vec2(width, height))
 }
 
 /// Tiny uppercase label with letter spacing, drawn per character (egui has no tracking).
@@ -353,8 +403,9 @@ fn step_percent(value: f32, steps: f32) -> f32 {
 /// Amount slider for a `0.0..=1.0` fraction, drawn like the FX level bar: a 2 px TRACK line with an
 /// ACCENT fill, and the value as `25%` in mono 9.5 pt at the right end of `rect`. A drag maps the
 /// track onto 0–100 % and keeps the sub-percent remainder in egui memory, as the BPM readout does; a
-/// scroll step moves by one percent; a double-click resets to `default`. Returns `true` when `value`
-/// changed.
+/// scroll step moves by one percent. A double-click on the `NN%` readout opens the typed-value field
+/// over the drawn percentage (`0..=100`, a `%` is optional); a double-click on the track does nothing.
+/// Alt-click resets to `default`. Returns `true` when `value` changed.
 pub(crate) fn amount_slider(ui: &mut egui::Ui, id: egui::Id, rect: Rect, value: &mut f32, default: f32) -> bool {
     let painter = ui.painter().clone();
     let font = font_mono(&painter, 9.5);
@@ -362,12 +413,16 @@ pub(crate) fn amount_slider(ui: &mut egui::Ui, id: egui::Id, rect: Rect, value: 
     let reserve = text_width(&painter, &font, "100%");
     let mid = rect.center().y;
     let track = Rect::from_min_max(Pos2::new(rect.left(), mid - 1.0), Pos2::new(rect.right() - reserve - 8.0, mid + 1.0));
+    let readout = Rect::from_min_max(Pos2::new(rect.right() - reserve, rect.top()), rect.right_bottom());
     let resp = ui.interact(rect, id, Sense::click_and_drag());
+    let key = id.with("typed");
     let acc_id = id.with("acc");
     let before = *value;
-    if resp.double_clicked() {
+    let on_readout = resp.interact_pointer_pos().is_some_and(|p| readout.contains(p));
+    let double_clicked = resp.double_clicked() && on_readout && !ui.input(|i| i.modifiers.alt);
+    if typed::alt_clicked(ui, &resp) {
         *value = clamp_unit(default);
-    } else {
+    } else if !double_clicked && !typed::is_open(ui.ctx(), key) {
         if resp.drag_started() {
             ui.ctx().data_mut(|m| m.insert_temp(acc_id, clamp_unit(*value) * 100.0));
         }
@@ -391,13 +446,24 @@ pub(crate) fn amount_slider(ui: &mut egui::Ui, id: egui::Id, rect: Rect, value: 
         }
     }
 
+    let shown = amount_text(*value);
+    let at = numeral_rect(&painter, Pos2::new(rect.right(), mid), Align2::RIGHT_CENTER, &shown, 9.5);
+    let open = double_clicked.then_some(shown);
+    let read = |t: &str| typed::read(t, 0, 100, &|v| v.to_string());
+    if let Some(v) = typed::entry(ui, key, open, at, &read) {
+        *value = clamp_unit(v as f32 / 100.0);
+    }
+    let editing = typed::is_open(ui.ctx(), key);
+
     let hot = resp.hovered() || resp.dragged();
     let painter = ui.painter();
     painter.rect_filled(track, CornerRadius::ZERO, theme::TRACK);
     let fill = Rect::from_min_size(track.min, Vec2::new(track.width() * clamp_unit(*value), track.height()));
     painter.rect_filled(fill, CornerRadius::ZERO, theme::ACCENT);
     let color = if hot { theme::ACCENT } else { theme::INK };
-    painter.text(Pos2::new(rect.right(), mid), Align2::RIGHT_CENTER, amount_text(*value), font, color);
+    if !editing {
+        painter.text(Pos2::new(rect.right(), mid), Align2::RIGHT_CENTER, amount_text(*value), font, color);
+    }
     value.to_bits() != before.to_bits()
 }
 
@@ -769,9 +835,255 @@ pub fn fit_name(painter: &Painter, text: &str, max_w: f32, max: f32, min: f32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nih_plug_egui::egui::{CentralPanel, Event, Key, Modifiers, PointerButton, RawInput};
 
     fn env(a: u8, d: u8, s: u8, r: u8) -> EnvState {
         EnvState { attack: a, decay: d, sustain: s, release: r }
+    }
+
+    fn spec(value: i32, min: i32, max: i32, default: i32) -> RingSpec<'static> {
+        RingSpec { label: "", value, min, max, default, signed: false, entry_at: None }
+    }
+
+    fn plain(v: i32) -> String {
+        v.to_string()
+    }
+
+    fn on_off(v: i32) -> String {
+        ["OFF", "ON"][v as usize].to_owned()
+    }
+
+    fn ring_rect() -> Rect {
+        Rect::from_min_size(Pos2::new(200.0, 100.0), Vec2::new(120.0, 80.0))
+    }
+
+    fn ring_centre() -> Pos2 {
+        Pos2::new(ring_rect().center().x, ring_rect().top() + RingSize::Large.diameter() * 0.5)
+    }
+
+    fn text(s: &str) -> Event {
+        Event::Text(s.to_owned())
+    }
+
+    fn enter() -> Event {
+        Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+    }
+
+    /// Press and release on the ring centre, in one frame.
+    fn click() -> Vec<Event> {
+        let pos = ring_centre();
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        vec![Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    /// Drives one ring on a 640 × 480 screen, advancing the time 0.05 s a frame so two clicks land
+    /// inside egui's double-click window.
+    struct Screen {
+        ctx: egui::Context,
+        time: f64,
+        typing: bool,
+    }
+
+    impl Screen {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::skin::fonts());
+            Self { ctx, time: 0.0, typing: false }
+        }
+
+        /// One frame of the ring `"test_ring"` showing `spec`; returns the value the ring took.
+        fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers, spec: &RingSpec<'_>, text: &dyn Fn(i32) -> String) -> Option<i32> {
+            let mut picked = None;
+            let mut typing = false;
+            self.run(events, modifiers, |ui| {
+                picked = value_ring_with(ui, "test_ring", ring_rect(), RingSize::Large, spec, text);
+                typing = ring_typing(ui, "test_ring");
+            });
+            self.typing = typing;
+            picked
+        }
+
+        /// One frame with `events`, `draw` drawing into the frame's root `Ui`.
+        fn run(&mut self, events: Vec<Event>, modifiers: Modifiers, mut draw: impl FnMut(&mut egui::Ui)) {
+            let raw = RawInput {
+                time: Some(self.time),
+                modifiers,
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                ..RawInput::default()
+            };
+            self.time += 0.05;
+            let _ = self.ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| draw(ui));
+            });
+        }
+
+        /// Two clicks on the ring, the second one a double-click; returns the value the second took.
+        fn double_click(&mut self, spec: &RingSpec<'_>, text: &dyn Fn(i32) -> String) -> Option<i32> {
+            self.frame(click(), Modifiers::NONE, spec, text);
+            self.frame(click(), Modifiers::NONE, spec, text)
+        }
+    }
+
+    #[test]
+    fn double_clicking_a_ring_sends_nothing_and_types() {
+        let mut s = Screen::new();
+        let shown = spec(90, 0, 127, 64);
+        assert_eq!(s.double_click(&shown, &plain), None, "the double-click sends no value");
+        assert!(s.typing, "the double-click opens the field");
+        assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("90"), "the field shows the ring's text");
+        s.frame(vec![text("42")], Modifiers::NONE, &shown, &plain);
+        assert_eq!(s.frame(vec![enter()], Modifiers::NONE, &shown, &plain), Some(42));
+        assert!(!s.typing, "Enter closes the field");
+    }
+
+    #[test]
+    fn typing_past_the_range_clamps_to_the_maximum() {
+        let mut s = Screen::new();
+        let shown = spec(90, 0, 127, 64);
+        s.double_click(&shown, &plain);
+        s.frame(vec![text("1000")], Modifiers::NONE, &shown, &plain);
+        assert_eq!(s.frame(vec![enter()], Modifiers::NONE, &shown, &plain), Some(127));
+    }
+
+    #[test]
+    fn a_plain_click_does_not_reset_and_alt_click_does() {
+        let mut s = Screen::new();
+        let shown = spec(90, 0, 127, 64);
+        assert_eq!(s.frame(click(), Modifiers::NONE, &shown, &plain), None, "a plain click leaves the value");
+        for _ in 0..8 {
+            s.frame(vec![], Modifiers::NONE, &shown, &plain); // past the double-click window
+        }
+        let alt = Modifiers::ALT;
+        let alt_click = {
+            let pos = ring_centre();
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: alt };
+            vec![Event::PointerMoved(pos), button(true), button(false)]
+        };
+        assert_eq!(s.frame(alt_click, alt, &shown, &plain), Some(64), "Alt-click resets to the default");
+    }
+
+    /// Press and release on the ring centre with Alt held.
+    fn alt_click() -> Vec<Event> {
+        let pos = ring_centre();
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::ALT };
+        vec![Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    /// Two quick Alt-clicks reset the ring twice and open no field: the second is a double-click
+    /// that must not open one.
+    #[test]
+    fn two_alt_clicks_on_a_ring_reset_it_and_leave_the_field_closed() {
+        let mut s = Screen::new();
+        s.frame(vec![], Modifiers::NONE, &spec(90, 0, 127, 64), &plain); // lays the ring out
+        assert_eq!(s.frame(alt_click(), Modifiers::ALT, &spec(90, 0, 127, 64), &plain), Some(64));
+        assert_eq!(s.frame(alt_click(), Modifiers::ALT, &spec(64, 0, 127, 64), &plain), None, "already at the default");
+        assert!(!s.typing, "the second Alt-click opens no field");
+    }
+
+    /// The AMOUNT slider under test: its track and `NN%` readout.
+    fn amount_rect() -> Rect {
+        Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::new(200.0, 16.0))
+    }
+
+    fn amount_id() -> egui::Id {
+        egui::Id::new("amount")
+    }
+
+    fn amount_frame(s: &mut Screen, events: Vec<Event>, modifiers: Modifiers, value: &mut f32) {
+        s.run(events, modifiers, |ui| {
+            amount_slider(ui, amount_id(), amount_rect(), value, AMOUNT_DEFAULT);
+        });
+    }
+
+    /// A point on the `NN%` readout, at the slider's right end.
+    fn readout_point() -> Pos2 {
+        Pos2::new(amount_rect().right() - 4.0, amount_rect().center().y)
+    }
+
+    #[test]
+    fn typing_the_amount_sets_a_percentage() {
+        let mut s = Screen::new();
+        let mut value = 0.6;
+        amount_frame(&mut s, vec![], Modifiers::NONE, &mut value); // lays the slider out
+        amount_frame(&mut s, click_at(readout_point()), Modifiers::NONE, &mut value);
+        amount_frame(&mut s, click_at(readout_point()), Modifiers::NONE, &mut value);
+        assert_eq!(value, 0.6, "the double-click sends nothing");
+        amount_frame(&mut s, vec![text("35%")], Modifiers::NONE, &mut value);
+        amount_frame(&mut s, vec![enter()], Modifiers::NONE, &mut value);
+        assert!((value - 0.35).abs() < 1e-6, "typed 35% sets 0.35, got {value}");
+    }
+
+    /// A double-click on the track, away from the readout, opens no field.
+    #[test]
+    fn double_clicking_the_amount_track_does_not_open_the_field() {
+        let mut s = Screen::new();
+        let mut value = 0.6;
+        let track = Pos2::new(amount_rect().left() + 40.0, amount_rect().center().y);
+        amount_frame(&mut s, vec![], Modifiers::NONE, &mut value); // lays the slider out
+        amount_frame(&mut s, click_at(track), Modifiers::NONE, &mut value);
+        amount_frame(&mut s, click_at(track), Modifiers::NONE, &mut value);
+        assert_eq!(typed::open_text(&s.ctx), None, "no field opens on the track");
+    }
+
+    /// Opens the readout's field, then drags inside it: nothing is sent and the field stays open.
+    #[test]
+    fn dragging_the_amount_while_its_field_is_open_sends_nothing() {
+        let mut s = Screen::new();
+        let mut value = 0.6;
+        amount_frame(&mut s, vec![], Modifiers::NONE, &mut value); // lays the slider out
+        amount_frame(&mut s, click_at(readout_point()), Modifiers::NONE, &mut value);
+        amount_frame(&mut s, click_at(readout_point()), Modifiers::NONE, &mut value);
+        assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("60%"), "the field is open");
+        let inside = typed::field_rect(&s.ctx).expect("the field is open").center();
+        let press = Event::PointerButton { pos: inside, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        amount_frame(&mut s, vec![Event::PointerMoved(inside), press], Modifiers::NONE, &mut value);
+        for dx in [-30.0, -60.0, -90.0] {
+            amount_frame(&mut s, vec![Event::PointerMoved(Pos2::new(inside.x + dx, inside.y))], Modifiers::NONE, &mut value);
+        }
+        assert_eq!(value, 0.6, "a drag sends nothing while the field is open");
+        assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("60%"), "the field stays open");
+    }
+
+    #[test]
+    fn alt_click_resets_the_amount() {
+        let mut s = Screen::new();
+        let mut value = 0.8;
+        amount_frame(&mut s, vec![], Modifiers::NONE, &mut value); // lays the slider out
+        amount_frame(&mut s, click_at_with(amount_rect().center(), Modifiers::ALT), Modifiers::ALT, &mut value);
+        assert_eq!(value, AMOUNT_DEFAULT);
+    }
+
+    /// Press and release at `pos`, with no modifier held.
+    fn click_at(pos: Pos2) -> Vec<Event> {
+        click_at_with(pos, Modifiers::NONE)
+    }
+
+    /// Press and release at `pos` with `modifiers` held.
+    fn click_at_with(pos: Pos2, modifiers: Modifiers) -> Vec<Event> {
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+        vec![Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn a_word_ring_takes_a_name() {
+        let mut s = Screen::new();
+        let shown = spec(0, 0, 1, 0);
+        s.double_click(&shown, &on_off);
+        s.frame(vec![text("on")], Modifiers::NONE, &shown, &on_off);
+        assert_eq!(s.frame(vec![enter()], Modifiers::NONE, &shown, &on_off), Some(1));
+    }
+
+    #[test]
+    fn a_ring_field_survives_a_changed_value() {
+        let mut s = Screen::new();
+        s.double_click(&spec(42, 0, 127, 64), &plain);
+        s.frame(vec![text("7")], Modifiers::NONE, &spec(10, 0, 127, 64), &plain);
+        assert!(s.typing, "the field stays open");
+        assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("7"), "with the typed text");
+        s.frame(vec![], Modifiers::NONE, &spec(11, 0, 127, 64), &plain);
+        assert!(s.typing, "and still open on the next frame");
+        assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("7"));
     }
 
     /// The line starts at the bottom left and reaches the right edge at zero, whatever the times.

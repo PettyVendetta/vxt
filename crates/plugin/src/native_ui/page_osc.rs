@@ -19,12 +19,13 @@ use std::f32::consts::TAU;
 
 use nih_plug_egui::egui::{self, Align2, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use vxt_engine::synth_state::{
-    ANALOG_WAVES, EnvState, LFO_WAVES, MOD_TYPES, OscState, SynthCatalog, addr_env, addr_lfo, addr_zone, dt1_biased, dt1_nib2,
+    ANALOG_WAVES, EnvState, LFO_WAVES, MOD_TYPES, OscState, SynthCatalog, SynthState, addr_env, addr_lfo, addr_zone, dt1_biased, dt1_nib2,
     dt1_nib4_u16, dt1_u7,
 };
 
 use super::kit::{self, RingSize, RingSpec};
 use super::theme::{self, font_ui_bold, with_alpha};
+use super::typed;
 use super::{ActivePicker, NativeAction, NativeUiState, OscSel};
 
 /// Vertical layout of the page, relative to its top edge (the selector row takes the first 24 px).
@@ -45,7 +46,7 @@ const CYCLES: f32 = 2.0;
 /// Left edge of the wave name (after the two chevrons).
 const NAME_X: f32 = 44.0;
 
-/// Oscillator value rings. Labels, ranges and defaults follow the old `draw_osc` knobs.
+/// Oscillator value rings. Labels and ranges follow the old `draw_osc` knobs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Param {
     Coarse,
@@ -72,42 +73,41 @@ pub(crate) enum Param {
     LfoDelay,
 }
 
-/// Caption, range, default and whether positive values carry a sign.
+/// Caption, range and whether positive values carry a sign.
 struct Spec {
     label: &'static str,
     min: i32,
     max: i32,
-    default: i32,
     signed: bool,
 }
 
 fn spec(p: Param) -> Spec {
     use Param::*;
-    let (label, min, max, default, signed) = match p {
-        Coarse => ("COARSE", -48, 48, 0, true),
-        Fine => ("FINE", -50, 50, 0, true),
-        Pitch => ("PITCH", -63, 63, 0, true),
-        Level => ("LEVEL", 0, 127, 127, false),
-        Pw => ("PW / MOD", -63, 63, 0, true),
-        Fat => ("FAT", 0, 127, 0, false),
-        Detune => ("DETUNE", -63, 63, 0, true),
-        Impact => ("IMPACT", 0, 40, 0, false),
-        SubLvl => ("SUB LVL", 0, 127, 0, false),
-        SubOct => ("SUB OCT", 0, 3, 0, false),
-        Time => ("TIME", -63, 63, 0, true),
-        Formant => ("FORMANT", -63, 63, 0, true),
-        PitchLfo => ("PIT LFO", -63, 63, 0, true),
-        PitchEnv => ("PIT ENV", -63, 63, 0, true),
-        PwLfo => ("PW LFO", -63, 63, 0, true),
-        PwEnv => ("PW ENV", -63, 63, 0, true),
-        TimeLfo => ("TIME LFO", -63, 63, 0, true),
-        TimeEnv => ("TIME ENV", -63, 63, 0, true),
-        FormantLfo => ("FRMT LFO", -63, 63, 0, true),
-        FormantEnv => ("FRMT ENV", -63, 63, 0, true),
-        LfoRate => ("RATE", 0, 127, 64, false),
-        LfoDelay => ("DELAY", 0, 127, 0, false),
+    let (label, min, max, signed) = match p {
+        Coarse => ("COARSE", -48, 48, true),
+        Fine => ("FINE", -50, 50, true),
+        Pitch => ("PITCH", -63, 63, true),
+        Level => ("LEVEL", 0, 127, false),
+        Pw => ("PW / MOD", -63, 63, true),
+        Fat => ("FAT", 0, 127, false),
+        Detune => ("DETUNE", -63, 63, true),
+        Impact => ("IMPACT", 0, 40, false),
+        SubLvl => ("SUB LVL", 0, 127, false),
+        SubOct => ("SUB OCT", 0, 3, false),
+        Time => ("TIME", -63, 63, true),
+        Formant => ("FORMANT", -63, 63, true),
+        PitchLfo => ("PIT LFO", -63, 63, true),
+        PitchEnv => ("PIT ENV", -63, 63, true),
+        PwLfo => ("PW LFO", -63, 63, true),
+        PwEnv => ("PW ENV", -63, 63, true),
+        TimeLfo => ("TIME LFO", -63, 63, true),
+        TimeEnv => ("TIME ENV", -63, 63, true),
+        FormantLfo => ("FRMT LFO", -63, 63, true),
+        FormantEnv => ("FRMT ENV", -63, 63, true),
+        LfoRate => ("RATE", 0, 127, false),
+        LfoDelay => ("DELAY", 0, 127, false),
     };
-    Spec { label, min, max, default, signed }
+    Spec { label, min, max, signed }
 }
 
 /// Parameters in the main row: the pitch and level block, then the type's own.
@@ -132,6 +132,12 @@ fn depth_params(osc_type: u8) -> &'static [Param] {
 
 fn osc_of(state: &NativeUiState, osc2: bool) -> OscState {
     let z = &state.local.zones[usize::from(state.active_zone)];
+    if osc2 { z.osc2 } else { z.osc1 }
+}
+
+/// The oscillator of the active zone as the loaded patch had it: the Alt-click defaults of its rings.
+fn loaded_osc(state: &NativeUiState, osc2: bool) -> OscState {
+    let z = &state.stored().zones[usize::from(state.active_zone)];
     if osc2 { z.osc2 } else { z.osc1 }
 }
 
@@ -385,6 +391,12 @@ fn env_of(state: &NativeUiState, osc2: bool) -> EnvState {
     if osc2 { z.osc2.pitch_adsr } else { z.osc1.pitch_adsr }
 }
 
+/// The pitch envelope of the active zone's oscillator as the loaded patch had it.
+fn loaded_env(state: &NativeUiState, osc2: bool) -> EnvState {
+    let z = &state.stored().zones[usize::from(state.active_zone)];
+    if osc2 { z.osc2.pitch_adsr } else { z.osc1.pitch_adsr }
+}
+
 fn env_field(e: EnvState, f: EnvField) -> i32 {
     match f {
         EnvField::Attack => i32::from(e.attack),
@@ -440,34 +452,34 @@ pub(crate) enum ModParam {
 
 fn mod_spec(p: ModParam) -> Spec {
     use ModParam::*;
-    let (label, min, max, default, signed) = match p {
-        OrigLevel => ("ORIGINAL LEVEL", 0, 127, 64, false),
-        EnvAttack => ("ENV RING ATTACK", 0, 127, 0, false),
-        EnvRelease => ("ENV RING RELEASE", 0, 127, 64, false),
-        Octave => ("OCTAVE", -3, 3, 0, true),
-        Coarse => ("COARSE", -48, 48, 0, true),
-        Fine => ("FINE", -50, 50, 0, true),
-        PortaTime => ("PORTA TIME", 0, 127, 20, false),
-        BendUp => ("BEND UP", 0, 48, 2, false),
-        BendDown => ("BEND DOWN", 0, 48, 2, false),
+    let (label, min, max, signed) = match p {
+        OrigLevel => ("ORIGINAL LEVEL", 0, 127, false),
+        EnvAttack => ("ENV RING ATTACK", 0, 127, false),
+        EnvRelease => ("ENV RING RELEASE", 0, 127, false),
+        Octave => ("OCTAVE", -3, 3, true),
+        Coarse => ("COARSE", -48, 48, true),
+        Fine => ("FINE", -50, 50, true),
+        PortaTime => ("PORTA TIME", 0, 127, false),
+        BendUp => ("BEND UP", 0, 48, false),
+        BendDown => ("BEND DOWN", 0, 48, false),
     };
-    Spec { label, min, max, default, signed }
+    Spec { label, min, max, signed }
 }
 
-fn mod_value(state: &NativeUiState, p: ModParam) -> i32 {
+/// The value of a MOD-block control in `st`, for zone `zone`.
+fn mod_value(st: &SynthState, zone: u8, p: ModParam) -> i32 {
     use ModParam::*;
-    let zs = &state.local.zones[usize::from(state.active_zone)];
-    let l = &state.local;
+    let zs = &st.zones[usize::from(zone)];
     match p {
         OrigLevel => i32::from(zs.mod_orig_lvl),
         EnvAttack => i32::from(zs.mod_atk),
         EnvRelease => i32::from(zs.mod_rel),
-        Octave => i32::from(l.octave_shift),
-        Coarse => i32::from(l.coarse_tune),
-        Fine => i32::from(l.fine_tune),
-        PortaTime => i32::from(l.porta_time),
-        BendUp => i32::from(l.bend_up),
-        BendDown => i32::from(l.bend_down),
+        Octave => i32::from(st.octave_shift),
+        Coarse => i32::from(st.coarse_tune),
+        Fine => i32::from(st.fine_tune),
+        PortaTime => i32::from(st.porta_time),
+        BendUp => i32::from(st.bend_up),
+        BendDown => i32::from(st.bend_down),
     }
 }
 
@@ -571,24 +583,19 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
         }
     }
 
-    // Name row: the wave, big, with chevrons (analog and PCM) and scroll. PCM opens the picker.
+    // Name row: the wave, big, with chevrons (analog and PCM) and scroll. PCM's name also opens the
+    // picker. The name and the caption's number take a typed value (not EXT IN).
     let name_r = Rect::from_min_max(Pos2::new(left + NAME_X, top + 34.0), Pos2::new(right, top + 66.0));
-    let (name, caption, pickable) = match o.osc_type {
+    let (name, number) = match o.osc_type {
         0 => {
             let idx = usize::from(o.ana_wave);
-            (
-                ANALOG_WAVES.get(idx).copied().unwrap_or("SAW").to_owned(),
-                format!("WAVE {:02} OF {}", idx + 1, ANALOG_WAVES.len()),
-                false,
-            )
+            (ANALOG_WAVES.get(idx).copied().unwrap_or("SAW").to_owned(), format!("WAVE {:02}", idx + 1))
         }
-        1 => (
-            pcm_name(o.wave_num, catalog),
-            format!("WAVE {:03}  •  CLICK TO CHOOSE", o.wave_num),
-            true,
-        ),
-        _ => ("EXTERNAL INPUT".to_owned(), "LIVE DAW STEREO AUDIO".to_owned(), false),
+        1 => (pcm_name(o.wave_num, catalog), format!("WAVE {:03}", o.wave_num)),
+        _ => ("EXTERNAL INPUT".to_owned(), String::new()),
     };
+    let caption = wave_caption(o.osc_type, o.ana_wave, o.wave_num);
+    let pickable = o.osc_type == 1;
     let mut step = 0;
     if o.osc_type != 2 {
         let prev = Rect::from_min_size(Pos2::new(left, top + 42.0), Vec2::new(16.0, 16.0));
@@ -601,10 +608,34 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
         }
     }
     let name_resp = ui.interact(name_r, ui.id().with(("osc_name", osc2)), Sense::click());
-    if pickable && name_resp.clicked() {
-        state.open_picker(ActivePicker::PcmWave { osc2 });
+    let painter = ui.painter().clone();
+    let (shown, size) = kit::fit_name(&painter, &name, name_r.width(), 30.0, 18.0);
+    // The name is measured in the bold UI font it is drawn in; the caption's number is measured with its
+    // letter spacing, and the caption's field centres on that number alone, not on the hint after it.
+    let name_at = kit::text_rect(&painter, Pos2::new(name_r.left(), top + NAME_Y), Align2::LEFT_CENTER, &shown, font_ui_bold(&painter, size));
+    let number_at = kit::spaced_rect(&painter, Pos2::new(name_r.left(), top + CAPTION_Y), Align2::LEFT_CENTER, &number, 7.5, 1.2);
+    let caption_resp = ui.interact(number_at, ui.id().with(("osc_caption", osc2)), Sense::click());
+
+    // Typed values: the analog wave by name (`SAW`) or number (`WAVE 05`), the PCM wave by name or
+    // number (`WAVE 005`). Both take the value read back, and the name's list opens when due.
+    let analog = o.osc_type == 0;
+    let (lo, hi) = if analog { (0, ANALOG_WAVES.len() as i32 - 1) } else { (0, 511) };
+    let name_label = |v: i32| if analog { ANALOG_WAVES.get(v as usize).copied().unwrap_or("").to_owned() } else { pcm_name(v as u16, catalog) };
+    let number_label = |v: i32| if analog { format!("WAVE {:02}", v + 1) } else { format!("WAVE {v:03}") };
+    let read_name = |t: &str| typed::read(t, lo, hi, &name_label);
+    let read_number = |t: &str| typed::read(t, lo, hi, &number_label);
+    let (mut picked, mut name_editing, mut number_editing) = (None, false, false);
+    if o.osc_type != 2 {
+        let by_name = typed::name_entry(ui, &name_resp, name_at, &name, &read_name, pickable);
+        let by_number = typed::name_entry(ui, &caption_resp, number_at, &number, &read_number, false);
+        picked = by_name.value.or(by_number.value);
+        name_editing = by_name.editing;
+        number_editing = by_number.editing;
+        if by_name.list_opens {
+            state.open_picker(ActivePicker::PcmWave { osc2 });
+        }
     }
-    if o.osc_type != 2 && name_resp.hovered() {
+    if o.osc_type != 2 && name_resp.hovered() && !name_editing {
         let scroll = ui.input_mut(|i| {
             let s = i.smooth_scroll_delta.y;
             if s.abs() > 0.01 {
@@ -619,11 +650,17 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
     if step != 0 && let Some(bytes) = wave_step(state, osc2, step) {
         state.emit(actions, bytes);
     }
-    let painter = ui.painter();
-    let (shown, size) = kit::fit_name(painter, &name, name_r.width(), 30.0, 18.0);
+    if let Some(v) = picked {
+        let bytes = if analog { ana_wave_write(state, osc2, v as u8) } else { pcm_wave_write(state, osc2, v as u16) };
+        state.emit(actions, bytes);
+    }
     let color = if pickable && name_resp.hovered() { theme::INK_SEC } else { theme::INK };
-    painter.text(Pos2::new(name_r.left(), top + NAME_Y), Align2::LEFT_CENTER, shown, font_ui_bold(painter, size), color);
-    let _ = kit::spaced_label(painter, Pos2::new(name_r.left(), top + CAPTION_Y), Align2::LEFT_CENTER, &caption, 7.5, 1.2, theme::INK_SEC);
+    if !name_editing {
+        painter.text(Pos2::new(name_r.left(), top + NAME_Y), Align2::LEFT_CENTER, shown, font_ui_bold(&painter, size), color);
+    }
+    if !number_editing {
+        let _ = kit::spaced_label(&painter, Pos2::new(name_r.left(), top + CAPTION_Y), Align2::LEFT_CENTER, &caption, 7.5, 1.2, theme::INK_SEC);
+    }
 
     // Hero: the wave as line art on a dotted grid
     let hero = Rect::from_min_size(Pos2::new(left, top + HERO_Y), Vec2::new(width, HERO_H));
@@ -673,7 +710,7 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
     ];
     for (i, (f, label)) in fields.into_iter().enumerate() {
         let slot = Rect::from_min_size(Pos2::new(env_x + env_w * i as f32, band_top), Vec2::new(env_w, SLOT_H));
-        let spec = RingSpec { label, value: env_field(env, f), min: 0, max: 127, default: 64, signed: false };
+        let spec = RingSpec { label, value: env_field(env, f), min: 0, max: 127, default: env_field(loaded_env(state, osc2), f), signed: false, entry_at: None };
         if let Some(nv) = kit::value_ring(ui, &format!("osc{n}_env_{i}"), slot, RingSize::Small, &spec) {
             let bytes = env_write(state, osc2, f, nv);
             state.emit(actions, bytes);
@@ -706,7 +743,8 @@ pub(super) fn flag_write(state: &mut NativeUiState, osc2: bool, flag: Flag, on: 
 fn ring(ui: &mut egui::Ui, state: &mut NativeUiState, actions: &mut Vec<NativeAction>, osc2: bool, p: Param, slot: Rect) {
     let s = spec(p);
     let o = osc_of(state, osc2);
-    let rs = RingSpec { label: s.label, value: value(&o, p), min: s.min, max: s.max, default: s.default, signed: s.signed };
+    let loaded = loaded_osc(state, osc2);
+    let rs = RingSpec { label: s.label, value: value(&o, p), min: s.min, max: s.max, default: value(&loaded, p), signed: s.signed, entry_at: None };
     let salt = format!("osc{}_{p:?}", u8::from(osc2) + 1);
     if let Some(nv) = kit::value_ring(ui, &salt, slot, RingSize::Small, &rs) {
         let bytes = write(state, osc2, p, nv);
@@ -730,11 +768,31 @@ fn lfo_cluster(ui: &mut egui::Ui, slot: Rect, state: &mut NativeUiState, actions
         step = 1;
     }
     let wave_name = LFO_WAVES.get(usize::from(lfo.wave)).copied().unwrap_or("TRI");
-    let _ = kit::spaced_label(ui.painter(), mid.center(), Align2::CENTER_CENTER, &format!("LFO {wave_name}"), 7.5, 1.0, theme::INK_SEC);
+    // `LFO` then the wave name, drawn as one label centred in `mid`; the name is the typed part.
+    let painter = ui.painter().clone();
+    let label = kit::spaced_rect(&painter, mid.center(), Align2::CENTER_CENTER, &format!("LFO {wave_name}"), 7.5, 1.0);
+    let name_x = label.left() + kit::spaced_rect(&painter, label.left_center(), Align2::LEFT_CENTER, "LFO ", 7.5, 1.0).width() + 1.0;
+    let name_at = kit::spaced_rect(&painter, Pos2::new(name_x, mid.center().y), Align2::LEFT_CENTER, wave_name, 7.5, 1.0);
+    let name_resp = ui.interact(name_at, ui.id().with(("osc_lfo_name", osc2)), Sense::click());
+    let read = |t: &str| typed::read(t, 0, LFO_WAVES.len() as i32 - 1, &|v: i32| LFO_WAVES[v as usize].to_owned());
+    let entry = typed::name_entry(ui, &name_resp, name_at, wave_name, &read, false);
+    let stored_zone = &state.stored().zones[usize::from(state.active_zone)];
+    let stored_wave = if osc2 { stored_zone.osc2 } else { stored_zone.osc1 }.lfo.wave;
+    let mut next_wave = None;
+    if let Some(v) = entry.value {
+        next_wave = Some(v as u8);
+    } else if typed::alt_clicked(ui, &name_resp) {
+        next_wave = Some(stored_wave);
+    }
     if step != 0 {
-        let next_wave = (i32::from(lfo.wave) + step).rem_euclid(LFO_WAVES.len() as i32) as u8;
-        let bytes = lfo_wave_write(state, osc2, next_wave);
+        next_wave = Some((i32::from(lfo.wave) + step).rem_euclid(LFO_WAVES.len() as i32) as u8);
+    }
+    if let Some(wave) = next_wave.filter(|&w| w != lfo.wave) {
+        let bytes = lfo_wave_write(state, osc2, wave);
         state.emit(actions, bytes);
+    }
+    if !entry.editing {
+        let _ = kit::spaced_label(&painter, Pos2::new(label.left(), mid.center().y), Align2::LEFT_CENTER, &format!("LFO {wave_name}"), 7.5, 1.0, theme::INK_SEC);
     }
 
     let sync_r = Rect::from_min_size(Pos2::new(slot.left(), slot.top() + 26.0), Vec2::new(slot.width() - 6.0, 18.0));
@@ -821,7 +879,9 @@ fn draw_mod(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, actions: &
 
 fn mod_ring(ui: &mut egui::Ui, state: &mut NativeUiState, actions: &mut Vec<NativeAction>, p: ModParam, slot: Rect, size: RingSize) {
     let s = mod_spec(p);
-    let rs = RingSpec { label: s.label, value: mod_value(state, p), min: s.min, max: s.max, default: s.default, signed: s.signed };
+    let value = mod_value(&state.local, state.active_zone, p);
+    let default = mod_value(state.stored(), state.active_zone, p);
+    let rs = RingSpec { label: s.label, value, min: s.min, max: s.max, default, signed: s.signed, entry_at: None };
     if let Some(nv) = kit::value_ring(ui, &format!("mod_{p:?}"), slot, size, &rs) {
         let bytes = mod_write(state, p, nv);
         state.emit(actions, bytes);
@@ -831,6 +891,16 @@ fn mod_ring(ui: &mut egui::Ui, state: &mut NativeUiState, actions: &mut Vec<Nati
 // ============================================================================
 // Waveforms
 // ============================================================================
+
+/// The caption under an oscillator's name: the wave's number, and the gestures that act on it. EXT IN
+/// has no wave.
+fn wave_caption(osc_type: u8, ana_wave: u8, wave_num: u16) -> String {
+    match osc_type {
+        0 => format!("WAVE {:02} OF {}  •  DOUBLE-CLICK TO TYPE", usize::from(ana_wave) + 1, ANALOG_WAVES.len()),
+        1 => format!("WAVE {wave_num:03}  •  CLICK TO CHOOSE · DOUBLE-CLICK TO TYPE"),
+        _ => "LIVE DAW STEREO AUDIO".to_owned(),
+    }
+}
 
 fn pcm_name(wave_num: u16, catalog: Option<&SynthCatalog>) -> String {
     if wave_num == 0 {
@@ -975,6 +1045,28 @@ mod tests {
         st.local.zones[0].osc1.osc_type = 0;
         st.local.zones[0].osc2.osc_type = 1;
         st
+    }
+
+    /// The caption says what a click and a double-click do: the PCM list, and typing the wave.
+    #[test]
+    fn the_wave_captions_say_double_click_types() {
+        assert_eq!(wave_caption(0, 0, 0), format!("WAVE 01 OF {}  •  DOUBLE-CLICK TO TYPE", ANALOG_WAVES.len()));
+        assert_eq!(wave_caption(1, 0, 117), "WAVE 117  •  CLICK TO CHOOSE · DOUBLE-CLICK TO TYPE");
+    }
+
+    /// The longest PCM caption, with its hints, fits the name row beside the chevrons' margin.
+    #[test]
+    fn the_pcm_caption_with_its_hints_fits_the_name_row() {
+        use crate::native_ui::typed::harness::Screen;
+        use nih_plug_egui::egui::{Align2, Modifiers, Pos2};
+        let caption = wave_caption(1, 0, 511);
+        let mut s = Screen::new();
+        let mut width = 0.0;
+        s.frame(vec![], Modifiers::NONE, |ui| {
+            width = kit::spaced_label(ui.painter(), Pos2::ZERO, Align2::LEFT_CENTER, &caption, 7.5, 1.2, theme::INK);
+        });
+        let room = 592.0 - NAME_X;
+        assert!(width <= room, "{caption:?} is {width} pt, the row has {room} pt");
     }
 
     /// The OSC parameters send the same `SysEx` as the old `draw_osc` edits (same address, encoding).

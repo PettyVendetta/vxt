@@ -121,7 +121,7 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
     let big = |ui: &mut egui::Ui, st: &mut CardUiState, actions: &mut Vec<NativeAction>, id: &str, x: f32, width: f32, label: &str, param: Param| {
         let value = i32::from(st.value(&param));
         let range = (i32::from(param.min), i32::from(param.max));
-        if let Some(v) = page_amp::big_value(ui, id, Pos2::new(x, num_top), width, label, value, range, i32::from(param.default), 56.0) {
+        if let Some(v) = page_amp::big_value(ui, id, Pos2::new(x, num_top), width, label, value, range, i32::from(st.reference_value(&param).unwrap_or(param.default)), 56.0) {
             st.set(actions, param.offset, v.clamp(range.0, range.1) as u8);
         }
     };

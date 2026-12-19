@@ -11,6 +11,7 @@ use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
 
 use super::params;
 use crate::native_ui::card::{random_row, CardUiState};
+use crate::native_ui::typed;
 use crate::native_ui::kit::{self, RingSize};
 use crate::native_ui::theme::{self, font_mono, font_ui_bold};
 use crate::native_ui::NativeAction;
@@ -61,6 +62,11 @@ fn wrap_program(p: u8, delta: i32) -> u8 {
 /// Step the program (0..=63) by `delta`, wrapping, and send the program change.
 fn step_program(st: &mut CardUiState, actions: &mut Vec<NativeAction>, delta: i32) {
     let p = wrap_program(st.vc2.program, delta);
+    set_program(st, actions, p);
+}
+
+/// Select program `p` (0..=63) with a program change.
+fn set_program(st: &mut CardUiState, actions: &mut Vec<NativeAction>, p: u8) {
     if st.program_change(actions, None, p) {
         st.vc2.program = p;
     }
@@ -77,8 +83,8 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
     let num_text = format!("{:03}", st.vc2.program + 1);
     let num_font = font_mono(&painter, 80.0);
     let num_x = left + 36.0;
-    let num_w = kit::text_width(&painter, &num_font, &num_text);
-    painter.text(Pos2::new(num_x, num_cy), Align2::LEFT_CENTER, &num_text, num_font, theme::INK);
+    let num_at = kit::text_rect(&painter, Pos2::new(num_x, num_cy), Align2::LEFT_CENTER, &num_text, num_font.clone());
+    let num_w = num_at.width();
     let num_hit = Rect::from_min_max(Pos2::new(num_x, num_cy - 40.0), Pos2::new(num_x + num_w, num_cy + 40.0));
     let prev_c = Pos2::new(left + 12.0, num_cy);
     let next_c = Pos2::new(num_x + num_w + 20.0, num_cy);
@@ -91,8 +97,17 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
             step_program(st, actions, delta);
         }
     }
-    let num_resp = ui.interact(num_hit, ui.id().with("home_num"), Sense::hover());
-    if num_resp.hovered() {
+    // The number types in by double-click, as drawn (`001` to `064`); Enter sends that program.
+    let num_resp = ui.interact(num_hit, ui.id().with("home_num"), Sense::click());
+    let read = |t: &str| typed::read(t, 1, 64, &|v: i32| format!("{v:03}"));
+    let entry = typed::name_entry(ui, &num_resp, num_at, &num_text, &read, false);
+    if let Some(v) = entry.value {
+        set_program(st, actions, (v - 1) as u8);
+    }
+    if !entry.editing {
+        painter.text(Pos2::new(num_x, num_cy), Align2::LEFT_CENTER, &num_text, num_font, theme::INK);
+    }
+    if num_resp.hovered() && !entry.editing {
         let s = super::scroll_step(ui);
         if s != 0 {
             step_program(st, actions, s);
@@ -252,7 +267,83 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
 mod tests {
     use super::*;
     use crate::native_ui::card::sample_state;
+    use crate::native_ui::typed;
+    use crate::native_ui::typed::harness::{Screen, click, enter, text};
+    use nih_plug_egui::egui::Modifiers;
     use vxt_engine::card_sysex::Model;
+
+    /// One frame of HOME on `s` in a 592 × 416 area; returns the frame's root id.
+    fn home_frame(s: &mut Screen, st: &mut CardUiState, actions: &mut Vec<NativeAction>, events: Vec<nih_plug_egui::egui::Event>) -> egui::Id {
+        let rect = Rect::from_min_size(Pos2::new(24.0, 24.0), Vec2::new(592.0, 416.0));
+        let mut root = None;
+        s.frame(events, Modifiers::NONE, |ui| {
+            root = Some(ui.id());
+            draw(ui, rect, st, actions);
+        });
+        root.expect("HOME was drawn")
+    }
+
+    /// Typing `005` on the big program number and Enter selects program 4 (the number is shown from 1).
+    #[test]
+    fn typing_the_program_number_selects_that_program() {
+        let mut s = Screen::new();
+        let mut st = sample_state(Model::Vc2, |_| 0);
+        let mut actions = Vec::new();
+        let root = home_frame(&mut s, &mut st, &mut actions, vec![]);
+        let number = root.with("home_num");
+        let at = s.ctx.read_response(number).expect("the number is laid out").rect.center();
+        home_frame(&mut s, &mut st, &mut actions, click(at, Modifiers::NONE));
+        home_frame(&mut s, &mut st, &mut actions, click(at, Modifiers::NONE));
+        assert!(actions.is_empty(), "the double-click sends nothing: {actions:?}");
+        assert!(typed::is_open(&s.ctx, number.with("typed")), "the double-click opens the field on the number");
+        home_frame(&mut s, &mut st, &mut actions, vec![text("005")]);
+        home_frame(&mut s, &mut st, &mut actions, vec![enter()]);
+        assert_eq!(st.vc2.program, 4, "program 005 is index 4");
+        assert!(!actions.is_empty(), "the program change is sent");
+    }
+    /// One wheel line up at `at`, after the pointer has moved there so the number is hovered.
+    fn wheel_up_at(at: Pos2) -> Vec<nih_plug_egui::egui::Event> {
+        vec![
+            nih_plug_egui::egui::Event::PointerMoved(at),
+            nih_plug_egui::egui::Event::MouseWheel { unit: nih_plug_egui::egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, 1.0), modifiers: Modifiers::NONE },
+        ]
+    }
+
+    /// The wheel steps the program while the number is closed, and not while its typing field is open.
+    #[test]
+    fn wheel_does_not_step_the_program_while_typing() {
+        let mut s = Screen::new();
+        let mut st = sample_state(Model::Vc2, |_| 0);
+        let mut actions = Vec::new();
+        let root = home_frame(&mut s, &mut st, &mut actions, vec![]);
+        let number = root.with("home_num");
+        let at = s.ctx.read_response(number).expect("the number is laid out").rect.center();
+        // Below the typing field (30 px high) but inside the number's hit area (80 px): the wheel still reaches the number.
+        let below = Pos2::new(at.x, at.y + 20.0);
+        home_frame(&mut s, &mut st, &mut actions, vec![nih_plug_egui::egui::Event::PointerMoved(below)]);
+
+        home_frame(&mut s, &mut st, &mut actions, click(at, Modifiers::NONE));
+        home_frame(&mut s, &mut st, &mut actions, click(at, Modifiers::NONE));
+        assert!(typed::is_open(&s.ctx, number.with("typed")), "the double-click opens the field on the number");
+        let program = st.vc2.program;
+        actions.clear();
+        home_frame(&mut s, &mut st, &mut actions, wheel_up_at(below));
+        assert_eq!(st.vc2.program, program, "the wheel does not step the program while the field is open");
+        assert!(actions.is_empty(), "no program change is sent while typing: {actions:?}");
+
+        home_frame(&mut s, &mut st, &mut actions, vec![enter()]);
+        assert!(!typed::is_open(&s.ctx, number.with("typed")), "Enter closes the field");
+        // Let the typing-time wheel delta drain with the pointer away from the number.
+        for _ in 0..60 {
+            home_frame(&mut s, &mut st, &mut actions, vec![nih_plug_egui::egui::Event::PointerMoved(Pos2::ZERO)]);
+        }
+        let program = st.vc2.program;
+        actions.clear();
+        home_frame(&mut s, &mut st, &mut actions, vec![nih_plug_egui::egui::Event::PointerMoved(below)]);
+        home_frame(&mut s, &mut st, &mut actions, wheel_up_at(below));
+        assert_eq!(st.vc2.program, program + 1, "with the field closed, the same wheel step moves the program");
+        assert!(!actions.is_empty(), "the program change is sent");
+    }
 
     /// The program wraps inside the card's 64 stored patches, both ways: 63 to 0 and 0 to 63.
     #[test]

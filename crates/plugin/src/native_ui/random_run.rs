@@ -118,6 +118,7 @@ impl NativeUiState {
         if !self.can_roll_at(now) {
             return;
         }
+        self.freeze();
         let restarting = self.random.run.as_ref().map(|r| r.kind);
         if restarting == Some(RunKind::Undo) {
             return;
@@ -166,6 +167,7 @@ impl NativeUiState {
         if self.is_random_running() || self.is_patch_loading_at(now) {
             return;
         }
+        self.freeze();
         let Some((patch, target)) = self.random.undo.clone() else {
             return;
         };

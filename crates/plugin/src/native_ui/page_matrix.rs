@@ -19,6 +19,7 @@ use crate::controller::ControllerEdit;
 use super::kit::{self, RingSize, RingSpec};
 use super::matrix_labels::{self, Group};
 use super::theme::{self, font_mono};
+use super::typed;
 use super::{ActivePicker, NativeAction, NativeUiState};
 use vxt_engine::controllers::Controller;
 
@@ -103,6 +104,12 @@ impl Canvas {
         let _ = kit::spaced_label(&self.painter, pos, Align2::LEFT_CENTER, text, size * K, spacing * K, color);
     }
 
+    /// The rect that [`Canvas::text`] draws `text` in at the same grid position, size and spacing.
+    fn text_rect(&self, x: f32, base: f32, size: f32, spacing: f32, text: &str) -> Rect {
+        let pos = self.at(x, base - 0.36 * size);
+        kit::spaced_rect(&self.painter, pos, Align2::LEFT_CENTER, text, size * K, spacing * K)
+    }
+
     /// `text` cut short with an ellipsis so that it, spaced as [`Canvas::text`] spaces it, fits
     /// `max_w` design-grid units.
     fn fit(&self, text: &str, size: f32, spacing: f32, max_w: f32) -> String {
@@ -153,10 +160,10 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         let number_color = if row.off { theme::INK_MUTED } else { theme::INK };
         cv.painter.text(cv.at(38.0, row.yc), Align2::LEFT_CENTER, (slot + 1).to_string(), font_mono(&cv.painter, 26.0 * K), number_color);
 
-        source_cell(ui, &cv, state, row, m.source);
+        source_cell(ui, &cv, state, actions, row, m.source);
         for (d, (dest, sens)) in [(m.dest1, m.sens1), (m.dest2, m.sens2)].into_iter().enumerate() {
             sense_cell(ui, &cv, state, actions, row, d, sens);
-            dest_cell(ui, &cv, state, row, d, dest);
+            dest_cell(ui, &cv, state, actions, row, d, dest);
         }
     }
 
@@ -183,27 +190,40 @@ fn controller_value(engine: [u8; 5], c: Controller) -> u8 {
     Controller::ALL.iter().position(|&k| k == c).and_then(|i| engine.get(i)).copied().unwrap_or(0)
 }
 
-/// One controller as a mini ring with its caption and value beside it. A drag, scroll or double-click
-/// queues the gesture's edits.
+/// One controller as a mini ring with its caption and value beside it. A drag, scroll, typed value or
+/// Alt-click queues the gesture's edits. Double-click to type, Alt-click to reset.
 fn controller_ring(ui: &mut egui::Ui, cv: &Canvas, actions: &mut Vec<NativeAction>, c: Controller, name: &str, x: f32, engine: u8) {
     let id = ui.id().with(("mx_ctl", name));
     let running: Option<u8> = get_temp(ui, id);
     let pressed = ui.input(|i| i.pointer.primary_down());
     let ring = Rect::from_center_size(cv.at(x, RING_Y), Vec2::splat(RingSize::Mini.diameter()));
-    let spec = RingSpec { label: "", value: i32::from(running.unwrap_or(engine)), min: 0, max: 127, default: 0, signed: false };
-    let changed = kit::value_ring(ui, &format!("mx_ctl_{name}"), ring, RingSize::Mini, &spec).map(|v| v.clamp(0, 127) as u8);
+    let before = running.unwrap_or(engine);
+    let value_pos = cv.at(x + CAPTION_DX, 642.0 - 0.36 * 17.0);
+    let entry_at = value_rect(&cv.painter, value_pos, 17.0, &before.to_string());
+    let spec = RingSpec { label: "", value: i32::from(before), min: 0, max: 127, default: 0, signed: false, entry_at: Some(entry_at) };
+    let salt = format!("mx_ctl_{name}");
+    let changed = kit::value_ring(ui, &salt, ring, RingSize::Mini, &spec).map(|v| v.clamp(0, 127) as u8);
     let (edits, next) = ring_gesture(c, running, changed, pressed);
     set_temp(ui, id, next);
     actions.extend(edits.into_iter().map(NativeAction::Controller));
 
     let shown = changed.or(running).unwrap_or(engine);
     cv.text(x + CAPTION_DX, RING_Y - 4.0, 15.0, 2.0, name, theme::INK_SEC);
-    cv.text(x + CAPTION_DX, 642.0, 17.0, 0.0, &shown.to_string(), if shown == 0 { theme::INK_MUTED } else { theme::INK });
+    if !kit::ring_typing(ui, &salt) {
+        cv.text(x + CAPTION_DX, 642.0, 17.0, 0.0, &shown.to_string(), if shown == 0 { theme::INK_MUTED } else { theme::INK });
+    }
+}
+
+/// The rect a mono value `text` covers at grid font `size`, its left edge at `pos` and centred on
+/// it vertically: the field that types the value centres on this.
+fn value_rect(painter: &Painter, pos: Pos2, size: f32, text: &str) -> Rect {
+    let width = kit::text_width(painter, &font_mono(painter, size * K), text);
+    Rect::from_min_size(pos - Vec2::new(0.0, size * K * 0.5), Vec2::new(width, size * K))
 }
 
 /// The edits of one frame of a ring gesture, and the value the gesture holds afterwards. A value
 /// changed while the button is held starts the gesture (`Begin`) and continues it (`Set`). A change
-/// with the button up (a scroll step, a double-click) is a gesture of its own, closed at once.
+/// with the button up (a scroll step, a typed value, an Alt-click) is a gesture of its own, closed at once.
 /// Releasing the button closes the gesture.
 fn ring_gesture(c: Controller, running: Option<u8>, changed: Option<u8>, pressed: bool) -> (Vec<ControllerEdit>, Option<u8>) {
     let mut edits = Vec::new();
@@ -302,11 +322,23 @@ fn set_temp<T: Clone + Send + Sync + 'static>(ui: &egui::Ui, id: egui::Id, value
     });
 }
 
-/// The source's short label over its words. Clicking either opens the source picker.
-fn source_cell(ui: &egui::Ui, cv: &Canvas, state: &mut NativeUiState, row: Row, source: u8) {
+/// The source's short label over its words. Clicking either opens the source picker; a double-click
+/// types a source (`CC07`) and Enter sets it.
+fn source_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, actions: &mut Vec<NativeAction>, row: Row, source: u8) {
     let (short, words) = label_text(matrix_labels::source(source));
     let hit = Rect::from_min_max(cv.at(SOURCE_X - 6.0, row.yc - 22.0), cv.at(SOURCE_X + SOURCE_LABEL_W, row.yc + 22.0));
     let resp = ui.interact(hit, ui.id().with(("mx_source", row.slot)), Sense::click());
+    let at = cv.text_rect(SOURCE_X, row.yc - 3.0, 19.0, 2.0, short);
+    let last = i32::try_from(matrix_labels::SOURCES.len() - 1).unwrap_or(0);
+    let read = |t: &str| typed::read(t, 0, last, &|v: i32| matrix_labels::SOURCES[v as usize].short.to_owned());
+    let entry = typed::name_entry(ui, &resp, at, short, &read, true);
+    if let Some(v) = entry.value {
+        let bytes = write(state, row.slot, MatrixField::Source, v);
+        state.emit(actions, bytes);
+    }
+    if entry.list_opens {
+        state.open_picker(ActivePicker::MatrixSource { slot: row.slot as u8 });
+    }
     let short_color = if row.off {
         theme::INK_MUTED
     } else if resp.hovered() {
@@ -314,12 +346,11 @@ fn source_cell(ui: &egui::Ui, cv: &Canvas, state: &mut NativeUiState, row: Row, 
     } else {
         theme::INK
     };
-    cv.text(SOURCE_X, row.yc - 3.0, 19.0, 2.0, short, short_color);
+    if !entry.editing {
+        cv.text(SOURCE_X, row.yc - 3.0, 19.0, 2.0, short, short_color);
+    }
     let words = cv.fit(words, 14.0, 2.0, SOURCE_LABEL_W);
     cv.text(SOURCE_X, row.yc + 15.0, 14.0, 2.0, &words, if row.off { theme::INK_MUTED } else { theme::INK_SEC });
-    if resp.clicked() {
-        state.open_picker(ActivePicker::MatrixSource { slot: row.slot as u8 });
-    }
 }
 
 /// The sense of destination `d` as a small signed ring, with its value beside it. A change is
@@ -327,14 +358,26 @@ fn source_cell(ui: &egui::Ui, cv: &Canvas, state: &mut NativeUiState, row: Row, 
 fn sense_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, actions: &mut Vec<NativeAction>, row: Row, d: usize, sens: i8) {
     let cx = DEST_RING_X[d];
     let ring = Rect::from_center_size(cv.at(cx, row.yc), Vec2::splat(RingSize::Mini.diameter()));
-    let spec = RingSpec { label: "", value: i32::from(sens), min: -SENS_MAX, max: SENS_MAX, default: 0, signed: true };
-    let changed = kit::value_ring(ui, &format!("mx_sense{d}_{}", row.slot), ring, RingSize::Mini, &spec);
+    let value_pos = cv.at(cx + VALUE_DX, row.yc);
+    let entry_at = value_rect(&cv.painter, value_pos, 17.0, &sens_text(i32::from(sens)));
+    let default = loaded_sense(state, row.slot, d);
+    let spec = RingSpec { label: "", value: i32::from(sens), min: -SENS_MAX, max: SENS_MAX, default, signed: true, entry_at: Some(entry_at) };
+    let salt = format!("mx_sense{d}_{}", row.slot);
+    let changed = kit::value_ring(ui, &salt, ring, RingSize::Mini, &spec);
     if let Some(v) = changed {
         sense_edit(state, actions, row.slot, d, v);
     }
-    let shown = changed.unwrap_or(i32::from(sens));
-    let color = if row.off || shown == 0 { theme::INK_MUTED } else { theme::INK };
-    cv.painter.text(cv.at(cx + VALUE_DX, row.yc), Align2::LEFT_CENTER, sens_text(shown), font_mono(&cv.painter, 17.0 * K), color);
+    if !kit::ring_typing(ui, &salt) {
+        let shown = changed.unwrap_or(i32::from(sens));
+        let color = if row.off || shown == 0 { theme::INK_MUTED } else { theme::INK };
+        cv.painter.text(value_pos, Align2::LEFT_CENTER, sens_text(shown), font_mono(&cv.painter, 17.0 * K), color);
+    }
+}
+
+/// The sense of destination `d` in row `slot` as the loaded patch has it: the Alt-click default of its ring.
+fn loaded_sense(state: &NativeUiState, slot: usize, d: usize) -> i32 {
+    let m = state.stored().matrix[slot];
+    i32::from(if d == 0 { m.sens1 } else { m.sens2 })
 }
 
 /// Write destination `d`'s sense of `slot`. It is the same whether the row's source is OFF or not: an
@@ -345,14 +388,28 @@ pub(super) fn sense_edit(state: &mut NativeUiState, actions: &mut Vec<NativeActi
     state.emit(actions, bytes);
 }
 
-/// The destination's short label over its words. Clicking either opens the destination picker.
-fn dest_cell(ui: &egui::Ui, cv: &Canvas, state: &mut NativeUiState, row: Row, d: usize, dest: u8) {
+/// The destination's short label over its words. Clicking either opens the destination picker, which
+/// Alt-click does not; a double-click types a destination (`TVA-LVL`) and Enter sets it.
+fn dest_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, actions: &mut Vec<NativeAction>, row: Row, d: usize, dest: u8) {
     let label = matrix_labels::dest(dest);
     let (short, words) = label_text(label);
     let off = row.off || label.is_some_and(|l| l.group == Group::Off);
     let x = DEST_RING_X[d] + DEST_LABEL_DX;
     let hit = Rect::from_min_max(cv.at(x - 6.0, row.yc - 22.0), cv.at(x + DEST_LABEL_W, row.yc + 22.0));
     let resp = ui.interact(hit, ui.id().with(("mx_dest", row.slot, d)), Sense::click());
+    let at = cv.text_rect(x, row.yc - 3.0, 17.0, 1.0, short);
+    let last = i32::try_from(matrix_labels::DESTS.len() - 1).unwrap_or(0);
+    let read = |t: &str| typed::read(t, 0, last, &|v: i32| matrix_labels::DESTS[v as usize].short.to_owned());
+    let entry = typed::name_entry(ui, &resp, at, short, &read, true);
+    let second = d == 1;
+    if let Some(v) = entry.value {
+        let field = if second { MatrixField::Dest2 } else { MatrixField::Dest1 };
+        let bytes = write(state, row.slot, field, v);
+        state.emit(actions, bytes);
+    }
+    if entry.list_opens {
+        state.open_picker(ActivePicker::MatrixDest { slot: row.slot as u8, second });
+    }
     let short_color = if off {
         theme::INK_MUTED
     } else if resp.hovered() {
@@ -360,12 +417,11 @@ fn dest_cell(ui: &egui::Ui, cv: &Canvas, state: &mut NativeUiState, row: Row, d:
     } else {
         theme::INK
     };
-    cv.text(x, row.yc - 3.0, 17.0, 1.0, short, short_color);
+    if !entry.editing {
+        cv.text(x, row.yc - 3.0, 17.0, 1.0, short, short_color);
+    }
     let words = cv.fit(words, 14.0, 2.0, DEST_LABEL_W);
     cv.text(x, row.yc + 15.0, 14.0, 2.0, &words, if off { theme::INK_MUTED } else { theme::INK_SEC });
-    if resp.clicked() {
-        state.open_picker(ActivePicker::MatrixDest { slot: row.slot as u8, second: d == 1 });
-    }
 }
 
 /// The short and words text of a matrix label: `?` and nothing for a value the table does not name.
@@ -537,6 +593,19 @@ mod tests {
         assert_eq!(sections[0].heading, None);
         assert_eq!(sections[0].items, vec![(0, "OFF".to_owned())]);
         assert_eq!(sections[1].heading, Some("MIDI CC"));
+    }
+
+    /// A sense ring's Alt-click default is the loaded patch's sense of that destination, not 0.
+    #[test]
+    fn a_sense_ring_resets_to_the_loaded_patch_sense() {
+        let mut st = NativeUiState::default();
+        let mut loaded = vxt_engine::synth_state::SynthState::default();
+        loaded.matrix[2].sens1 = -17;
+        loaded.matrix[2].sens2 = 33;
+        st.sync_from_engine(Some(loaded), false);
+        st.local.matrix[2].sens1 = 5;
+        assert_eq!(loaded_sense(&st, 2, 0), -17);
+        assert_eq!(loaded_sense(&st, 2, 1), 33);
     }
 
     #[test]

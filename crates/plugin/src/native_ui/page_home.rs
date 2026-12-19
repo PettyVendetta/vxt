@@ -19,10 +19,10 @@ use vxt_engine::synth_state::{
 };
 
 use super::kit::{self, RingSize, RingSpec};
-use super::page_filter::TB_RESONANCE_DEFAULT;
+use super::page_filter::{TB_RESONANCE_DEFAULT, cosm_default};
 use super::random_run::{Progress, RunKind};
 use super::theme::{self, font_mono, font_ui_bold};
-use super::{CosmSel, NativeAction, NativeUiState, OscSel, Page};
+use super::{CosmSel, NativeAction, NativeUiState, OscSel, Page, page_amp, typed};
 
 /// One of the eight E1–E8 controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,37 +84,57 @@ fn cosm_group(cosm2: bool) -> &'static str {
     if cosm2 { "COSM 2" } else { "COSM 1" }
 }
 
-/// Current label, value and range of an encoder in the active zone.
+/// Current label, value and range of an encoder in the active zone. Its default is the loaded patch's
+/// value of the same field.
 pub(crate) fn view(state: &NativeUiState, enc: Encoder) -> EncoderView {
-    let z = &state.local.zones[usize::from(state.active_zone)];
+    let zi = usize::from(state.active_zone);
+    let z = &state.local.zones[zi];
+    let loaded = &state.stored().zones[zi];
     match enc {
         Encoder::OscFirst { osc2 } => {
-            let osc = if osc2 { z.osc2 } else { z.osc1 };
-            let (label, value) = if osc.osc_type == 1 {
-                ("TIME", i32::from(osc.time))
+            let (osc, loaded_osc) = if osc2 { (z.osc2, loaded.osc2) } else { (z.osc1, loaded.osc1) };
+            let (label, value, default) = if osc.osc_type == 1 {
+                ("TIME", i32::from(osc.time), i32::from(loaded_osc.time))
             } else {
-                ("PW / MOD", i32::from(osc.pw))
+                ("PW / MOD", i32::from(osc.pw), i32::from(loaded_osc.pw))
             };
-            EncoderView { group: osc_group(osc2), label, value, min: -63, max: 63, default: 0, signed: true }
+            EncoderView { group: osc_group(osc2), label, value, min: -63, max: 63, default, signed: true }
         }
         Encoder::OscSecond { osc2 } => {
-            let osc = if osc2 { z.osc2 } else { z.osc1 };
+            let (osc, loaded_osc) = if osc2 { (z.osc2, loaded.osc2) } else { (z.osc1, loaded.osc1) };
             if osc.osc_type == 1 {
-                EncoderView { group: osc_group(osc2), label: "FORMANT", value: i32::from(osc.formant), min: -63, max: 63, default: 0, signed: true }
+                EncoderView {
+                    group: osc_group(osc2),
+                    label: "FORMANT",
+                    value: i32::from(osc.formant),
+                    min: -63,
+                    max: 63,
+                    default: i32::from(loaded_osc.formant),
+                    signed: true,
+                }
             } else {
-                EncoderView { group: osc_group(osc2), label: "FAT", value: i32::from(osc.fat), min: 0, max: 127, default: 0, signed: false }
+                EncoderView {
+                    group: osc_group(osc2),
+                    label: "FAT",
+                    value: i32::from(osc.fat),
+                    min: 0,
+                    max: 127,
+                    default: i32::from(loaded_osc.fat),
+                    signed: false,
+                }
             }
         }
         Encoder::Cosm { cosm2, slot } => {
             let cosm = if cosm2 { z.cosm2 } else { z.cosm1 };
-            let (pidx, label, min, max, default) = cosm_primary_pair(cosm.cosm_type)[slot];
+            let loaded_cosm = if cosm2 { loaded.cosm2 } else { loaded.cosm1 };
+            let (pidx, label, min, max, spec_default) = cosm_primary_pair(cosm.cosm_type)[slot];
             EncoderView {
                 group: cosm_group(cosm2),
                 label,
                 value: i32::from(cosm.params[pidx]),
                 min,
                 max,
-                default,
+                default: cosm_default(&loaded_cosm, &cosm, pidx, spec_default),
                 signed: min < 0,
             }
         }
@@ -206,8 +226,25 @@ pub fn draw(
         }
     }
 
-    ui.painter().text(Pos2::new(num_x, num_cy), Align2::LEFT_CENTER, &num_text, num_font, theme::INK);
-    let num_resp = ui.interact(num_r, ui.id().with("home_num"), Sense::hover());
+    let num_resp = ui.interact(num_r, ui.id().with("home_num"), Sense::click());
+    let num_at = kit::numeral_rect(ui.painter(), Pos2::new(num_x, num_cy), Align2::LEFT_CENTER, &num_text, 96.0);
+    let num_double = num_resp.double_clicked() && !ui.input(|i| i.modifiers.alt);
+    let typed_patch = page_amp::numeral_entry(
+        ui,
+        "home_patch",
+        num_at,
+        i32::from(state.local.patch_num),
+        (0, 511),
+        &|v| format!("{:03}", v + 1),
+        num_double,
+    );
+    let patch_open = typed::is_open(ui.ctx(), page_amp::drag_key(ui, "home_patch"));
+    if !patch_open {
+        ui.painter().text(Pos2::new(num_x, num_cy), Align2::LEFT_CENTER, &num_text, num_font, theme::INK);
+    }
+    if let Some(patch) = typed_patch {
+        state.select_patch(actions, patch as u16, catalog);
+    }
 
     // The name column sits on the 8 px grid, right of the largest (3-digit) number and its chevrons.
     let name_x = left + 272.0;
@@ -232,7 +269,7 @@ pub fn draw(
         state.page = Page::Patches;
         state.picker = None;
     }
-    if num_resp.hovered() || name_resp.hovered() {
+    if !patch_open && (num_resp.hovered() || name_resp.hovered()) {
         let scroll = ui.input_mut(|i| {
             let s = i.smooth_scroll_delta.y;
             if s.abs() > 0.01 {
@@ -338,7 +375,7 @@ pub fn draw(
         let slot = Rect::from_min_size(Pos2::new(left + slot_w * i as f32, ring_top), Vec2::new(slot_w, RingSize::Large.slot_height()));
         let tag = format!("E{} {}", i + 1, v.group);
         let _ = kit::spaced_label(ui.painter(), Pos2::new(cx, ring_top - 14.0), Align2::CENTER_CENTER, &tag, 7.5, 1.0, theme::INK_SEC);
-        let spec = RingSpec { label: v.label, value: v.value, min: v.min, max: v.max, default: v.default, signed: v.signed };
+        let spec = RingSpec { label: v.label, value: v.value, min: v.min, max: v.max, default: v.default, signed: v.signed, entry_at: None };
         if let Some(nv) = kit::value_ring(ui, &format!("home_e{}", i + 1), slot, RingSize::Large, &spec) {
             apply(state, actions, enc, nv);
         }
@@ -587,6 +624,25 @@ mod tests {
         assert_eq!(writing(Some(&p(0.0, None))), None, "nothing is written before the first message");
     }
 
+    /// A COSM encoder after its type was changed: its Alt-click default is the new type's own default,
+    /// not the loaded value of the old type's parameter.
+    #[test]
+    fn a_cosm_encoder_defaults_to_the_new_types_default_after_a_type_change() {
+        use vxt_engine::synth_state::SynthState;
+        let mut st = NativeUiState::default();
+        let mut loaded = SynthState::default();
+        loaded.zones[0].cosm1.cosm_type = 10; // TVF: its slot 0 is MODE
+        loaded.zones[0].cosm1.params[0] = 77;
+        loaded.zones[0].cosm1.params[4] = 77; // TVF slot 0 is CUTOFF (idx 4)
+        st.sync_from_engine(Some(loaded), false);
+        st.local.zones[0].cosm1.cosm_type = 1; // OD/DS: DRIVE, default 40
+        let v = view(&st, ENCODERS[4]);
+        assert_eq!(v.label, "DRIVE");
+        assert_eq!(v.default, 40);
+        st.local.zones[0].cosm1.cosm_type = 10; // back to the loaded type: its own loaded value
+        assert_eq!(view(&st, ENCODERS[4]).default, 77);
+    }
+
     #[test]
     fn encoder_views_follow_the_oscillator_type() {
         let mut st = NativeUiState::default();
@@ -597,5 +653,74 @@ mod tests {
         assert_eq!(view(&st, ENCODERS[0]).label, "PW / MOD");
         assert_eq!(view(&st, ENCODERS[1]).label, "FAT");
         assert!(!view(&st, ENCODERS[1]).signed);
+    }
+
+    /// Alt-click on an E ring returns it to the loaded patch's value: the ring is scrolled off that value,
+    /// then reset, and the message it sends carries the loaded value.
+    #[test]
+    fn alt_click_returns_an_e_ring_to_the_loaded_patch() {
+        use crate::native_ui::typed::harness::{Screen, click};
+        use nih_plug_egui::egui::Modifiers;
+        use vxt_engine::synth_state::SynthState;
+
+        let mut st = NativeUiState::default();
+        let mut loaded = SynthState::default();
+        loaded.zones[0].osc1.osc_type = 1; // PCM: E1 is TIME
+        loaded.zones[0].osc1.time = 12;
+        st.sync_from_engine(Some(loaded), false);
+        st.local.zones[0].osc1.time = 40; // scrolled away from the loaded value
+
+        let rect = Rect::from_min_size(Pos2::new(24.0, 24.0), Vec2::new(592.0, 416.0));
+        // E1 is the first of eight rings across the bottom of the page (see `draw`).
+        let slot_w = rect.width() / 8.0;
+        let ring_top = rect.bottom() - RingSize::Large.slot_height() - 16.0;
+        let centre = Pos2::new(rect.left() + slot_w * 0.5, ring_top + RingSize::Large.diameter() * 0.5);
+        let mut actions = Vec::new();
+        let mut s = Screen::new();
+        s.frame(vec![], Modifiers::NONE, |ui| draw(ui, rect, &mut st, None, &mut actions)); // lays the page out
+        s.frame(click(centre, Modifiers::ALT), Modifiers::ALT, |ui| draw(ui, rect, &mut st, None, &mut actions));
+
+        assert_eq!(st.local.zones[0].osc1.time, 12, "the ring is back on the loaded value");
+        let sent = dt1_biased(addr_zone(0, 0x34), 12, 64);
+        assert!(actions.iter().any(|a| matches!(a, NativeAction::MidiRaw(b) if *b == sent)), "the loaded value is sent: {actions:?}");
+    }
+
+    /// One frame of HOME on `s`: the actions it sent, and the id of the frame's root `Ui`.
+    fn home_frame(
+        s: &mut crate::native_ui::typed::harness::Screen,
+        st: &mut NativeUiState,
+        rect: Rect,
+        events: Vec<nih_plug_egui::egui::Event>,
+        modifiers: nih_plug_egui::egui::Modifiers,
+    ) -> (Vec<NativeAction>, egui::Id) {
+        let (mut actions, mut root) = (Vec::new(), None);
+        s.frame(events, modifiers, |ui| {
+            root = Some(ui.id());
+            draw(ui, rect, st, None, &mut actions);
+        });
+        (actions, root.expect("the frame drew HOME"))
+    }
+
+    /// Typing a patch number on HOME selects that patch, and sends nothing else.
+    #[test]
+    fn typing_a_patch_number_selects_it() {
+        use crate::native_ui::typed::{self, harness::{Screen, click, enter, text}};
+        use nih_plug_egui::egui::Modifiers;
+        use vxt_engine::synth_state::midi_select_patch;
+
+        let rect = Rect::from_min_size(Pos2::new(24.0, 24.0), Vec2::new(592.0, 416.0));
+        let mut st = NativeUiState::default();
+        let mut s = Screen::new();
+        let root = home_frame(&mut s, &mut st, rect, vec![], Modifiers::NONE).1;
+        let at = s.ctx.read_response(root.with("home_num")).expect("HOME laid out").rect.center();
+        home_frame(&mut s, &mut st, rect, click(at, Modifiers::NONE), Modifiers::NONE);
+        let (opened, _) = home_frame(&mut s, &mut st, rect, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(opened.is_empty(), "the double-click sends nothing: {opened:?}");
+        assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("001"), "the field opens on the patch as shown");
+        home_frame(&mut s, &mut st, rect, vec![text("7")], Modifiers::NONE);
+        let (sent, _) = home_frame(&mut s, &mut st, rect, vec![enter()], Modifiers::NONE);
+        assert_eq!(st.local.patch_num, 6, "patch 007 is number 6");
+        assert_eq!(sent.len(), 1, "only the patch select is sent: {sent:?}");
+        assert!(matches!(&sent[0], NativeAction::MidiRaw(b) if *b == midi_select_patch(6)), "{sent:?}");
     }
 }

@@ -27,6 +27,7 @@ mod page_patches;
 mod picker;
 mod random;
 mod random_run;
+pub(crate) mod typed;
 
 use std::time::{Duration, Instant};
 
@@ -183,6 +184,22 @@ pub struct Level {
     pub text: String,
 }
 
+/// The loaded patch's state, the value an Alt-click returns a control to.
+#[derive(Clone, Debug, PartialEq)]
+enum Reference {
+    /// Follows the engine: a patch selection, an engine-reported patch change, a reset and the sync that
+    /// settles a patch all make the state the sync adopts the reference. `None` until one is adopted.
+    Following(Option<SynthState>),
+    /// Set by the first local edit, which ends the following. `None` if no state was ever adopted.
+    Frozen(Option<SynthState>),
+}
+
+impl Default for Reference {
+    fn default() -> Self {
+        Self::Frozen(None)
+    }
+}
+
 /// Persistent editor-side state for the native HD synth UI.
 pub struct NativeUiState {
     /// Page shown in the body.
@@ -195,6 +212,8 @@ pub struct NativeUiState {
     pub active_zone: u8,
     /// Local optimistic copy of the live synth state.
     pub local: SynthState,
+    /// The state the loaded patch came with, and whether it still follows the engine.
+    reference: Reference,
     /// Whether `local` has been seeded from the engine at least once.
     pub has_state: bool,
     /// Last `SynthState::generation` accepted from the engine.
@@ -236,6 +255,7 @@ impl Default for NativeUiState {
             cosm_sel: CosmSel::One,
             active_zone: 0,
             local: SynthState::default(),
+            reference: Reference::default(),
             has_state: false,
             engine_generation: 0,
             last_local_edit: None,
@@ -284,6 +304,7 @@ impl NativeUiState {
 
     /// Clear cached state when a new engine starts (e.g. package or card switch).
     pub fn reset(&mut self) {
+        self.reference = Reference::Following(None);
         self.has_state = false;
         self.engine_generation = 0;
         self.last_local_edit = None;
@@ -316,7 +337,9 @@ impl NativeUiState {
             self.engine_generation = st.generation;
             return;
         }
-        // The selected patch has loaded, or its wait has expired.
+        // The awaited patch has arrived, or its wait has expired. An edit made while it loaded ended the
+        // following, so the arrival takes the reference back.
+        let arrived = self.loading_patch.is_some_and(|(patch, _)| patch == st.patch_num);
         self.loading_patch = None;
         if self.is_random_running() {
             // While a run writes, the engine's readbacks are kept for its settling check only.
@@ -326,6 +349,15 @@ impl NativeUiState {
         }
         let patch_changed = !self.has_state || st.patch_num != self.local.patch_num;
         let settled = !pointer_down && self.last_local_edit.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(350));
+        if patch_changed || arrived {
+            self.follow();
+        }
+        if let Reference::Following(reference) = &mut self.reference
+            && (patch_changed || settled || arrived)
+            && reference.as_ref() != Some(&st)
+        {
+            *reference = Some(st.clone());
+        }
         if patch_changed || settled {
             self.engine_generation = st.generation;
             self.local = st;
@@ -336,9 +368,34 @@ impl NativeUiState {
         }
     }
 
+    /// The state of the loaded patch: the value an Alt-click returns a control to. Before a patch is
+    /// adopted it is `local`.
+    pub(crate) fn stored(&self) -> &SynthState {
+        match &self.reference {
+            Reference::Following(Some(st)) | Reference::Frozen(Some(st)) => st,
+            Reference::Following(None) | Reference::Frozen(None) => &self.local,
+        }
+    }
+
+    /// Resume following the engine: the reference keeps its state until the next adopted one replaces it.
+    fn follow(&mut self) {
+        let state = match std::mem::take(&mut self.reference) {
+            Reference::Following(state) | Reference::Frozen(state) => state,
+        };
+        self.reference = Reference::Following(state);
+    }
+
+    /// End the following: the reference stays the state it has until the next patch.
+    fn freeze(&mut self) {
+        if let Reference::Following(state) = std::mem::take(&mut self.reference) {
+            self.reference = Reference::Frozen(state);
+        }
+    }
+
     /// Record a local optimistic change and emit its Roland `SysEx` / MIDI message.
     pub(crate) fn emit(&mut self, actions: &mut Vec<NativeAction>, bytes: Vec<u8>) {
         self.last_local_edit = Some(Instant::now());
+        self.freeze();
         if bytes != self.last_sent_midi {
             self.last_sent_midi.clone_from(&bytes);
             actions.push(NativeAction::MidiRaw(bytes));
@@ -364,6 +421,7 @@ impl NativeUiState {
         // The undo snapshot and any run belong to the patch that is leaving.
         self.random.forget();
         self.local.patch_num = p;
+        self.follow();
         if let Some(entry) = catalog.and_then(|c| c.patches.get(usize::from(p))) {
             entry.name.clone_into(&mut self.local.patch_name);
         }
@@ -534,11 +592,14 @@ fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, ac
 
     // Zone: `ZONE ‹ Z01 ›`, the chevrons or the scroll wheel step through the 16 zones
     let zone_val = format!("Z{:02}", z_idx + 1);
-    let (step, nx) = stepper_item(ui, rect, x, "status_zone", "ZONE", &zone_val, true);
-    if step != 0 {
-        state.step_zone(step);
+    let zone = stepper_item(ui, rect, x, "status_zone", "ZONE", &zone_val, true);
+    if zone.step != 0 {
+        state.step_zone(zone.step);
     }
-    x = nx + STATUS_GAP;
+    if let Some(z) = stepper_entry(ui, "status_zone", &zone, &zone_val, (0, 15), &|v| format!("Z{:02}", v + 1)) {
+        state.step_zone(z - i32::from(z_idx));
+    }
+    x = zone.end + STATUS_GAP;
 
     // Structure: `STRUCT 1 2 3`
     let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "STRUCT", 7.5, 1.0, theme::INK_SEC);
@@ -560,56 +621,76 @@ fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, ac
 
     // Tempo: drag or scroll over `BPM 120.0`
     let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "BPM", 7.5, 1.0, theme::INK_SEC);
-    let tempo_txt = format!("{:.1}", f32::from(state.local.tempo_x10) / 10.0);
+    let tempo_txt = tenths_text(i32::from(state.local.tempo_x10));
     let val_font = font_mono(&painter, 9.5);
     let val_x = x + cap + 6.0;
     let val_w = kit::text_width(&painter, &val_font, &tempo_txt);
     let tempo_r = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(val_x + val_w + 2.0, rect.bottom()));
     let tempo_resp = ui.interact(tempo_r, ui.id().with("status_tempo"), Sense::click_and_drag());
-    if tempo_resp.drag_started() {
-        ui.ctx().data_mut(|m| m.insert_temp(ui.id().with("status_tempo_acc"), 0.0_f32));
-    }
-    if tempo_resp.dragged() {
-        // Sub-step movement is kept in egui memory, so slow drags add up like `value_ring` does.
-        let acc_id = ui.id().with("status_tempo_acc");
-        let d = tempo_resp.drag_delta();
-        let acc = ui.ctx().data_mut(|m| m.get_temp::<f32>(acc_id).unwrap_or(0.0)) + (d.x - d.y) * 2.0;
-        let step = acc.trunc() as i32;
-        ui.ctx().data_mut(|m| m.insert_temp(acc_id, acc - step as f32));
-        if step != 0 {
-            set_tempo(state, actions, i32::from(state.local.tempo_x10) + step);
+    let tempo_key = status_typing_key(ui, "status_tempo");
+    if typed::alt_clicked(ui, &tempo_resp) {
+        set_tempo(state, actions, 1200);
+    } else if !typed::is_open(ui.ctx(), tempo_key) {
+        if tempo_resp.drag_started() {
+            ui.ctx().data_mut(|m| m.insert_temp(ui.id().with("status_tempo_acc"), 0.0_f32));
         }
-    } else if tempo_resp.hovered() {
-        let scroll = ui.input_mut(|i| {
-            let s = i.smooth_scroll_delta.y;
-            if s.abs() > 0.01 {
-                i.smooth_scroll_delta.y = 0.0;
+        if tempo_resp.dragged() {
+            // Sub-step movement is kept in egui memory, so slow drags add up like `value_ring` does.
+            let acc_id = ui.id().with("status_tempo_acc");
+            let d = tempo_resp.drag_delta();
+            let acc = ui.ctx().data_mut(|m| m.get_temp::<f32>(acc_id).unwrap_or(0.0)) + (d.x - d.y) * 2.0;
+            let step = acc.trunc() as i32;
+            ui.ctx().data_mut(|m| m.insert_temp(acc_id, acc - step as f32));
+            if step != 0 {
+                set_tempo(state, actions, i32::from(state.local.tempo_x10) + step);
             }
-            s
-        });
-        if scroll.abs() > 0.5 {
-            set_tempo(state, actions, i32::from(state.local.tempo_x10) + if scroll > 0.0 { 10 } else { -10 });
+        } else if tempo_resp.hovered() {
+            let scroll = ui.input_mut(|i| {
+                let s = i.smooth_scroll_delta.y;
+                if s.abs() > 0.01 {
+                    i.smooth_scroll_delta.y = 0.0;
+                }
+                s
+            });
+            if scroll.abs() > 0.5 {
+                set_tempo(state, actions, i32::from(state.local.tempo_x10) + if scroll > 0.0 { 10 } else { -10 });
+            }
         }
+    }
+    let tempo_value_r = kit::numeral_rect(&painter, Pos2::new(val_x, cy), Align2::LEFT_CENTER, &tempo_txt, 9.5);
+    let open = (tempo_resp.double_clicked() && !ui.input(|i| i.modifiers.alt)).then(|| tempo_txt.clone());
+    if let Some(v) = typed::entry(ui, tempo_key, open, tempo_value_r, &|t| typed::read(t, 200, 2500, &tenths_text)) {
+        set_tempo(state, actions, v);
     }
     let tempo_hot = tempo_resp.hovered() || tempo_resp.dragged();
-    painter.text(
-        Pos2::new(val_x, cy),
-        Align2::LEFT_CENTER,
-        tempo_txt,
-        val_font,
-        if tempo_hot { theme::ACCENT } else { theme::INK },
-    );
+    if !typed::is_open(ui.ctx(), tempo_key) {
+        painter.text(
+            Pos2::new(val_x, cy),
+            Align2::LEFT_CENTER,
+            tempo_txt,
+            val_font,
+            if tempo_hot { theme::ACCENT } else { theme::INK },
+        );
+    }
     x = tempo_r.right() + STATUS_GAP;
 
     // Octave shift: `OCT ‹ +0 ›` (wraps at -3 and +3 like the old stepper)
     let oct_txt = format!("{:+}", state.local.octave_shift);
-    let (step, nx) = stepper_item(ui, rect, x, "status_oct", "OCT", &oct_txt, false);
-    if step != 0 {
-        let oct = (i32::from(state.local.octave_shift) + 3 + step).rem_euclid(7) - 3;
-        state.local.octave_shift = oct as i8;
-        state.emit(actions, dt1_biased([0x10, 0x00, 0x00, 0x0F], oct, 4));
+    let oct = stepper_item(ui, rect, x, "status_oct", "OCT", &oct_txt, false);
+    let cur = i32::from(state.local.octave_shift);
+    let typed_oct = stepper_entry(ui, "status_oct", &oct, &oct_txt, (-3, 3), &|v| format!("{v:+}"));
+    let next_oct = if oct.alt_clicked {
+        Some(0)
+    } else if oct.step != 0 {
+        Some((cur + 3 + oct.step).rem_euclid(7) - 3)
+    } else {
+        typed_oct
+    };
+    if let Some(next) = next_oct.filter(|&o| o != cur) {
+        state.local.octave_shift = next as i8;
+        state.emit(actions, dt1_biased([0x10, 0x00, 0x00, 0x0F], next, 4));
     }
-    x = nx + STATUS_GAP;
+    x = oct.end + STATUS_GAP;
 
     // ARP and PORTA: text switches like the segments around them, orange when on. Outlined
     // capsules would not leave room for the level rings.
@@ -731,8 +812,14 @@ fn compiling_pill(ui: &mut egui::Ui, keys: Rect, percent: f32) {
     ui.interact(rect, ui.id().with("compiling_pill"), Sense::hover()).on_hover_text(crate::skin::COMPILING_TIP);
 }
 
+/// A level in tenths of a dB as the typed field shows it: `-3.5`, `+1.5`, `0.0` for zero.
+fn db_text(tenths: i32) -> String {
+    format!("{:+.1}", tenths as f32 / 10.0).replace("+0.0", "0.0")
+}
+
 /// The `IN` and `OUT` level rings, ending at `right`: each a label and a ring that shows the
-/// knob's position. Drag or scroll turns the level, and a double-click returns it to 0 dB.
+/// knob's position. Drag or scroll turns the level, a double-click opens a field to type it in dB,
+/// and Alt-click returns it to 0 dB.
 fn level_rings(ui: &mut egui::Ui, right: f32, cy: f32, levels: &[Level; 2], actions: &mut Vec<NativeAction>) {
     let painter = ui.painter().clone();
     let keys = [(Gain::Input, "key_in", "IN"), (Gain::Output, "key_out", "OUT")];
@@ -740,8 +827,17 @@ fn level_rings(ui: &mut egui::Ui, right: f32, cy: f32, levels: &[Level; 2], acti
     for (((g, salt, label), level), w) in keys.into_iter().zip(levels).zip(LEVEL_CELL_W) {
         let cell = Rect::from_min_size(Pos2::new(x, cy - LEVEL_CELL_H / 2.0), Vec2::new(w, LEVEL_CELL_H));
         let resp = ui.interact(cell, ui.id().with(salt), Sense::click_and_drag());
+        let key = status_typing_key(ui, salt);
         let mut edits = Vec::new();
-        gain::interact(ui, &resp, g, level.normalized, level.default, &mut edits);
+        if !typed::is_open(ui.ctx(), key) {
+            gain::interact(ui, &resp, g, level.normalized, level.default, &mut edits);
+        }
+        let double_clicked = resp.double_clicked() && !ui.input(|i| i.modifiers.alt);
+        let open = double_clicked.then(|| db_text((gain::db_of(level.normalized) * 10.0).round() as i32));
+        let read = |t: &str| typed::read(t, -120, 120, &db_text);
+        if let Some(tenths) = typed::entry(ui, key, open, cell, &read) {
+            gain::set_gesture(ui, resp.id, g, gain::normalized_of(tenths as f32 / 10.0), &mut edits);
+        }
         actions.extend(edits.into_iter().map(NativeAction::Gain));
 
         let hot = resp.hovered() || resp.dragged();
@@ -762,7 +858,7 @@ fn level_rings(ui: &mut egui::Ui, right: f32, cy: f32, levels: &[Level; 2], acti
         let tip = ring_point(centre, LEVEL_RING_R - 1.0, gain::degrees(shown));
         painter.line_segment([centre, tip], Stroke::new(1.0_f32, theme::INK));
 
-        resp.on_hover_text(format!("{label} {} · drag or scroll, double-click for 0 dB", level.text));
+        resp.on_hover_text(format!("{label} {} · drag or scroll, double-click to type, Alt-click for 0 dB", level.text));
         x += w + LEVEL_CELL_GAP;
     }
 }
@@ -797,9 +893,39 @@ fn ring_arc(centre: Pos2, r: f32, from: f32, to: f32) -> Vec<Pos2> {
     (0..=STEPS).map(|i| ring_point(centre, r, from + (to - from) * f32::from(i) / f32::from(STEPS))).collect()
 }
 
-/// Tiny stepper for the status line: `CAPTION ‹ value ›`. A chevron click or a scroll step returns
-/// `-1` or `1`; `0` means no change. Also returns the x where the item ends.
-fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, caption: &str, value: &str, accent: bool) -> (i32, f32) {
+/// One `CAPTION ‹ value ›` stepper as drawn this frame. `step` is what a chevron click or a scroll
+/// asked for (`-1`, `0` or `1`), and `end` is where the item ends. `value` is the value's own area,
+/// which senses the double-click that opens the typed-value field and the Alt-click that resets.
+pub(crate) struct Stepper {
+    pub step: i32,
+    pub end: f32,
+    pub value: Rect,
+    pub double_clicked: bool,
+    pub alt_clicked: bool,
+}
+
+/// The key of the typed-value field of the status or stepper control `id`, the same for every frame of it.
+pub(crate) fn status_typing_key(ui: &egui::Ui, id: &str) -> egui::Id {
+    ui.id().with((id, "typed"))
+}
+
+/// A level in tenths of a BPM as the tempo shows it: `120.0`.
+pub(crate) fn tenths_text(x10: i32) -> String {
+    format!("{:.1}", x10 as f32 / 10.0)
+}
+
+/// Runs the typed-value field of the stepper `id` over its value. It opens on the double-click frame
+/// showing `shown`, and returns the value Enter read.
+pub(crate) fn stepper_entry(ui: &mut egui::Ui, id: &str, s: &Stepper, shown: &str, range: (i32, i32), label: &dyn Fn(i32) -> String) -> Option<i32> {
+    let key = status_typing_key(ui, id);
+    let open = s.double_clicked.then(|| shown.to_owned());
+    let read = |t: &str| typed::read(t, range.0, range.1, label);
+    typed::entry(ui, key, open, s.value, &read)
+}
+
+/// Tiny stepper for the status line and the VC-2 card: `CAPTION ‹ value ›`. A chevron click or a
+/// scroll step is reported as `-1` or `1`. Nothing steps while the value's field is open.
+pub(crate) fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, caption: &str, value: &str, accent: bool) -> Stepper {
     let painter = ui.painter().clone();
     let cy = rect.center().y;
     let cap_w = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, caption, 7.5, 1.0, theme::INK_SEC);
@@ -808,26 +934,34 @@ fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, caption: &str, 
     let dec_r = Rect::from_min_size(Pos2::new(x + cap_w + 6.0, rect.top()), Vec2::new(9.0, rect.height()));
     let val_x = dec_r.right() + 3.0;
     let inc_r = Rect::from_min_size(Pos2::new(val_x + val_w + 3.0, rect.top()), Vec2::new(9.0, rect.height()));
+    let value_r = kit::numeral_rect(&painter, Pos2::new(val_x, cy), Align2::LEFT_CENTER, value, 9.5);
     let dec = ui.interact(dec_r, ui.id().with((id, "dec")), Sense::click());
     let inc = ui.interact(inc_r, ui.id().with((id, "inc")), Sense::click());
     let area = ui.interact(Rect::from_min_max(dec_r.min, inc_r.max), ui.id().with((id, "area")), Sense::hover());
+    let value_resp = ui.interact(value_r, ui.id().with((id, "value")), Sense::click());
+    let alt_clicked = typed::alt_clicked(ui, &value_resp);
+    let double_clicked = value_resp.double_clicked() && !alt_clicked;
+    let open = typed::is_open(ui.ctx(), status_typing_key(ui, id));
 
     kit::draw_chevron(&painter, dec_r.center(), 3.5, -1, if dec.hovered() { theme::INK } else { theme::INK_SEC });
     kit::draw_chevron(&painter, inc_r.center(), 3.5, 1, if inc.hovered() { theme::INK } else { theme::INK_SEC });
-    painter.text(
-        Pos2::new(val_x, cy),
-        Align2::LEFT_CENTER,
-        value,
-        font,
-        if accent { theme::ACCENT } else { theme::INK },
-    );
+    if !open {
+        painter.text(
+            Pos2::new(val_x, cy),
+            Align2::LEFT_CENTER,
+            value,
+            font,
+            if accent { theme::ACCENT } else { theme::INK },
+        );
+    }
 
+    // While the field is open it takes the value: no chevron click or wheel step until it closes.
     let mut step = 0;
-    if dec.clicked() {
+    if !open && dec.clicked() {
         step = -1;
-    } else if inc.clicked() {
+    } else if !open && inc.clicked() {
         step = 1;
-    } else if area.hovered() {
+    } else if !open && area.hovered() {
         let scroll = ui.input_mut(|i| {
             let s = i.smooth_scroll_delta.y;
             if s.abs() > 0.01 {
@@ -839,7 +973,7 @@ fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, caption: &str, 
             step = if scroll > 0.0 { 1 } else { -1 };
         }
     }
-    (step, inc_r.right())
+    Stepper { step, end: inc_r.right(), value: value_r, double_clicked, alt_clicked }
 }
 
 /// Set the tempo (`20.0..250.0` BPM, stored ×10) and emit it when it changed.
@@ -866,6 +1000,8 @@ fn draw_nav(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, setup: boo
 pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
+    use nih_plug_egui::egui::{Event, Modifiers};
+    use crate::native_ui::typed::{self, harness::{Screen, click, enter, text}};
     use vxt_engine::synth_state::{MATRIX_SLOTS, MatrixSlot, PatchEntry, WaveEntry};
 
     pub(crate) fn sample_state() -> (NativeUiState, SynthCatalog) {
@@ -938,6 +1074,67 @@ pub(crate) mod tests {
             ],
         };
         (st, catalog)
+    }
+
+    /// Choosing a patch in the UI takes its reference: the engine's report of it becomes the reference,
+    /// though the local copy already names the patch.
+    #[test]
+    fn selecting_a_patch_from_the_ui_takes_its_reference() {
+        let patch = |patch_num: u16, generation: u64, level: u8| {
+            let mut st = SynthState { patch_num, generation, ..SynthState::default() };
+            st.zones[0].tva_level = level;
+            st
+        };
+        let mut st = NativeUiState::default();
+        st.sync_from_engine(Some(patch(3, 1, 100)), false);
+        let mut actions = Vec::new();
+        st.select_patch(&mut actions, 4, None);
+        st.sync_from_engine(Some(patch(4, 2, 60)), false);
+        assert_eq!(st.stored(), &patch(4, 2, 60));
+    }
+
+    /// The reference is the state a patch loaded with: a settled sync of the same patch keeps it, and
+    /// the next patch replaces it.
+    #[test]
+    fn the_reference_is_the_state_a_patch_loaded_with() {
+        let patch = |patch_num: u16, generation: u64, level: u8| {
+            let mut st = SynthState { patch_num, generation, ..SynthState::default() };
+            st.zones[0].tva_level = level;
+            st
+        };
+        let mut st = NativeUiState::default();
+        st.sync_from_engine(Some(patch(3, 1, 100)), false);
+        assert_eq!(st.stored(), &patch(3, 1, 100));
+
+        // The user's first edit ends the following; a settled report of the same patch then does not
+        // replace the loaded one.
+        let mut actions = Vec::new();
+        st.emit(&mut actions, vec![0xF0, 0xF7]);
+        st.sync_from_engine_at(Some(patch(3, 2, 20)), false, Instant::now() + Duration::from_secs(1));
+        assert_eq!(st.local.zones[0].tva_level, 20);
+        assert_eq!(st.stored().zones[0].tva_level, 100);
+
+        st.sync_from_engine(Some(patch(4, 3, 60)), false);
+        assert_eq!(st.stored(), &patch(4, 3, 60));
+    }
+
+    /// An edit made while a selected patch loads ends the following, but the patch's arrival still
+    /// takes its state as the reference.
+    #[test]
+    fn an_edit_during_a_patch_load_takes_the_arriving_patch_as_reference() {
+        let patch = |patch_num: u16, generation: u64, level: u8| {
+            let mut st = SynthState { patch_num, generation, ..SynthState::default() };
+            st.zones[0].tva_level = level;
+            st
+        };
+        let mut st = NativeUiState::default();
+        st.sync_from_engine(Some(patch(3, 1, 100)), false);
+        let now = Instant::now();
+        let mut actions = Vec::new();
+        st.select_patch_at(&mut actions, 4, None, now);
+        st.emit(&mut actions, vec![0xF0, 0xF7]);
+        st.sync_from_engine_at(Some(patch(4, 2, 60)), false, now);
+        assert_eq!(st.stored(), &patch(4, 2, 60));
     }
 
     /// The engine changes a value after the user set it (a hardware knob). Setting it to the same
@@ -1034,7 +1231,8 @@ pub(crate) mod tests {
         if source { st.local.matrix[0].source } else { st.local.matrix[0].dest1 }
     }
 
-    /// One click at `at` on a fresh context, after the pointer has rested there.
+    /// One click at `at` on a fresh context, after the pointer has rested there, then frames until
+    /// the double-click window of a list name has passed (at 60 frames a second, 0.3 s is 19 frames).
     fn click_at(st: &mut NativeUiState, catalog: &SynthCatalog, at: Pos2) {
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
@@ -1051,6 +1249,9 @@ pub(crate) mod tests {
         let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         frame(st, vec![press(true)]);
         frame(st, vec![press(false)]);
+        for _ in 0..20 {
+            frame(st, vec![]);
+        }
     }
 
     /// While SETUP is open (the editor locks the overlays), a click on the oscillator's wave name
@@ -1493,5 +1694,409 @@ pub(crate) mod tests {
         assert!(matches!(nav_click(2, true), (Some(2), Some(NativeAction::SetSetup(false)))));
         assert!(matches!(nav_click(2, false), (Some(2), None)));
         assert!(matches!(nav_click(SETUP_ITEM, false), (None, Some(NativeAction::SetSetup(true)))));
+    }
+
+    /// One frame of the status line on `s`: the actions it sent, and the id of the frame's root `Ui`
+    /// (the widgets' ids hang off it).
+    fn status_frame(s: &mut Screen, st: &mut NativeUiState, events: Vec<Event>, modifiers: Modifiers) -> (Vec<NativeAction>, egui::Id) {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, STATUS_H));
+        let (mut actions, mut root) = (Vec::new(), None);
+        s.frame(events, modifiers, |ui| {
+            root = Some(ui.id());
+            draw_status_line(ui, rect, st, &mut actions);
+        });
+        (actions, root.expect("the frame drew the status line"))
+    }
+
+    /// One frame of the `IN` and `OUT` rings on `s`, at the status line's right end.
+    fn level_frame(s: &mut Screen, levels: &[Level; 2], events: Vec<Event>, modifiers: Modifiers) -> (Vec<NativeAction>, egui::Id) {
+        let (mut actions, mut root) = (Vec::new(), None);
+        s.frame(events, modifiers, |ui| {
+            root = Some(ui.id());
+            level_rings(ui, 600.0, STATUS_H / 2.0, levels, &mut actions);
+        });
+        (actions, root.expect("the frame drew the rings"))
+    }
+
+    /// The centre of the widget `id`, as the last frame laid it out.
+    fn centre(s: &Screen, id: egui::Id) -> Pos2 {
+        s.ctx.read_response(id).expect("the widget was laid out").rect.center()
+    }
+
+    /// A status line drawn once with nothing sent, so its widgets have places to click.
+    fn laid_out(s: &mut Screen, st: &mut NativeUiState) -> egui::Id {
+        status_frame(s, st, vec![], Modifiers::NONE).1
+    }
+
+    /// Two clicks at `at`, the second a double-click; returns what the second frame sent.
+    fn double_click_status(s: &mut Screen, st: &mut NativeUiState, at: Pos2) -> Vec<NativeAction> {
+        status_frame(s, st, click(at, Modifiers::NONE), Modifiers::NONE);
+        status_frame(s, st, click(at, Modifiers::NONE), Modifiers::NONE).0
+    }
+
+    /// Types `typed` into the open field and presses Enter; returns what the Enter frame sent.
+    fn type_and_enter(s: &mut Screen, st: &mut NativeUiState, typed: &str) -> Vec<NativeAction> {
+        status_frame(s, st, vec![text(typed)], Modifiers::NONE);
+        status_frame(s, st, vec![enter()], Modifiers::NONE).0
+    }
+
+    fn gain_edits(actions: &[NativeAction]) -> Vec<GainEdit> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                NativeAction::Gain(e) => Some(*e),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn level(normalized: f32) -> Level {
+        Level { normalized, default: 0.5, text: String::new() }
+    }
+
+    #[test]
+    fn typing_bpm_sets_the_tempo() {
+        let mut st = NativeUiState::default();
+        st.local.tempo_x10 = 1200;
+        let mut s = Screen::new();
+        let root = laid_out(&mut s, &mut st);
+        let at = centre(&s, root.with("status_tempo"));
+        let opened = double_click_status(&mut s, &mut st, at);
+        assert!(opened.is_empty(), "the double-click sends nothing: {opened:?}");
+        assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("120.0"), "the field opens on the value as shown");
+        let sent = type_and_enter(&mut s, &mut st, "128.5");
+        assert_eq!(st.local.tempo_x10, 1285);
+        assert!(!sent.is_empty(), "the typed tempo is sent");
+    }
+
+    #[test]
+    fn alt_click_resets_bpm_to_120() {
+        let mut st = NativeUiState::default();
+        st.local.tempo_x10 = 1500;
+        let mut s = Screen::new();
+        let root = laid_out(&mut s, &mut st);
+        let at = centre(&s, root.with("status_tempo"));
+        let (sent, _) = status_frame(&mut s, &mut st, click(at, Modifiers::ALT), Modifiers::ALT);
+        assert_eq!(st.local.tempo_x10, 1200);
+        assert!(sent.iter().any(|a| matches!(a, NativeAction::MidiRaw(_))), "the reset is sent: {sent:?}");
+    }
+
+    #[test]
+    fn typing_a_zone_selects_it() {
+        let mut st = NativeUiState::default();
+        let mut s = Screen::new();
+        let root = laid_out(&mut s, &mut st);
+        let at = centre(&s, root.with(("status_zone", "value")));
+        let opened = double_click_status(&mut s, &mut st, at);
+        assert!(opened.is_empty(), "the double-click selects nothing yet: {opened:?}");
+        type_and_enter(&mut s, &mut st, "3");
+        assert_eq!(st.active_zone, 2);
+    }
+
+    #[test]
+    fn typing_an_output_level_sends_one_gesture() {
+        let mut s = Screen::new();
+        let levels = [level(0.5), level(0.5)];
+        let root = level_frame(&mut s, &levels, vec![], Modifiers::NONE).1;
+        let at = centre(&s, root.with("key_out"));
+        level_frame(&mut s, &levels, click(at, Modifiers::NONE), Modifiers::NONE);
+        let (opened, _) = level_frame(&mut s, &levels, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(opened.is_empty(), "the double-click sends nothing: {opened:?}");
+        assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("0.0"), "the field opens on 0.0");
+        level_frame(&mut s, &levels, vec![text("-3.5")], Modifiers::NONE);
+        let (sent, _) = level_frame(&mut s, &levels, vec![enter()], Modifiers::NONE);
+        let edits = gain_edits(&sent);
+        assert_eq!(edits.len(), 3, "one gesture: {edits:?}");
+        assert_eq!(edits[0], GainEdit::Begin(Gain::Output));
+        assert_eq!(edits[2], GainEdit::End(Gain::Output));
+        let GainEdit::Set(Gain::Output, v) = edits[1] else { panic!("the level is set: {edits:?}") };
+        assert!((v - 8.5 / 24.0).abs() < 1e-4, "-3.5 dB is {v} normalized");
+    }
+
+    #[test]
+    fn alt_click_resets_the_output_level() {
+        let mut s = Screen::new();
+        let levels = [level(0.5), level(0.8)];
+        let root = level_frame(&mut s, &levels, vec![], Modifiers::NONE).1;
+        let at = centre(&s, root.with("key_out"));
+        let (sent, _) = level_frame(&mut s, &levels, click(at, Modifiers::ALT), Modifiers::ALT);
+        assert_eq!(gain_edits(&sent), vec![GainEdit::Begin(Gain::Output), GainEdit::Set(Gain::Output, 0.5), GainEdit::End(Gain::Output)]);
+    }
+
+    /// The body rect the pages draw in, as [`draw`] lays it out on the 640 × 480 screen.
+    fn content_rect() -> Rect {
+        let body = Rect::from_min_max(Pos2::new(0.0, STATUS_H), Pos2::new(640.0, 480.0 - NAV_H));
+        Rect::from_min_max(Pos2::new(body.left() + BODY_MARGIN, body.top() + PAGE_TOP), Pos2::new(body.right() - BODY_MARGIN, body.bottom()))
+    }
+
+    /// A page's `draw`, as [`draw`] calls it.
+    type PageDraw = fn(&mut egui::Ui, Rect, &mut NativeUiState, Option<&SynthCatalog>, &mut Vec<NativeAction>);
+
+    /// One frame of `page` on `s` with `events` and `modifiers` held: the actions it sent, and the id of
+    /// the frame's root `Ui` (the page's widgets hang off it).
+    fn page_frame(
+        s: &mut Screen,
+        st: &mut NativeUiState,
+        catalog: &SynthCatalog,
+        page: PageDraw,
+        events: Vec<Event>,
+        modifiers: Modifiers,
+    ) -> (Vec<NativeAction>, egui::Id) {
+        let content = content_rect();
+        let (mut actions, mut root) = (Vec::new(), None);
+        s.frame(events, modifiers, |ui| {
+            root = Some(ui.id());
+            page(ui, content, &mut *st, Some(catalog), &mut actions);
+        });
+        (actions, root.expect("the frame drew the page"))
+    }
+
+    /// Whether the typed-value field of the name or caption `id` is open.
+    fn typing_at(s: &Screen, id: egui::Id) -> bool {
+        typed::is_open(&s.ctx, id.with("typed"))
+    }
+
+    /// `n` frames with no input: time runs on, and a list whose click was pending opens if it is due.
+    fn wait(s: &mut Screen, st: &mut NativeUiState, catalog: &SynthCatalog, page: PageDraw, n: usize) {
+        for _ in 0..n {
+            page_frame(s, st, catalog, page, vec![], Modifiers::NONE);
+        }
+    }
+
+    #[test]
+    fn typing_a_matrix_source_sets_it_and_opens_no_list() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Matrix, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_matrix::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let source = root.with(("mx_source", 0usize));
+        let at = centre(&s, source);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(sent.is_empty(), "the double-click sends nothing: {sent:?}");
+        assert!(typing_at(&s, source), "the double-click opens the field");
+        page_frame(&mut s, &mut st, &catalog, page, vec![text("cc07")], Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, vec![enter()], Modifiers::NONE);
+        assert_eq!(st.local.matrix[0].source, 7, "CC07 is typed in");
+        assert!(!sent.is_empty(), "the typed source is sent");
+        wait(&mut s, &mut st, &catalog, page, 8);
+        assert_eq!(st.picker, None, "no list opens after the typing");
+    }
+
+    #[test]
+    fn a_single_click_on_a_matrix_source_opens_its_list_after_the_double_click_window() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Matrix, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_matrix::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let at = centre(&s, root.with(("mx_source", 0usize)));
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        wait(&mut s, &mut st, &catalog, page, 2);
+        assert_eq!(st.picker, None, "the list waits out the double-click window");
+        wait(&mut s, &mut st, &catalog, page, 5);
+        assert_eq!(st.picker, Some(ActivePicker::MatrixSource { slot: 0 }), "the list opens after 0.3 s");
+    }
+
+    #[test]
+    fn alt_click_on_a_matrix_destination_opens_no_list() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Matrix, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_matrix::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let at = centre(&s, root.with(("mx_dest", 0usize, 0usize)));
+        let before = st.local.matrix[0].dest1;
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::ALT), Modifiers::ALT);
+        wait(&mut s, &mut st, &catalog, page, 8);
+        assert_eq!(st.picker, None, "Alt-click opens no list");
+        assert_eq!(st.local.matrix[0].dest1, before, "Alt-click writes nothing");
+    }
+
+    #[test]
+    fn typing_a_wave_number_on_the_caption_selects_it() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_osc::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let caption = root.with(("osc_caption", false));
+        let at = centre(&s, caption);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(sent.is_empty(), "the double-click sends nothing: {sent:?}");
+        assert!(typing_at(&s, caption), "the double-click opens the field on the caption");
+        page_frame(&mut s, &mut st, &catalog, page, vec![text("5")], Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, vec![enter()], Modifiers::NONE);
+        let zone = usize::from(st.active_zone);
+        assert_eq!(st.local.zones[zone].osc1.wave_num, 5, "wave 5 is typed in");
+        assert!(!sent.is_empty(), "the typed wave is sent");
+    }
+
+    /// The caption's typed field centres on the `WAVE nn` number, not on the hint after it.
+    #[test]
+    fn the_caption_field_centres_on_the_wave_number() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_osc::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let caption = root.with(("osc_caption", false));
+        let at = centre(&s, caption);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(typing_at(&s, caption), "the field is open");
+        let field = typed::field_rect(&s.ctx).expect("the field is drawn");
+        assert!((field.center().x - at.x).abs() < 1.0, "the field centres on WAVE nn: {field:?} against {at:?}");
+        let hit = s.ctx.read_response(caption).expect("the caption is laid out").rect;
+        assert!(hit.width() < 60.0, "the caption's hit target is the WAVE nn text, not the hint after it: {hit:?}");
+    }
+
+    /// FILTER's CUTOFF and RESO numbers type in by double-click; Alt-click returns the cutoff to the loaded value.
+    #[test]
+    fn typing_the_filter_cutoff_sets_it_and_alt_click_returns_it() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Filter, OscSel::One, CosmSel::One);
+        st.local.zones[0].cosm1.cosm_type = 10; // TVF: cutoff is param 4
+        st.local.zones[0].cosm1.params[4] = 64;
+        // The loaded patch is the reference, as the engine's first state makes it.
+        st.reset();
+        st.sync_from_engine(Some(st.local.clone()), false);
+        let mut s = Screen::new();
+        let page: PageDraw = page_filter::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let number = root.with(("filter_num", false, 4usize));
+        let at = centre(&s, number);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(sent.is_empty(), "the double-click sends nothing: {sent:?}");
+        assert!(typing_at(&s, number), "the double-click opens the field on the cutoff");
+        page_frame(&mut s, &mut st, &catalog, page, vec![text("100")], Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, vec![enter()], Modifiers::NONE);
+        assert_eq!(st.local.zones[0].cosm1.params[4], 100, "cutoff 100 is typed in");
+        assert!(!sent.is_empty(), "the typed cutoff is sent");
+        wait(&mut s, &mut st, &catalog, page, 8);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::ALT), Modifiers::ALT);
+        assert_eq!(st.local.zones[0].cosm1.params[4], 64, "Alt-click returns the cutoff to the loaded value");
+    }
+
+    /// FILTER's COSM type name types in by double-click and Enter sets the type.
+    #[test]
+    fn typing_a_cosm_type_name_selects_it() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Filter, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_filter::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let name = root.with(("filter_name", false));
+        let at = centre(&s, name);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(typing_at(&s, name), "the double-click opens the field on the type name");
+        page_frame(&mut s, &mut st, &catalog, page, vec![text("Overdrive / Dist")], Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, vec![enter()], Modifiers::NONE);
+        assert_eq!(st.local.zones[0].cosm1.cosm_type, 1, "the type named is set");
+        assert!(!sent.is_empty(), "the typed type is sent");
+    }
+
+    /// The LFO wave name types in like the other names: a double-click opens the field, Enter sets the wave.
+    #[test]
+    fn typing_an_lfo_wave_name_selects_it() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_osc::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let name = root.with(("osc_lfo_name", false));
+        let at = centre(&s, name);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(sent.is_empty(), "the double-click sends nothing: {sent:?}");
+        assert!(typing_at(&s, name), "the double-click opens the field on the LFO wave name");
+        page_frame(&mut s, &mut st, &catalog, page, vec![text("rnd")], Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, vec![enter()], Modifiers::NONE);
+        assert_eq!(st.local.zones[usize::from(st.active_zone)].osc1.lfo.wave, 6, "RND is typed in");
+        assert!(!sent.is_empty(), "the typed wave is sent");
+    }
+
+    #[test]
+    fn double_clicking_the_pcm_wave_name_types_and_opens_no_picker() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_osc::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let name = root.with(("osc_name", false));
+        let at = centre(&s, name);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(typing_at(&s, name), "the double-click opens the field on the name");
+        wait(&mut s, &mut st, &catalog, page, 8);
+        assert_eq!(st.picker, None, "no picker opens");
+    }
+
+    #[test]
+    fn a_single_click_on_the_pcm_wave_name_opens_its_list_after_the_double_click_window() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_osc::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let at = centre(&s, root.with(("osc_name", false)));
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        wait(&mut s, &mut st, &catalog, page, 2);
+        assert_eq!(st.picker, None, "the list waits out the double-click window");
+        wait(&mut s, &mut st, &catalog, page, 5);
+        assert_eq!(st.picker, Some(ActivePicker::PcmWave { osc2: false }), "the list opens after 0.3 s");
+    }
+
+    /// A list click left pending when the page is switched away does not open the list when the page
+    /// comes back, however late that is: the pending open expires.
+    #[test]
+    fn a_list_click_left_behind_by_a_page_switch_opens_no_list() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let (osc, matrix): (PageDraw, PageDraw) = (page_osc::draw, page_matrix::draw);
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, osc, vec![], Modifiers::NONE);
+        let at = centre(&s, root.with(("osc_name", false)));
+        page_frame(&mut s, &mut st, &catalog, osc, click(at, Modifiers::NONE), Modifiers::NONE);
+        wait(&mut s, &mut st, &catalog, matrix, 12);
+        wait(&mut s, &mut st, &catalog, osc, 1);
+        assert_eq!(st.picker, None, "the stale click opens no list on the page's return");
+    }
+
+    #[test]
+    fn alt_click_on_the_pcm_wave_name_opens_no_list() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_osc::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let at = centre(&s, root.with(("osc_name", false)));
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::ALT), Modifiers::ALT);
+        wait(&mut s, &mut st, &catalog, page, 8);
+        assert_eq!(st.picker, None, "Alt-click opens no list");
+    }
+
+    #[test]
+    fn typing_an_fx_type_name_selects_it() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Fx, OscSel::One, CosmSel::One);
+        let mut s = Screen::new();
+        let page: PageDraw = page_fx::draw;
+        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let name = root.with(("fx_name", "mfx"));
+        let at = centre(&s, name);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(typing_at(&s, name), "the double-click opens the field on the MFX name");
+        page_frame(&mut s, &mut st, &catalog, page, vec![text("graphic")], Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, vec![enter()], Modifiers::NONE);
+        assert_eq!(st.local.mfx_type, 2, "Graphic EQ is typed in");
+        assert!(!sent.is_empty(), "the typed type is sent");
+        wait(&mut s, &mut st, &catalog, page, 8);
+        assert_eq!(st.picker, None, "no list opens after the typing");
     }
 }

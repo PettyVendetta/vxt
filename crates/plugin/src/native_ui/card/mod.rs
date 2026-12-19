@@ -138,6 +138,13 @@ pub struct CardUiState {
     pub has_state: bool,
     /// The last image generation taken from the engine.
     pub engine_generation: u64,
+    /// The image the loaded program came with: while `following`, every image the sync adopts.
+    /// Alt-click returns a control to its byte.
+    reference: Vec<u8>,
+    /// Whether the reference follows the engine. Set by a first image, a Program Change and a reset;
+    /// cleared by the first local edit or RANDOM roll. Limit: an edit right after a Program Change, before
+    /// that program's image arrives, keeps the old program's image as the reference.
+    following: bool,
     last_local_edit: Option<Instant>,
     last_sent: Vec<u8>,
     /// The VC-1 editor's page and selections.
@@ -163,6 +170,8 @@ impl CardUiState {
     pub fn reset(&mut self) {
         self.model = None;
         self.local.clear();
+        self.reference.clear();
+        self.following = true;
         self.has_state = false;
         self.engine_generation = 0;
         self.last_local_edit = None;
@@ -204,10 +213,23 @@ impl CardUiState {
         }
         let len = model.image_len();
         self.local = (0..len).map(|i| image.byte(i).unwrap_or(0)).collect();
+        if first {
+            self.following = true;
+        }
+        if self.following && self.reference != self.local {
+            self.reference.clone_from(&self.local);
+        }
         self.model = Some(model);
         self.has_state = image.is_complete();
         self.engine_generation = image.generation;
         self.last_sent.clear();
+    }
+
+    /// The byte of `p` in the image the loaded program came with, clamped to the parameter's range;
+    /// `None` before any image is adopted.
+    #[must_use]
+    pub fn reference_value(&self, p: &Param) -> Option<u8> {
+        self.reference.get(p.offset).map(|&b| b.clamp(p.min, p.max))
     }
 
     /// The raw byte at `offset` (0 outside the image).
@@ -242,6 +264,7 @@ impl CardUiState {
             return;
         }
         self.local[offset..offset + values.len()].copy_from_slice(values);
+        self.following = false;
         self.last_local_edit = Some(Instant::now());
         let msg = card_sysex::dt1(model, model.address_of(offset), values);
         if msg != self.last_sent {
@@ -259,6 +282,7 @@ impl CardUiState {
             return false;
         }
         self.random.clear_undo();
+        self.following = true;
         let mut bytes = Vec::with_capacity(8);
         if let Some((msb, lsb)) = bank {
             bytes.extend_from_slice(&[0xB0, 0x00, msb & 0x7F, 0xB0, 0x20, lsb & 0x7F]);
@@ -271,7 +295,8 @@ impl CardUiState {
     }
 }
 
-/// A value ring bound to `p`: drag, scroll or double-click (default) write the parameter.
+/// A value ring bound to `p`: drag, scroll or a typed value write the parameter; Alt-click resets it to
+/// the default. Double-click to type, Alt-click to reset.
 #[allow(clippy::too_many_arguments, reason = "a widget: its place, look, label, state and parameter")]
 pub fn ring(ui: &mut egui::Ui, id: &str, slot: Rect, size: RingSize, label: &str, st: &mut CardUiState, actions: &mut Vec<NativeAction>, p: &Param) {
     let show = p.show;
@@ -280,8 +305,9 @@ pub fn ring(ui: &mut egui::Ui, id: &str, slot: Rect, size: RingSize, label: &str
         value: i32::from(st.value(p)),
         min: i32::from(p.min),
         max: i32::from(p.max),
-        default: i32::from(p.default),
+        default: i32::from(st.reference_value(p).unwrap_or(p.default)),
         signed: false,
+        entry_at: None,
     };
     if let Some(v) = kit::value_ring_with(ui, id, slot, size, &spec, &|raw| show.text(raw)) {
         st.set(actions, p.offset, v.clamp(i32::from(p.min), i32::from(p.max)) as u8);
@@ -458,5 +484,99 @@ mod tests {
         st.set(&mut actions, 5 * 128 + 0x0C, 1);
         let NativeAction::MidiRaw(bytes) = &actions[0] else { panic!("not MIDI") };
         assert_eq!(bytes, &vec![0xF0, 0x41, 0x10, 0x00, 0x00, 0x0D, 0x12, 0x10, 0x00, 0x05, 0x0C, 0x01, 0x5E, 0xF7]);
+    }
+
+    /// The reference is the image a program loaded with: the first image, and the images the engine
+    /// reports until the user's first edit. A settled image after that edit does not replace it, and a
+    /// Program Change makes the following images the new program's.
+    #[test]
+    fn the_reference_is_the_image_a_program_loaded_with() {
+        let model = Model::Vc1;
+        let image = |generation: u64, fill: u8| {
+            let mut image = CardImage::new(model);
+            for block in model.blocks() {
+                let data: Vec<u8> = (block.offset..block.offset + block.len).map(|_| fill).collect();
+                let _ = image.apply(&card_sysex::Dt1 { model, addr: model.address_of(block.offset), data });
+            }
+            image.generation = generation;
+            image
+        };
+        let level = Param::new(128, 0, 127);
+        let mut st = CardUiState::default();
+        st.sync_from_engine(Some(image(1, 10)), false);
+        assert_eq!(st.reference_value(&level), Some(10));
+
+        let mut actions = Vec::new();
+        st.set(&mut actions, 128, 15);
+        st.sync_from_engine_at(Some(image(2, 20)), false, Instant::now() + Duration::from_secs(1));
+        assert_eq!(st.value(&level), 20, "the settled image is shown");
+        assert_eq!(st.reference_value(&level), Some(10), "but after the edit it is not the loaded program's");
+
+        assert!(st.program_change(&mut actions, None, 5));
+        st.sync_from_engine(Some(image(3, 40)), false);
+        assert_eq!(st.reference_value(&level), Some(40));
+    }
+
+    #[test]
+    fn a_reference_byte_is_clamped_to_the_parameter_range() {
+        let p = Param::new(128, 0, 100);
+        let st = sample_state(Model::Vc1, |_| 120);
+        assert_eq!(st.reference_value(&p), Some(100));
+        assert_eq!(CardUiState::default().reference_value(&p), None);
+    }
+
+    /// After a Program Change every block of the new program is the reference, not only the first one:
+    /// the reference equals the last image adopted.
+    #[test]
+    fn the_reference_takes_every_block_of_a_new_card_program() {
+        let model = Model::Vc1;
+        let image = |generation: u64, fill: u8| {
+            let mut image = CardImage::new(model);
+            for block in model.blocks() {
+                let data: Vec<u8> = (block.offset..block.offset + block.len).map(|_| fill).collect();
+                let _ = image.apply(&card_sysex::Dt1 { model, addr: model.address_of(block.offset), data });
+            }
+            image.generation = generation;
+            image
+        };
+        let level = Param::new(128, 0, 127);
+        let mut st = CardUiState::default();
+        st.sync_from_engine(Some(image(1, 10)), false);
+        let mut actions = Vec::new();
+        assert!(st.program_change(&mut actions, None, 5));
+        st.sync_from_engine(Some(image(2, 20)), false);
+        st.sync_from_engine(Some(image(3, 30)), false);
+        assert_eq!(st.reference_value(&level), Some(30));
+    }
+
+    /// An edit freezes the reference: after a Program Change and a local edit, an image that carries the
+    /// edit does not replace the reference, which keeps the byte it had before the edit.
+    #[test]
+    fn an_edit_freezes_the_reference() {
+        let model = Model::Vc1;
+        let image = |generation: u64, fill: u8, at: Option<(usize, u8)>| {
+            let mut image = CardImage::new(model);
+            for block in model.blocks() {
+                let data: Vec<u8> = (block.offset..block.offset + block.len)
+                    .map(|i| match at {
+                        Some((offset, value)) if offset == i => value,
+                        _ => fill,
+                    })
+                    .collect();
+                let _ = image.apply(&card_sysex::Dt1 { model, addr: model.address_of(block.offset), data });
+            }
+            image.generation = generation;
+            image
+        };
+        let level = Param::new(128, 0, 127);
+        let mut st = CardUiState::default();
+        st.sync_from_engine(Some(image(1, 10, None)), false);
+        let mut actions = Vec::new();
+        assert!(st.program_change(&mut actions, None, 5));
+        st.set(&mut actions, 128, 99);
+        let later = Instant::now() + Duration::from_secs(1);
+        st.sync_from_engine_at(Some(image(2, 10, Some((128, 99)))), false, later);
+        assert_eq!(st.value(&level), 99, "the edit is in the local copy");
+        assert_eq!(st.reference_value(&level), Some(10), "the reference keeps the byte before the edit");
     }
 }

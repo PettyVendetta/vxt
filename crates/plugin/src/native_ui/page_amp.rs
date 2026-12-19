@@ -20,6 +20,7 @@ use vxt_engine::synth_state::{
 
 use super::kit::{self, RingSize, RingSpec};
 use super::theme::{self, font_mono};
+use super::typed;
 use super::{NativeAction, NativeUiState};
 
 /// Which envelope an edit targets.
@@ -75,12 +76,41 @@ pub(super) enum LfoField {
     KeySync,
 }
 
-/// Result of a drag or scroll on a numeric control: the new value, if it changed, and whether the
-/// control is being dragged (orange) or hovered (ink).
+/// Result of a drag or scroll on a numeric control: the new value, if it changed, whether the
+/// control is being dragged (orange) or hovered (ink), and whether this frame is its double-click
+/// (which opens the typed-value field).
 pub(super) struct Drag {
     pub value: Option<i32>,
     pub dragging: bool,
     pub hovered: bool,
+    pub double_clicked: bool,
+}
+
+/// The key of a numeric control's typed-value field: the one [`drag_value`] checks for `id_salt`.
+pub(crate) fn drag_key(ui: &egui::Ui, id_salt: &str) -> egui::Id {
+    ui.id().with(("drag_value", id_salt)).with("typed")
+}
+
+/// The text a numeric control shows for `v`: `+` on positive values of a signed control.
+fn shown_text(v: i32, signed: bool) -> String {
+    if signed && v > 0 { format!("+{v}") } else { v.to_string() }
+}
+
+/// Runs the typed-value field of the control `id` over `at`, the rect of its drawn numeral. It opens on
+/// the double-click frame with `label(value)` and reads back with `label` over `range`; returns the
+/// value Enter read.
+pub(crate) fn numeral_entry(
+    ui: &mut egui::Ui,
+    id: &str,
+    at: Rect,
+    value: i32,
+    range: (i32, i32),
+    label: &dyn Fn(i32) -> String,
+    double_clicked: bool,
+) -> Option<i32> {
+    let open = double_clicked.then(|| label(value));
+    let read = |t: &str| typed::read(t, range.0, range.1, label);
+    typed::entry(ui, drag_key(ui, id), open, at, &read)
 }
 
 pub(super) fn env_of(state: &NativeUiState, src: EnvSrc) -> EnvState {
@@ -190,18 +220,21 @@ pub(super) fn env_well(ui: &mut egui::Ui, id: &str, rect: Rect, state: &mut Nati
     }
 }
 
-/// Drag up/down (or left/right) and scroll change a numeric value over `rect`; double-click resets
-/// it. Drags are accumulated in egui memory so small moves add up. Shift makes the drag finer.
+/// Drag up/down (or left/right) and scroll change a numeric value over `rect`; Alt-click resets it to
+/// `default`, and a double-click opens its typed-value field (the caller opens it). Nothing is dragged
+/// or scrolled while that field is open. Drags are accumulated in egui memory so small moves add up.
+/// Shift makes the drag finer.
 pub(super) fn drag_value(ui: &egui::Ui, id_salt: &str, rect: Rect, value: i32, min: i32, max: i32, default: i32) -> Drag {
     let resp = ui.interact(rect, ui.id().with(("drag_value", id_salt)), Sense::click_and_drag());
     let acc_id = resp.id.with("acc");
+    let double_clicked = resp.double_clicked() && !ui.input(|i| i.modifiers.alt);
     let mut next = None;
-    if resp.double_clicked() {
+    if typed::alt_clicked(ui, &resp) {
         let reset = default.clamp(min, max);
         if reset != value {
             next = Some(reset);
         }
-    } else {
+    } else if !double_clicked && !typed::is_open(ui.ctx(), drag_key(ui, id_salt)) {
         if resp.drag_started() {
             ui.ctx().data_mut(|m| m.insert_temp(acc_id, value as f32));
         }
@@ -235,7 +268,7 @@ pub(super) fn drag_value(ui: &egui::Ui, id_salt: &str, rect: Rect, value: i32, m
             }
         }
     }
-    Drag { value: next, dragging: resp.dragged(), hovered: resp.hovered() }
+    Drag { value: next, dragging: resp.dragged(), hovered: resp.hovered(), double_clicked }
 }
 
 /// Tiny spaced caption over a big mono numeral. `origin` is the caption's left-centre point; the
@@ -258,6 +291,13 @@ pub(super) fn big_value(
     let hit = Rect::from_min_max(Pos2::new(origin.x, origin.y + 8.0), Pos2::new(origin.x + width, numeral_y + size * 0.5));
     let d = drag_value(ui, id, hit, value, range.0, range.1, default);
     let shown = d.value.unwrap_or(value);
+    let signed = range.0 < 0;
+    let numeral_at = Pos2::new(origin.x, numeral_y);
+    let at = kit::numeral_rect(ui.painter(), numeral_at, Align2::LEFT_CENTER, &shown_text(value, signed), size);
+    let picked = numeral_entry(ui, id, at, value, range, &|v| shown_text(v, signed), d.double_clicked);
+    if typed::is_open(ui.ctx(), drag_key(ui, id)) {
+        return picked;
+    }
     let color = if d.dragging {
         theme::ACCENT
     } else if d.hovered {
@@ -265,10 +305,10 @@ pub(super) fn big_value(
     } else {
         theme::INK
     };
-    let text = if range.0 < 0 && shown > 0 { format!("+{shown}") } else { shown.to_string() };
+    let text = shown_text(shown, signed);
     let painter = ui.painter();
     let _ = kit::big_numeral(painter, Pos2::new(origin.x, numeral_y), Align2::LEFT_CENTER, &text, size, color);
-    d.value
+    picked.or(d.value)
 }
 
 /// Quiet readout: a tiny caption, and under it a mono numeral that drags or scrolls.
@@ -288,6 +328,12 @@ pub(super) fn readout(
     let hit = Rect::from_min_size(Pos2::new(origin.x, origin.y + 7.0), Vec2::new(64.0, 24.0));
     let d = drag_value(ui, id, hit, value, range.0, range.1, default);
     let shown = d.value.unwrap_or(value);
+    let numeral_at = Pos2::new(origin.x, origin.y + 19.0);
+    let at = kit::numeral_rect(ui.painter(), numeral_at, Align2::LEFT_CENTER, &shown_text(value, signed), 15.0);
+    let picked = numeral_entry(ui, id, at, value, range, &|v| shown_text(v, signed), d.double_clicked);
+    if typed::is_open(ui.ctx(), drag_key(ui, id)) {
+        return picked;
+    }
     let color = if d.dragging {
         theme::ACCENT
     } else if d.hovered {
@@ -295,10 +341,10 @@ pub(super) fn readout(
     } else {
         theme::INK
     };
-    let text = if signed && shown > 0 { format!("+{shown}") } else { shown.to_string() };
+    let text = shown_text(shown, signed);
     let painter = ui.painter();
     painter.text(Pos2::new(origin.x, origin.y + 19.0), Align2::LEFT_CENTER, text, font_mono(painter, 15.0), color);
-    d.value
+    picked.or(d.value)
 }
 
 /// LFO wave as a row of words (`TRI SIN …`); the active one is orange.
@@ -332,6 +378,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let z = state.active_zone;
     let zi = usize::from(z);
     let zs = state.local.zones[zi];
+    let loaded = state.stored().zones[zi];
     let left = rect.left();
     let right = rect.right();
     let top = rect.top();
@@ -353,15 +400,15 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let env = env_of(state, EnvSrc::Tva);
     let slot_w = rect.width() / 4.0;
     let fields = [
-        ("ATTACK", EnvField::Attack, i32::from(env.attack), 0),
-        ("DECAY", EnvField::Decay, i32::from(env.decay), 1),
-        ("SUSTAIN", EnvField::Sustain, i32::from(env.sustain), 2),
-        ("RELEASE", EnvField::Release, i32::from(env.release), 3),
+        ("ATTACK", EnvField::Attack, i32::from(env.attack), i32::from(loaded.tva_env.attack)),
+        ("DECAY", EnvField::Decay, i32::from(env.decay), i32::from(loaded.tva_env.decay)),
+        ("SUSTAIN", EnvField::Sustain, i32::from(env.sustain), i32::from(loaded.tva_env.sustain)),
+        ("RELEASE", EnvField::Release, i32::from(env.release), i32::from(loaded.tva_env.release)),
     ];
-    for (label, field, value, i) in fields {
+    for (i, (label, field, value, default)) in fields.into_iter().enumerate() {
         let origin = Pos2::new(left + slot_w * i as f32, top + 176.0);
         let id = format!("amp_env_{i}");
-        if let Some(v) = big_value(ui, &id, origin, slot_w - 16.0, label, value, (0, 127), 0, 56.0) {
+        if let Some(v) = big_value(ui, &id, origin, slot_w - 16.0, label, value, (0, 127), default, 56.0) {
             let bytes = write_env(state, EnvSrc::Tva, field, v);
             state.emit(actions, bytes);
         }
@@ -376,23 +423,23 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         Rect::from_min_size(Pos2::new(left + ring_w * i as f32, top), Vec2::new(ring_w, size.slot_height()))
     };
 
-    let level = RingSpec { label: "LEVEL", value: i32::from(zs.tva_level), min: 0, max: 127, default: 127, signed: false };
+    let level = RingSpec { label: "LEVEL", value: i32::from(zs.tva_level), min: 0, max: 127, default: i32::from(loaded.tva_level), signed: false, entry_at: None };
     if let Some(v) = kit::value_ring(ui, "amp_level", slot(0, RingSize::Large), RingSize::Large, &level) {
         let bytes = level_write(state, v);
         state.emit(actions, bytes);
     }
-    let pan = RingSpec { label: "PAN", value: i32::from(zs.tva_pan), min: 0, max: 127, default: 64, signed: false };
+    let pan = RingSpec { label: "PAN", value: i32::from(zs.tva_pan), min: 0, max: 127, default: i32::from(loaded.tva_pan), signed: false, entry_at: None };
     if let Some(v) = kit::value_ring(ui, "amp_pan", slot(1, RingSize::Large), RingSize::Large, &pan) {
         let bytes = pan_write(state, v);
         state.emit(actions, bytes);
     }
     let sends = [
-        ("amp_mfx", "MFX SEND", i32::from(zs.mfx_send), 127, 0x0D_u8),
-        ("amp_cho", "CHO SEND", i32::from(zs.cho_send), 64, 0x0E),
-        ("amp_rev", "REV SEND", i32::from(zs.rev_send), 64, 0x0F),
+        ("amp_mfx", "MFX SEND", i32::from(zs.mfx_send), i32::from(loaded.mfx_send), 0x0D_u8),
+        ("amp_cho", "CHO SEND", i32::from(zs.cho_send), i32::from(loaded.cho_send), 0x0E),
+        ("amp_rev", "REV SEND", i32::from(zs.rev_send), i32::from(loaded.rev_send), 0x0F),
     ];
     for (i, (id, label, value, default, dd)) in sends.into_iter().enumerate() {
-        let spec = RingSpec { label, value, min: 0, max: 127, default, signed: false };
+        let spec = RingSpec { label, value, min: 0, max: 127, default, signed: false, entry_at: None };
         if let Some(v) = kit::value_ring(ui, id, slot(i + 2, RingSize::Small), RingSize::Small, &spec) {
             let bytes = zone_send_write(state, dd, v);
             state.emit(actions, bytes);
@@ -407,17 +454,17 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
 
     let lfo = lfo_snapshot(state, LfoSrc::Tva);
     let rate_at = Pos2::new(left + 300.0, top + 360.0);
-    if let Some(v) = readout(ui, "amp_lfo_rate", rate_at, "RATE", i32::from(lfo.rate), (0, 127), 64, false) {
+    if let Some(v) = readout(ui, "amp_lfo_rate", rate_at, "RATE", i32::from(lfo.rate), (0, 127), i32::from(loaded.tva_lfo.rate), false) {
         let bytes = write_lfo(state, LfoSrc::Tva, LfoField::Rate, v);
         state.emit(actions, bytes);
     }
     let delay_at = Pos2::new(left + 372.0, top + 360.0);
-    if let Some(v) = readout(ui, "amp_lfo_delay", delay_at, "DELAY", i32::from(lfo.delay), (0, 127), 0, false) {
+    if let Some(v) = readout(ui, "amp_lfo_delay", delay_at, "DELAY", i32::from(lfo.delay), (0, 127), i32::from(loaded.tva_lfo.delay), false) {
         let bytes = write_lfo(state, LfoSrc::Tva, LfoField::Delay, v);
         state.emit(actions, bytes);
     }
     let depth_at = Pos2::new(left + 444.0, top + 360.0);
-    if let Some(v) = readout(ui, "amp_lfo_depth", depth_at, "LVL DEPTH", i32::from(zs.tva_lvl_lfo), (-63, 63), 0, true) {
+    if let Some(v) = readout(ui, "amp_lfo_depth", depth_at, "LVL DEPTH", i32::from(zs.tva_lvl_lfo), (-63, 63), i32::from(loaded.tva_lvl_lfo), true) {
         let bytes = lvl_lfo_write(state, v);
         state.emit(actions, bytes);
     }
@@ -528,5 +575,119 @@ mod tests {
         assert_eq!(write_lfo(&mut st, LfoSrc::Tva, LfoField::Rate, 42), dt1_nib2(addr_lfo(0, 0x21), 42));
         assert_eq!(write_lfo(&mut st, LfoSrc::Tva, LfoField::KeySync, 1), dt1_u7(addr_lfo(0, 0x27), 1));
         assert!(st.local.zones[0].tva_lfo.key_sync);
+    }
+
+    use crate::native_ui::typed::{self, harness::{click, enter, text, Screen}};
+    use nih_plug_egui::egui::{Event, Modifiers, PointerButton};
+
+    /// Top-left of the readout and of the wide numeral under test.
+    const ORIGIN: Pos2 = Pos2::new(200.0, 200.0);
+
+    /// The readout's drag target: 64 × 24 under its caption.
+    fn readout_hit() -> Pos2 {
+        Pos2::new(ORIGIN.x + 32.0, ORIGIN.y + 19.0)
+    }
+
+    /// The envelope-number readout for LVL DEPTH (`-63..=63`, signed) showing `value`.
+    fn depth_readout(ui: &mut egui::Ui, value: i32) -> Option<i32> {
+        readout(ui, "env_depth", ORIGIN, "LVL DEPTH", value, (-63, 63), 0, true)
+    }
+
+    /// The wide numeral of the drag tests, showing `value`.
+    fn wide_numeral(ui: &mut egui::Ui, value: i32) -> Option<i32> {
+        big_value(ui, "drag_open", ORIGIN, 160.0, "LEVEL", value, (0, 127), 0, 56.0)
+    }
+
+    #[test]
+    fn typing_an_envelope_number_sets_it() {
+        let mut s = Screen::new();
+        s.frame(vec![], Modifiers::NONE, |ui| depth_readout(ui, 0)); // lays the readout out
+        s.frame(click(readout_hit(), Modifiers::NONE), Modifiers::NONE, |ui| depth_readout(ui, 0));
+        let opened = s.frame(click(readout_hit(), Modifiers::NONE), Modifiers::NONE, |ui| depth_readout(ui, 0));
+        assert_eq!(opened, None, "the double-click sends nothing");
+        s.frame(vec![text("-12")], Modifiers::NONE, |ui| depth_readout(ui, 0));
+        assert_eq!(s.frame(vec![enter()], Modifiers::NONE, |ui| depth_readout(ui, 0)), Some(-12));
+    }
+
+    #[test]
+    fn alt_click_resets_an_envelope_number() {
+        let mut s = Screen::new();
+        let alt = Modifiers::ALT;
+        s.frame(vec![], Modifiers::NONE, |ui| depth_readout(ui, 40)); // lays the readout out
+        assert_eq!(s.frame(click(readout_hit(), alt), alt, |ui| depth_readout(ui, 40)), Some(0));
+    }
+
+    /// The field opens centred on the numeral: its centre is within a few points of the centre of the
+    /// text as drawn (the same font, size and alignment), not on the control's hit area.
+    #[test]
+    fn the_open_field_is_centred_on_the_numeral() {
+        let mut s = Screen::new();
+        let numeral_centre = |s: &mut Screen, draw: &dyn Fn(&mut egui::Ui) -> Rect| s.frame(vec![], Modifiers::NONE, |ui| draw(ui).center());
+        let readout_text = Pos2::new(ORIGIN.x, ORIGIN.y + 19.0);
+        let want = numeral_centre(&mut s, &|ui| kit::numeral_rect(ui.painter(), readout_text, Align2::LEFT_CENTER, "-12", 15.0));
+        s.frame(vec![], Modifiers::NONE, |ui| depth_readout(ui, -12));
+        s.frame(click(readout_hit(), Modifiers::NONE), Modifiers::NONE, |ui| depth_readout(ui, -12));
+        s.frame(click(readout_hit(), Modifiers::NONE), Modifiers::NONE, |ui| depth_readout(ui, -12));
+        let field = typed::field_rect(&s.ctx).expect("the field is open");
+        assert!((field.center() - want).length() < 3.0, "field centre {:?}, numeral centre {want:?}", field.center());
+    }
+
+    #[test]
+    fn the_open_field_is_centred_on_the_wide_numeral() {
+        let mut s = Screen::new();
+        s.frame(vec![], Modifiers::NONE, |ui| wide_numeral(ui, 64)); // lays the numeral out
+        let want = s.frame(vec![], Modifiers::NONE, |ui| {
+            kit::numeral_rect(ui.painter(), Pos2::new(ORIGIN.x, ORIGIN.y + 12.0 + 56.0 * 0.55), Align2::LEFT_CENTER, "64", 56.0).center()
+        });
+        let centre = Pos2::new(ORIGIN.x + 80.0, ORIGIN.y + 39.0);
+        s.frame(click(centre, Modifiers::NONE), Modifiers::NONE, |ui| wide_numeral(ui, 64));
+        s.frame(click(centre, Modifiers::NONE), Modifiers::NONE, |ui| wide_numeral(ui, 64));
+        let field = typed::field_rect(&s.ctx).expect("the field is open");
+        assert!((field.center() - want).length() < 3.0, "field centre {:?}, numeral centre {want:?}", field.center());
+    }
+
+    /// Opens a numeral's field, then drags inside it: the drag selects text, sends nothing and leaves the
+    /// field open.
+    #[test]
+    fn drag_inside_an_open_field_sends_nothing() {
+        let mut s = Screen::new();
+        s.frame(vec![], Modifiers::NONE, |ui| wide_numeral(ui, 64)); // lays the numeral out
+        let centre = Pos2::new(ORIGIN.x + 80.0, ORIGIN.y + 39.0);
+        s.frame(click(centre, Modifiers::NONE), Modifiers::NONE, |ui| wide_numeral(ui, 64));
+        assert_eq!(s.frame(click(centre, Modifiers::NONE), Modifiers::NONE, |ui| wide_numeral(ui, 64)), None, "the double-click opens the field");
+        let centre = typed::field_rect(&s.ctx).expect("the field is open").center();
+        let press = Event::PointerButton { pos: centre, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        let release = |pos| Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+        let mut sent = vec![s.frame(vec![Event::PointerMoved(centre), press], Modifiers::NONE, |ui| wide_numeral(ui, 64))];
+        for dy in [-20.0, -40.0, -60.0] {
+            let pos = Pos2::new(centre.x, centre.y + dy);
+            sent.push(s.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE, |ui| wide_numeral(ui, 64)));
+        }
+        sent.push(s.frame(vec![release(Pos2::new(centre.x, centre.y - 60.0))], Modifiers::NONE, |ui| wide_numeral(ui, 64)));
+        assert!(sent.iter().all(Option::is_none), "a drag sends nothing while the field is open: {sent:?}");
+        assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("64"), "the field stays open");
+    }
+
+    /// `drag_value` sends nothing while its typed-value field is open. The field is opened in one frame,
+    /// then the drag runs through `drag_value` alone, so the field (drawn over the control) does not
+    /// take it.
+    #[test]
+    fn drag_value_sends_nothing_while_its_field_is_open() {
+        let mut s = Screen::new();
+        let hit = Rect::from_min_size(ORIGIN, Vec2::new(160.0, 60.0));
+        let read = |t: &str| typed::read(t, 0, 127, &|v| v.to_string());
+        s.frame(vec![], Modifiers::NONE, |ui| {
+            let key = drag_key(ui, "drag_open");
+            typed::entry(ui, key, Some("64".to_owned()), hit, &read)
+        });
+        let centre = hit.center();
+        let drag = |ui: &mut egui::Ui| drag_value(ui, "drag_open", hit, 64, 0, 127, 0).value;
+        s.frame(vec![], Modifiers::NONE, drag); // lays the control out
+        let press = Event::PointerButton { pos: centre, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        let mut sent = vec![s.frame(vec![Event::PointerMoved(centre), press], Modifiers::NONE, drag)];
+        for dy in [-20.0, -40.0, -60.0] {
+            sent.push(s.frame(vec![Event::PointerMoved(Pos2::new(centre.x, centre.y + dy))], Modifiers::NONE, drag));
+        }
+        assert!(sent.iter().all(Option::is_none), "drag_value sends nothing while its field is open: {sent:?}");
     }
 }
