@@ -10,6 +10,8 @@ pub mod code_cache;
 mod codegen;
 mod discover;
 mod footprint;
+#[allow(dead_code)]
+mod hand;
 mod inline;
 mod region;
 mod regcache;

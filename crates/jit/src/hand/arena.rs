@@ -1,0 +1,392 @@
+//! Executable-memory arena for the hand-written backend.
+//!
+//! Code is written through a writable view and executed through a separate executable view of the
+//! same pages (a single `MAP_JIT` mapping on macOS), so no page is ever writable and executable at
+//! once through one address, and publishing a block never changes the protection of memory other
+//! threads are running. One thread owns the arena at a time; every thread can run what it
+//! published.
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
+compile_error!("the hand-written JIT arena supports macOS, Linux and Windows only");
+
+/// Size of a normal chunk. A block larger than this gets its own chunk.
+pub(crate) const CHUNK: usize = 4 << 20;
+
+/// One mapped region: `rw` is where bytes are written, `rx` is where they run (the same address on
+/// macOS, where the thread-local `MAP_JIT` write window is used instead of a second view).
+struct Chunk {
+    rw: *mut u8,
+    rx: *mut u8,
+    len: usize,
+}
+
+pub(crate) struct Arena {
+    chunks: Vec<Chunk>,
+    /// Index into `chunks` of the chunk blocks are bump-allocated from, if any.
+    current: Option<usize>,
+    /// Bytes already used in the current chunk.
+    used: usize,
+    page: usize,
+}
+
+// SAFETY: the raw pointers refer to mappings owned by this value; moving it to another thread moves
+// that ownership. It is not `Sync` (raw pointers), so only one thread publishes at a time.
+unsafe impl Send for Arena {}
+
+impl Arena {
+    #[allow(clippy::unnecessary_wraps)] // chunks are mapped lazily; kept fallible for the callers' sake
+    pub(crate) fn new() -> Result<Arena, String> {
+        Ok(Arena { chunks: Vec::new(), current: None, used: 0, page: os::page_size() })
+    }
+
+    /// Copy `bytes` into executable memory aligned to `align` (a power of two, at most the page
+    /// size) and return its executable address. On return the bytes are visible to the
+    /// instruction fetch of every thread.
+    pub(crate) fn publish(&mut self, bytes: &[u8], align: usize) -> Result<usize, String> {
+        if !align.is_power_of_two() || align > self.page {
+            return Err(format!("bad block alignment {align}"));
+        }
+        let len = bytes.len().max(1);
+        if len > CHUNK - align {
+            // Its own chunk; the shared chunk keeps serving small blocks.
+            let size = (len + self.page - 1) & !(self.page - 1);
+            let chunk = os::map(size)?;
+            let at = self.chunks.len();
+            self.chunks.push(chunk);
+            return Ok(self.write(at, 0, bytes));
+        }
+        let fit = self.current.and_then(|c| {
+            let off = (self.used + align - 1) & !(align - 1);
+            (off + len <= self.chunks[c].len).then_some((c, off))
+        });
+        let (c, off) = if let Some(f) = fit {
+            f
+        } else {
+            let chunk = os::map(CHUNK)?;
+            self.chunks.push(chunk);
+            self.current = Some(self.chunks.len() - 1);
+            (self.chunks.len() - 1, 0)
+        };
+        self.used = off + len;
+        Ok(self.write(c, off, bytes))
+    }
+
+    fn write(&self, chunk: usize, off: usize, bytes: &[u8]) -> usize {
+        let c = &self.chunks[chunk];
+        debug_assert!(off + bytes.len() <= c.len);
+        // SAFETY: `off + bytes.len() <= c.len` (checked by the callers), so both ranges lie inside
+        // the chunk's writable mapping, which this arena owns and no other code writes to.
+        unsafe { os::write(c.rw.add(off), c.rx.add(off), bytes) };
+        c.rx as usize + off
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        for c in self.chunks.drain(..) {
+            // SAFETY: each chunk was produced by `os::map` and is unmapped exactly once; the arena
+            // owner promises nothing still runs code from it.
+            unsafe { os::unmap(&c) };
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod os {
+    use super::Chunk;
+    use std::ffi::c_void;
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe extern "C" {
+        fn pthread_jit_write_protect_np(enabled: libc::c_int);
+        fn sys_icache_invalidate(start: *mut c_void, len: usize);
+    }
+
+    pub(super) fn page_size() -> usize {
+        // SAFETY: sysconf has no preconditions.
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+    }
+
+    pub(super) fn map(len: usize) -> Result<Chunk, String> {
+        // SAFETY: an anonymous private mapping with a null hint; the result is checked.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(format!("mmap(MAP_JIT, {len}) failed: {}", std::io::Error::last_os_error()));
+        }
+        Ok(Chunk { rw: p.cast(), rx: p.cast(), len })
+    }
+
+    pub(super) unsafe fn unmap(c: &Chunk) {
+        // SAFETY: the caller guarantees `c` is a live mapping from `map`.
+        unsafe { libc::munmap(c.rx.cast(), c.len) };
+    }
+
+    pub(super) unsafe fn write(rw: *mut u8, rx: *mut u8, bytes: &[u8]) {
+        // SAFETY: the caller guarantees the destination range is inside a live chunk. The write
+        // window is per-thread, so threads running code from the chunk are unaffected.
+        unsafe {
+            #[cfg(target_arch = "aarch64")]
+            pthread_jit_write_protect_np(0);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), rw, bytes.len());
+            #[cfg(target_arch = "aarch64")]
+            {
+                pthread_jit_write_protect_np(1);
+                sys_icache_invalidate(rx.cast(), bytes.len());
+            }
+        }
+        let _ = rx;
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod os {
+    use super::Chunk;
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe extern "C" {
+        fn __clear_cache(start: *mut libc::c_void, end: *mut libc::c_void);
+    }
+
+    pub(super) fn page_size() -> usize {
+        // SAFETY: sysconf has no preconditions.
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+    }
+
+    pub(super) fn map(len: usize) -> Result<Chunk, String> {
+        // SAFETY: memfd_create is given a NUL-terminated name; the result is checked.
+        let fd = unsafe { libc::memfd_create(c"vxt-jit".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(format!("memfd_create failed: {}", std::io::Error::last_os_error()));
+        }
+        let view = |prot: libc::c_int| {
+            // SAFETY: maps `len` bytes of the memfd that `ftruncate` below sized; result checked.
+            let p = unsafe {
+                libc::mmap(std::ptr::null_mut(), len, prot, libc::MAP_SHARED, fd, 0)
+            };
+            (p != libc::MAP_FAILED).then_some(p.cast::<u8>())
+        };
+        // SAFETY: fd is a valid memfd.
+        let sized = unsafe { libc::ftruncate(fd, len as libc::off_t) } == 0;
+        let rw = if sized { view(libc::PROT_READ | libc::PROT_WRITE) } else { None };
+        let rx = if rw.is_some() { view(libc::PROT_READ | libc::PROT_EXEC) } else { None };
+        let err = std::io::Error::last_os_error();
+        // SAFETY: fd is valid and no longer needed; the mappings keep the memory alive.
+        unsafe { libc::close(fd) };
+        match (rw, rx) {
+            (Some(rw), Some(rx)) => Ok(Chunk { rw, rx, len }),
+            (Some(rw), None) => {
+                // SAFETY: `rw` is the live mapping created above.
+                unsafe { libc::munmap(rw.cast(), len) };
+                Err(format!("mapping the executable view ({len} bytes) failed: {err}"))
+            }
+            _ => Err(format!("creating the code memfd ({len} bytes) failed: {err}")),
+        }
+    }
+
+    pub(super) unsafe fn unmap(c: &Chunk) {
+        // SAFETY: the caller guarantees both views are live mappings from `map`.
+        unsafe {
+            libc::munmap(c.rw.cast(), c.len);
+            libc::munmap(c.rx.cast(), c.len);
+        }
+    }
+
+    pub(super) unsafe fn write(rw: *mut u8, rx: *mut u8, bytes: &[u8]) {
+        // SAFETY: the caller guarantees the destination range is inside a live chunk.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), rw, bytes.len());
+            #[cfg(target_arch = "aarch64")]
+            __clear_cache(rx.cast(), rx.add(bytes.len()).cast());
+        }
+        let _ = rx;
+    }
+}
+
+#[cfg(windows)]
+mod os {
+    use super::Chunk;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_EXECUTE, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile,
+        PAGE_EXECUTE_READWRITE, UnmapViewOfFile,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    pub(super) fn page_size() -> usize {
+        4096
+    }
+
+    pub(super) fn map(len: usize) -> Result<Chunk, String> {
+        // SAFETY: an unnamed pagefile-backed section of `len` bytes; the handle is checked.
+        let h = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_EXECUTE_READWRITE,
+                ((len as u64) >> 32) as u32,
+                len as u32,
+                std::ptr::null(),
+            )
+        };
+        if h.is_null() {
+            return Err(format!("CreateFileMappingW({len}) failed: {}", std::io::Error::last_os_error()));
+        }
+        // SAFETY: `h` is a valid section handle of `len` bytes.
+        let rw = unsafe { MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, len) };
+        // SAFETY: as above.
+        let rx = unsafe { MapViewOfFile(h, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, len) };
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `h` is valid and no longer needed; the views keep the section alive.
+        unsafe { CloseHandle(h) };
+        match (rw.Value.is_null(), rx.Value.is_null()) {
+            (false, false) => Ok(Chunk { rw: rw.Value.cast(), rx: rx.Value.cast(), len }),
+            (rw_missing, rx_missing) => {
+                // SAFETY: each non-null view is a live mapping created above.
+                unsafe {
+                    if !rw_missing {
+                        UnmapViewOfFile(rw);
+                    }
+                    if !rx_missing {
+                        UnmapViewOfFile(rx);
+                    }
+                }
+                Err(format!("MapViewOfFile({len}) failed: {err}"))
+            }
+        }
+    }
+
+    pub(super) unsafe fn unmap(c: &Chunk) {
+        use windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS;
+        // SAFETY: the caller guarantees both views are live mappings from `map`.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: c.rw.cast() });
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: c.rx.cast() });
+        }
+    }
+
+    pub(super) unsafe fn write(rw: *mut u8, rx: *mut u8, bytes: &[u8]) {
+        // SAFETY: the caller guarantees the destination range is inside a live chunk.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), rw, bytes.len());
+            FlushInstructionCache(GetCurrentProcess(), rx.cast(), bytes.len());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[cfg(target_arch = "aarch64")]
+    fn ret_imm(imm: u16) -> Vec<u8> {
+        let mut v = (0x5280_0000u32 | (u32::from(imm) << 5)).to_le_bytes().to_vec();
+        v.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        v
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn ret_imm(imm: u16) -> Vec<u8> {
+        let mut v = vec![0xb8];
+        v.extend_from_slice(&u32::from(imm).to_le_bytes());
+        v.push(0xc3);
+        v
+    }
+    #[cfg(target_arch = "aarch64")]
+    const NOP: [u8; 4] = 0xd503_201fu32.to_le_bytes();
+    #[cfg(target_arch = "x86_64")]
+    const NOP: [u8; 1] = [0x90];
+
+    type F = unsafe extern "C" fn() -> u32;
+
+    fn call(p: usize) -> u32 {
+        // SAFETY: `p` was returned by `publish` for a block of `ret_imm` code with the C ABI.
+        unsafe { std::mem::transmute::<usize, F>(p)() }
+    }
+
+    #[test]
+    fn arena_runs_published_code() {
+        let mut a = Arena::new().unwrap();
+        let p = a.publish(&ret_imm(42), 16).unwrap();
+        assert_eq!(p % 16, 0);
+        assert_eq!(call(p), 42);
+    }
+
+    #[test]
+    fn arena_packs_blocks_and_grows() {
+        let mut a = Arena::new().unwrap();
+        let ps: Vec<usize> = (0..100_000u32)
+            .map(|i| a.publish(&ret_imm((i % 60_000) as u16), 16).unwrap())
+            .collect();
+        assert!(ps.iter().all(|p| p % 16 == 0));
+        assert_eq!(ps.iter().collect::<std::collections::HashSet<_>>().len(), ps.len());
+        for &i in &[0usize, 1, 65_535, 99_999] {
+            assert_eq!(call(ps[i]), (i as u32) % 60_000);
+        }
+        assert!(ps[0].abs_diff(ps[1]) < 4096, "blocks are packed, not one per page");
+    }
+
+    #[test]
+    fn arena_moves_to_a_new_chunk_when_full() {
+        let mut a = Arena::new().unwrap();
+        let big = ret_imm(9);
+        let mut padded = NOP.repeat((CHUNK / 2) / NOP.len());
+        padded.extend_from_slice(&big);
+        let ps: Vec<usize> = (0..5).map(|_| a.publish(&padded, 16).unwrap()).collect();
+        assert!(a.chunks.len() >= 3, "5 half-chunk blocks need at least 3 chunks");
+        for p in ps {
+            assert_eq!(call(p), 9);
+        }
+    }
+
+    #[test]
+    fn arena_publishes_while_another_thread_runs() {
+        // The worker thread owns the arena; this thread only receives addresses and runs them.
+        const N: u32 = 20_000;
+        let (tx, rx) = mpsc::channel::<(u32, usize)>();
+        let worker = std::thread::spawn(move || {
+            let mut a = Arena::new().unwrap();
+            for i in 0..N {
+                let p = a.publish(&ret_imm(i as u16), 16).unwrap();
+                tx.send((i, p)).unwrap();
+            }
+            a // keep the mappings alive until the runner is done
+        });
+        let mut first = None;
+        let mut last = 0;
+        for (i, p) in rx {
+            let f = *first.get_or_insert(p);
+            assert_eq!(call(p), i % 65_536);
+            // Re-run the oldest block while the worker keeps writing next to it.
+            assert_eq!(call(f), 0);
+            last = i;
+        }
+        assert_eq!(last, N - 1);
+        drop(worker.join().unwrap());
+    }
+
+    #[test]
+    fn arena_takes_a_block_larger_than_a_chunk() {
+        let mut a = Arena::new().unwrap();
+        let tail = ret_imm(7);
+        let mut block = NOP.repeat((5 << 20) / NOP.len() - tail.len().div_ceil(NOP.len()));
+        block.extend_from_slice(&tail);
+        assert!(block.len() > CHUNK);
+        let small = a.publish(&ret_imm(1), 16).unwrap();
+        let p = a.publish(&block, 16).unwrap();
+        assert_eq!(call(p), 7);
+        // The shared chunk still serves small blocks afterwards.
+        let after = a.publish(&ret_imm(2), 16).unwrap();
+        assert!(after.abs_diff(small) < 4096);
+        assert_eq!(call(after), 2);
+    }
+}
