@@ -447,9 +447,12 @@ impl X64 {
     fn store_guest(&mut self, t: u8) {
         for g in Gr::ALL {
             match (g, home(g)) {
+                // Only bit 0 of T goes into `sr`, as arm64's `bfi` does.
                 (Gr::T, Home::Host(r)) => x64!(self.ops
+                    ; mov Rd(t), Rd(r)
+                    ; and Rd(t), 1
                     ; and DWORD [Rq(CPU) + SR], -2
-                    ; or DWORD [Rq(CPU) + SR], Rd(r)
+                    ; or DWORD [Rq(CPU) + SR], Rd(t)
                 ),
                 (_, Home::Host(r)) => x64!(self.ops ; mov DWORD [Rq(CPU) + g.cpu_off()], Rd(r)),
                 (_, Home::Cpu(_)) => {}

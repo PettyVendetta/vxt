@@ -707,8 +707,11 @@ pub fn execute<H: JitHost>(
         entries += 1;
         // SAFETY: `f` is the entry of a block compiled for this process by `codegen` with the
         // signature `BlockFn`, or a non-zero return of such a block, which the code generator only
-        // makes for blocks that are live in the link table. `ctx` and the environment it points at
-        // outlive the call, and the compiled code only calls `jit_step` with this context.
+        // makes for blocks that are live in the link table; or it is the hand-written backend's
+        // entry stub, which has the `BlockFn` signature and calls `ctx.entry`, which the caller
+        // guarantees is a live fragment of that backend (fragments chain only to live fragments).
+        // `ctx` and the environment it points at outlive the call, and the compiled code only
+        // calls `jit_step` (directly or through `ctx.helper`) with this context.
         let next = unsafe { f(&raw mut ctx) };
         if next == 0 {
             break;

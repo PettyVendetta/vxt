@@ -4,8 +4,11 @@
 //! on the host registers, and the stub stores them back when the run ends. A guest register whose
 //! home is `Home::Cpu` stays in memory and is used there.
 //!
-//! The assignment is part of the code-cache key through [`REGMAP_VERSION`]: change the version with
-//! the tables.
+//! The assignment will be part of the code-cache key through [`REGMAP_VERSION`] (Task 3 adds it to
+//! the key): change the version with the tables.
+//!
+//! T lives in a host register as 0 or 1: generated code must keep it so. Storing it into `sr`
+//! copies bit 0 only, on both architectures.
 //!
 //! **arm64**
 //! - infrastructure: x19 ctx, x20 cpu, x21 `ram_map`, x22 cycles, x23 steps (callee-saved)
@@ -28,7 +31,8 @@ use sh4::cpu::jit_layout as cpu_off;
 /// Version of the register assignment below; part of the code-cache key.
 pub(crate) const REGMAP_VERSION: u32 = 1;
 
-/// A guest integer register: R0–R15 of the visible bank, the T bit, PR or FPUL.
+/// A guest integer register: R0–R15 of the visible bank, the T bit (always 0 or 1 in its home), PR or
+/// FPUL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Gr {
     R(u8),

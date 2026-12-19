@@ -172,6 +172,10 @@ pub(crate) trait Emit {
     fn store_cpu8(&mut self, off: i32, src: V);
     /// Set the FR bank the block runs in (the key's `FPSCR.FR`): it places FR registers whose home
     /// is in `Cpu`. FRCHG inside a block changes it.
+    ///
+    /// The bank is a compile-time value: after a `call_helper` whose step may toggle `FPSCR.FR`
+    /// (FRCHG, LDS or LDS.L to FPSCR), the lowering must call this again with the new bank or end
+    /// the block. `call_helper` itself reloads the pinned FR from the bank in effect at run time.
     fn set_fr_bank(&mut self, bank: u8);
     /// `dst = bits of FRn` (visible bank).
     fn fr_bits(&mut self, dst: V, n: u8);
@@ -193,7 +197,8 @@ pub(crate) trait Emit {
     /// FR registers into the bank `cpu.fpscr` selects) and the run counters into `ctx.cycles` /
     /// `ctx.steps`, call `ctx.helper(ctx, pc)`, then reload all of them (FR from the bank
     /// `cpu.fpscr` selects after the step). The packed result `(cycles << 1) | exit` is left in
-    /// `S(0)`; the other scratch registers are clobbered.
+    /// `S(0)`; portable code must treat the other scratch registers as clobbered (x86-64's `S(3)`
+    /// frame slot happens to survive).
     fn call_helper(&mut self, pc: u32);
     /// Leave the run: return to the entry stub, which stores the pinned state.
     fn leave(&mut self);

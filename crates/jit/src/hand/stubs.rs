@@ -107,7 +107,8 @@ mod tests {
     fn patterned_cpu(fr_bank: u8, dn: bool, t: bool) -> Cpu {
         let mut cpu = Cpu::new();
         cpu.pc = 0x0001_0000;
-        cpu.set_sr(sr::MD | sr::RB | if t { sr::T } else { 0 });
+        // Every SR bit the run must leave alone is set, with BL and FD clear.
+        cpu.set_sr(sr::MD | sr::RB | sr::S | sr::Q | sr::M | (0xA << 4) | if t { sr::T } else { 0 });
         for i in 0..16u32 {
             cpu.r[i as usize] = 0x1357_9BDF ^ i.wrapping_mul(0x0101_0101) ^ (i << 28);
         }
@@ -254,12 +255,19 @@ mod tests {
         let mut host = AlignHost { bus, synced: 0, misaligned: 0 };
         let code = Rig::build(0, |e| {
             e.call_helper(0x0001_0000);
-            e.mov(V::S(3), V::S(0));
+            e.mov(V::S(3), V::Imm(0x5A5A_1234));
             e.call_helper(0x0001_0002);
+            // On x86-64 S(3) is a frame slot, which a helper call leaves alone.
+            if cfg!(target_arch = "x86_64") {
+                e.mov(V::G(Gr::R(9)), V::S(3));
+            }
             e.leave();
         });
         let out = rig.run(&code, &mut cpu, &mut host, FREE);
         assert_eq!(out.steps, 2);
+        if cfg!(target_arch = "x86_64") {
+            assert_eq!(cpu.r[9], 0x5A5A_1234, "S(3) survives a helper call on x86-64");
+        }
         assert!(host.synced >= 2, "both helper steps reached the host");
         assert_eq!(host.misaligned, 0, "the helper ran on a misaligned stack");
     }
