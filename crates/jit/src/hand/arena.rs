@@ -95,6 +95,7 @@ impl Drop for Arena {
 #[cfg(target_os = "macos")]
 mod os {
     use super::Chunk;
+    #[cfg(target_arch = "aarch64")]
     use std::ffi::c_void;
 
     #[cfg(target_arch = "aarch64")]
