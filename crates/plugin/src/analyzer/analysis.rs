@@ -122,6 +122,8 @@ pub(crate) struct View {
     pub(crate) hold: [f32; POINTS],
     /// The 1/3-octave bars, in dB, moving with the spectrum's ballistics.
     pub(crate) bands: [f32; BANDS],
+    /// Whether each band runs at the current rate. A band past the rate's range is drawn absent.
+    pub(crate) band_active: [bool; BANDS],
     /// The bars' hold line, in dB.
     pub(crate) band_hold: [f32; BANDS],
     /// Point index and its frequency in Hz, when the strongest point in 40 Hz to 12 kHz is above
@@ -223,8 +225,8 @@ impl Analyzer {
         }
     }
 
-    /// Appends the frames the editor read. A rate change restarts the analysis. An overrun drops
-    /// the meters' peaks, since the frames before it are not the audio that follows.
+    /// Appends the frames the editor read. A rate change restarts the analysis, and so does an
+    /// overrun that carries frames. An overrun with no frames drops only the meters' peaks.
     #[allow(clippy::needless_pass_by_value, reason = "the editor hands the read over by value, as the copy reports it")]
     pub(crate) fn feed(&mut self, frames: &[[f32; 2]], read: tap::Read) {
         let (rate, overrun) = match read {
@@ -237,7 +239,10 @@ impl Analyzer {
         if rate.to_bits() != self.rate.to_bits() {
             self.configure(rate);
         }
-        if overrun {
+        if overrun && !frames.is_empty() {
+            // Frames after a break are not the audio before it: the analysis starts again from them.
+            self.restart();
+        } else if overrun {
             for meter in &mut self.view.meters {
                 meter.peak_db = LEVEL_FLOOR_DB;
             }
@@ -282,11 +287,14 @@ impl Analyzer {
         self.frame_peak = [0.0; 2];
     }
 
-    /// Sets the chosen input. A change clears the band filters, so they do not ring with the old channel.
+    /// Sets the chosen input. A change clears the band filters, so they do not ring with the old
+    /// channel, and drops the holds to the current values.
     pub(crate) fn set_input(&mut self, input: Input) {
         if input != self.input {
             self.input = input;
             self.filters.reset();
+            self.view.hold = self.view.curve;
+            self.view.band_hold = self.view.bands;
         }
     }
 
@@ -307,10 +315,11 @@ impl Analyzer {
 
     /// Starts a new run at the current rate: the history, band filters, holds and meter peaks go back
     /// to the floor, while the chosen input and edge stay. The page calls it when it goes live, so the
-    /// display never shows audio from before it was last drawn. A no-op before the first feed.
+    /// display never shows audio from before it was last drawn. A no-op before the first feed. It
+    /// clears the buffers in place and allocates nothing.
     pub(crate) fn restart(&mut self) {
         if self.rate > 0.0 {
-            self.configure(self.rate);
+            self.clear_run();
         }
     }
 
@@ -353,26 +362,35 @@ impl Analyzer {
             .collect();
         self.power = vec![0.0; fft_size / 2 + 1];
         self.bands = bands_for(fft_size, rate);
-        self.filters = Bands::new(rate);
-        self.band_target = [DB_BOT; BANDS];
         self.history = vec![[0.0; 2]; len];
         self.picked = vec![0.0; len];
         self.lowpass = vec![0.0; len];
         self.wave = vec![0.0; span];
+        self.window_len = window_len;
+        self.span = span;
+        self.look = look;
+        self.rate = rate;
+        self.clear_run();
+    }
+
+    /// Puts the run back to the floor at the current rate, in place: the history, the filters, the
+    /// holds and the meter peaks. The input and edge stay.
+    fn clear_run(&mut self) {
+        self.filters = Bands::new(self.rate);
+        self.band_target = [DB_BOT; BANDS];
+        self.history.fill([0.0; 2]);
+        self.picked.fill(0.0);
         self.head = 0;
         self.pending = false;
         self.idle_s = 0.0;
         self.frame_peak = [0.0; 2];
         self.last_peak_db = [LEVEL_FLOOR_DB; 2];
         self.scope_amp = SCOPE_SCALE_FLOOR;
-        self.window_len = window_len;
-        self.span = span;
-        self.look = look;
-        self.rate = rate;
         self.view = silent_view();
-        self.view.rate = rate;
-        self.view.fft_size = fft_size;
-        self.view.scope_ms = count_f32(span) / rate * 1000.0;
+        self.view.rate = self.rate;
+        self.view.fft_size = self.fft_buf.len();
+        self.view.scope_ms = count_f32(self.span) / self.rate * 1000.0;
+        self.view.band_active = std::array::from_fn(|i| self.filters.is_active(i));
     }
 
     /// Adds `n` frames of silence to the history and runs them through the band filters.
@@ -619,6 +637,7 @@ fn silent_view() -> View {
         hold: [DB_BOT; POINTS],
         bands: [DB_BOT; BANDS],
         band_hold: [DB_BOT; BANDS],
+        band_active: [false; BANDS],
         marker: None,
         rms_db: LEVEL_FLOOR_DB,
         peak_db: LEVEL_FLOOR_DB,
@@ -947,8 +966,13 @@ mod tests {
         a.feed(&block, tap::Read::Fresh { rate: 48_000.0 });
         a.advance(1.0 / 60.0);
         let index = CENTRES.iter().position(|&hz| (hz - 1000.0).abs() < 0.01).expect("a 1 kHz band");
+        // The band's power averages over 0.1 s, so one 800-sample block moves its mean 1 - e^(-800 / 4800)
+        // of the way to the steady power, about 15 % in power and 56 % in dB. The bar then moves 0.65 of
+        // the way to that level. The steady level is -15.05 dB, for a sine of 0.25 amplitude.
         let steady_db = 20.0 * (amp / std::f32::consts::SQRT_2).log10();
-        let expected = DB_BOT + 0.65 * (steady_db - DB_BOT);
+        let share = 1.0 - (-800.0_f32 / 4800.0).exp();
+        let window_db = steady_db + 10.0 * share.log10();
+        let expected = DB_BOT + 0.65 * (window_db - DB_BOT);
         let bar = a.view().bands[index];
         assert!((bar - expected).abs() < 1.0, "the 1 kHz bar is {bar} dB after one frame, expected {expected} dB");
     }
@@ -1020,6 +1044,69 @@ mod tests {
         a.reset_peaks();
         let v = a.view();
         assert_eq!(v.hold, v.curve, "reset_peaks drops the holds to the curve");
+    }
+
+    /// An overrun that carries frames is a break: the analysis restarts, so the holds fall to the
+    /// quiet frames that follow and the peaks drop with them.
+    #[test]
+    fn an_overrun_with_frames_restarts_the_analysis() {
+        let mut a = Analyzer::new();
+        let mut from = 0;
+        play(&mut a, 48_000.0, &mut from, 1.0, sine(1000.0, 1.0));
+        assert!(a.view().hold.iter().any(|&db| db > -20.0), "the loud tone is held");
+        let quiet: Vec<[f32; 2]> = (from..from + 800)
+            .map(|i| {
+                let s = 0.001 * (TAU * 1000.0 * count_f32(i) / 48_000.0).sin();
+                [s, s]
+            })
+            .collect();
+        a.feed(&quiet, tap::Read::Overrun { rate: 48_000.0 });
+        a.advance(1.0 / 60.0);
+        let v = a.view();
+        assert!(v.hold.iter().all(|&db| db < -40.0), "the holds fell to the quiet frames after the overrun");
+        assert!(v.meters.iter().all(|m| m.peak_db < -40.0), "the meter peaks reset after the overrun");
+    }
+
+    /// A zero-frame overrun only resets the peaks, so the spectrum and its holds keep their state.
+    #[test]
+    fn an_empty_overrun_keeps_the_spectrum() {
+        let mut a = Analyzer::new();
+        let mut from = 0;
+        play(&mut a, 48_000.0, &mut from, 1.0, sine(1000.0, 1.0));
+        let before = a.view().hold.to_vec();
+        a.feed(&[], tap::Read::Overrun { rate: 48_000.0 });
+        a.advance(1.0 / 60.0);
+        assert!(a.view().hold.iter().zip(&before).all(|(now, was)| (now - was).abs() < 1.0));
+    }
+
+    /// Changing the input drops the spectrum hold and the band holds to the current values.
+    #[test]
+    fn changing_the_input_drops_the_holds() {
+        let mut a = Analyzer::new();
+        let mut from = 0;
+        play(&mut a, 48_000.0, &mut from, 1.0, sine(1000.0, 1.0));
+        play(&mut a, 48_000.0, &mut from, 1.0, sine(1000.0, 0.05));
+        assert_ne!(a.view().hold, a.view().curve, "the hold outlasts the falling curve");
+        a.set_input(Input::Left);
+        assert_eq!(a.view().hold, a.view().curve, "the spectrum hold drops on an input change");
+        assert_eq!(a.view().band_hold, a.view().bands, "the band holds drop on an input change");
+    }
+
+    /// The bars past a rate's usable range are masked: at 44.1 and 48 kHz the 20 kHz band is absent,
+    /// and the 16 kHz band is present.
+    #[test]
+    fn bands_past_the_rate_are_masked() {
+        let mut a = Analyzer::new();
+        let index_of = |hz: f32| CENTRES.iter().position(|&c| (c - hz).abs() < 0.01).expect("a centre");
+        let (top, below) = (index_of(20_000.0), index_of(16_000.0));
+        for rate in [44_100.0, 48_000.0] {
+            a.feed(&vec![[0.0; 2]; 800], tap::Read::Fresh { rate });
+            a.advance(1.0 / 60.0);
+            let mask = a.view().band_active;
+            assert!(!mask[top], "the 20 kHz band is absent at {rate} Hz");
+            assert!(mask[below], "the 16 kHz band is present at {rate} Hz");
+            assert!(mask[0], "the 20 Hz band is present at {rate} Hz");
+        }
     }
 
     #[test]
