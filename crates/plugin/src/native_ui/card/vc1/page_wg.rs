@@ -11,6 +11,7 @@ use crate::native_ui::card::{ring_row, words, CardUiState};
 use crate::native_ui::kit;
 use crate::native_ui::page_amp;
 use crate::native_ui::theme::{self, font_mono};
+use crate::native_ui::typed;
 use crate::native_ui::NativeAction;
 
 /// Draw WG inside `content`.
@@ -101,11 +102,58 @@ fn pcm_hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
     let value = i32::from(st.value(&param));
     let hit = Rect::from_min_size(Pos2::new(content.left(), content.top() + 24.0), Vec2::new(200.0, 92.0));
     let d = page_amp::drag_value(ui, "vc1_pcm", hit, value, 0, 127, 0);
-    let shown = d.value.unwrap_or(value);
-    if let Some(v) = d.value {
+    // The wave is drawn and typed as 1..=128.
+    let label = |v: i32| (v + 1).to_string();
+    let numeral = Pos2::new(content.left(), content.top() + 70.0);
+    let at = kit::numeral_rect(&painter, numeral, Align2::LEFT_CENTER, &label(value), 80.0);
+    let typed_value = page_amp::numeral_entry(ui, "vc1_pcm", at, value, (0, 127), &label, d.double_clicked);
+    let new = typed_value.or(d.value);
+    if let Some(v) = new {
         st.set(actions, param.offset, v as u8);
     }
+    let shown = new.unwrap_or(value);
     let color = if d.dragging { theme::ACCENT } else { theme::INK };
-    painter.text(Pos2::new(content.left(), content.top() + 70.0), Align2::LEFT_CENTER, (shown + 1).to_string(), font_mono(&painter, 80.0), color);
+    if !typed::is_open(ui.ctx(), page_amp::drag_key(ui, "vc1_pcm")) {
+        painter.text(numeral, Align2::LEFT_CENTER, label(shown), font_mono(&painter, 80.0), color);
+    }
     let _ = kit::spaced_label(&painter, Pos2::new(content.left() + 220.0, content.top() + 60.0), Align2::LEFT_CENTER, "1 TO 128", 7.5, 1.2, theme::INK_SEC);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_ui::card::sample_state;
+    use crate::native_ui::typed::harness::{click, enter, text, Screen};
+    use nih_plug_egui::egui::Modifiers;
+    use vxt_engine::card_sysex::Model;
+
+    /// The PCM hero's content rect, and the wave's value field's point on the drawn numeral.
+    fn content() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))
+    }
+
+    fn numeral_point() -> Pos2 {
+        Pos2::new(content().left() + 40.0, content().top() + 70.0)
+    }
+
+    /// Typing `1` into the PCM wave's field and pressing Enter writes wave 0: the field reads the wave as
+    /// it is drawn, 1..=128.
+    #[test]
+    fn typing_the_pcm_wave_writes_the_wave_it_reads() {
+        let mut s = Screen::new();
+        let mut st = sample_state(Model::Vc1, |_| 50);
+        let mut actions = Vec::new();
+        let param = p::P_PCM.at(PCM_BASE);
+        s.frame(vec![], Modifiers::NONE, |ui| pcm_hero(ui, content(), &mut st, &mut actions, PCM_BASE));
+        s.frame(click(numeral_point(), Modifiers::NONE), Modifiers::NONE, |ui| pcm_hero(ui, content(), &mut st, &mut actions, PCM_BASE));
+        s.frame(click(numeral_point(), Modifiers::NONE), Modifiers::NONE, |ui| pcm_hero(ui, content(), &mut st, &mut actions, PCM_BASE));
+        assert!(actions.is_empty(), "the double-click sends nothing");
+        s.frame(vec![text("1")], Modifiers::NONE, |ui| pcm_hero(ui, content(), &mut st, &mut actions, PCM_BASE));
+        s.frame(vec![enter()], Modifiers::NONE, |ui| pcm_hero(ui, content(), &mut st, &mut actions, PCM_BASE));
+        assert_eq!(st.value(&param), 0, "typed 1 is wave 0");
+        assert!(!actions.is_empty(), "the wave is written to the card");
+    }
+
+    /// The base of the partial the PCM test edits.
+    const PCM_BASE: usize = 0;
 }

@@ -133,11 +133,53 @@ fn crossfader(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &
     let v = i32::from(st.value(&param));
     let hit = Rect::from_min_max(Pos2::new(x_lo, cy - 10.0), Pos2::new(x_hi, cy + 10.0));
     let d = page_amp::drag_value(ui, "vc1_crossfader", hit, v, 0, 100, 50);
-    if let Some(nv) = d.value {
+    // The balance has no drawn number: its field opens over the handle, with the plain 0..=100.
+    let handle = |value: i32| x_lo + (x_hi - x_lo) * value as f32 / 100.0;
+    let at = Rect::from_center_size(Pos2::new(handle(v), cy), Vec2::ZERO);
+    let typed_value = page_amp::numeral_entry(ui, "vc1_crossfader", at, v, (0, 100), &|n| n.to_string(), d.double_clicked);
+    let new = typed_value.or(d.value);
+    if let Some(nv) = new {
         st.set(actions, param.offset, nv as u8);
     }
-    let shown = d.value.unwrap_or(v);
+    let shown = new.unwrap_or(v);
     painter.line_segment([Pos2::new(x_lo, cy), Pos2::new(x_hi, cy)], Stroke::new(1.0_f32, theme::HAIRLINE_HI));
-    let x = x_lo + (x_hi - x_lo) * shown as f32 / 100.0;
-    painter.circle_filled(Pos2::new(x, cy), 4.0, if d.dragging { theme::ACCENT } else { theme::INK });
+    painter.circle_filled(Pos2::new(handle(shown), cy), 4.0, if d.dragging { theme::ACCENT } else { theme::INK });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_ui::card::sample_state;
+    use crate::native_ui::typed::harness::{click, enter, text, Screen};
+    use nih_plug_egui::egui::Modifiers;
+    use vxt_engine::card_sysex::Model;
+
+    /// The crossfader's content rect (400 wide, its row at 244) and the handle's point at balance 50.
+    fn content() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))
+    }
+
+    fn handle_point() -> Pos2 {
+        Pos2::new(200.0, 244.0)
+    }
+
+    /// Double-clicking the crossfader's handle, typing 80 and pressing Enter writes balance 80.
+    #[test]
+    fn typing_the_tone_balance_writes_it() {
+        let mut s = Screen::new();
+        let mut st = sample_state(Model::Vc1, |_| 50);
+        let mut actions = Vec::new();
+        let param = p::K_TONE_BAL.at(PATCH_BASE);
+        let draw = |s: &mut Screen, st: &mut CardUiState, actions: &mut Vec<NativeAction>, events| {
+            s.frame(events, Modifiers::NONE, |ui| crossfader(ui, content(), st, actions, 244.0));
+        };
+        draw(&mut s, &mut st, &mut actions, vec![]);
+        draw(&mut s, &mut st, &mut actions, click(handle_point(), Modifiers::NONE));
+        draw(&mut s, &mut st, &mut actions, click(handle_point(), Modifiers::NONE));
+        assert!(actions.is_empty(), "the double-click sends nothing");
+        draw(&mut s, &mut st, &mut actions, vec![text("80")]);
+        draw(&mut s, &mut st, &mut actions, vec![enter()]);
+        assert_eq!(st.value(&param), 80, "typed 80 is balance 80");
+        assert!(!actions.is_empty(), "the balance is written to the card");
+    }
 }

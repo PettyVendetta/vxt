@@ -235,6 +235,13 @@ pub fn big_numeral(painter: &Painter, pos: Pos2, align: Align2, text: &str, size
     painter.text(pos, align, text, font_mono(painter, size), color)
 }
 
+/// The rect a numeral drawn as `text` at `pos` with `align`, in `size`-point mono, covers.
+#[must_use]
+pub(crate) fn numeral_rect(painter: &Painter, pos: Pos2, align: Align2, text: &str, size: f32) -> Rect {
+    let galley = painter.layout_no_wrap(text.to_owned(), font_mono(painter, size), Color32::WHITE);
+    align.anchor_size(pos, galley.size())
+}
+
 /// Tiny uppercase label with letter spacing, drawn per character (egui has no tracking).
 /// `spacing` is the extra gap in points between characters. Returns the drawn width.
 #[must_use]
@@ -380,9 +387,9 @@ fn step_percent(value: f32, steps: f32) -> f32 {
 /// Amount slider for a `0.0..=1.0` fraction, drawn like the FX level bar: a 2 px TRACK line with an
 /// ACCENT fill, and the value as `25%` in mono 9.5 pt at the right end of `rect`. A drag maps the
 /// track onto 0–100 % and keeps the sub-percent remainder in egui memory, as the BPM readout does; a
-/// scroll step moves by one percent. A double-click on the slider or its readout opens the typed-value
-/// field over the readout (`0..=100`, a `%` is optional); Alt-click resets to `default`. Returns `true`
-/// when `value` changed.
+/// scroll step moves by one percent. A double-click on the `NN%` readout opens the typed-value field
+/// over the drawn percentage (`0..=100`, a `%` is optional); a double-click on the track does nothing.
+/// Alt-click resets to `default`. Returns `true` when `value` changed.
 pub(crate) fn amount_slider(ui: &mut egui::Ui, id: egui::Id, rect: Rect, value: &mut f32, default: f32) -> bool {
     let painter = ui.painter().clone();
     let font = font_mono(&painter, 9.5);
@@ -395,7 +402,8 @@ pub(crate) fn amount_slider(ui: &mut egui::Ui, id: egui::Id, rect: Rect, value: 
     let key = id.with("typed");
     let acc_id = id.with("acc");
     let before = *value;
-    let double_clicked = resp.double_clicked() && !ui.input(|i| i.modifiers.alt);
+    let on_readout = resp.interact_pointer_pos().is_some_and(|p| readout.contains(p));
+    let double_clicked = resp.double_clicked() && on_readout && !ui.input(|i| i.modifiers.alt);
     if typed::alt_clicked(ui, &resp) {
         *value = clamp_unit(default);
     } else if !double_clicked && !typed::is_open(ui.ctx(), key) {
@@ -422,9 +430,11 @@ pub(crate) fn amount_slider(ui: &mut egui::Ui, id: egui::Id, rect: Rect, value: 
         }
     }
 
-    let open = double_clicked.then(|| amount_text(*value));
+    let shown = amount_text(*value);
+    let at = numeral_rect(&painter, Pos2::new(rect.right(), mid), Align2::RIGHT_CENTER, &shown, 9.5);
+    let open = double_clicked.then_some(shown);
     let read = |t: &str| typed::read(t, 0, 100, &|v| v.to_string());
-    if let Some(v) = typed::entry(ui, key, open, readout, &read) {
+    if let Some(v) = typed::entry(ui, key, open, at, &read) {
         *value = clamp_unit(v as f32 / 100.0);
     }
     let editing = typed::is_open(ui.ctx(), key);
@@ -970,18 +980,53 @@ mod tests {
         });
     }
 
+    /// A point on the `NN%` readout, at the slider's right end.
+    fn readout_point() -> Pos2 {
+        Pos2::new(amount_rect().right() - 4.0, amount_rect().center().y)
+    }
+
     #[test]
     fn typing_the_amount_sets_a_percentage() {
         let mut s = Screen::new();
         let mut value = 0.6;
-        let centre = amount_rect().center();
         amount_frame(&mut s, vec![], Modifiers::NONE, &mut value); // lays the slider out
-        amount_frame(&mut s, click_at(centre), Modifiers::NONE, &mut value);
-        amount_frame(&mut s, click_at(centre), Modifiers::NONE, &mut value);
+        amount_frame(&mut s, click_at(readout_point()), Modifiers::NONE, &mut value);
+        amount_frame(&mut s, click_at(readout_point()), Modifiers::NONE, &mut value);
         assert_eq!(value, 0.6, "the double-click sends nothing");
         amount_frame(&mut s, vec![text("35%")], Modifiers::NONE, &mut value);
         amount_frame(&mut s, vec![enter()], Modifiers::NONE, &mut value);
         assert!((value - 0.35).abs() < 1e-6, "typed 35% sets 0.35, got {value}");
+    }
+
+    /// A double-click on the track, away from the readout, opens no field.
+    #[test]
+    fn double_clicking_the_amount_track_does_not_open_the_field() {
+        let mut s = Screen::new();
+        let mut value = 0.6;
+        let track = Pos2::new(amount_rect().left() + 40.0, amount_rect().center().y);
+        amount_frame(&mut s, vec![], Modifiers::NONE, &mut value); // lays the slider out
+        amount_frame(&mut s, click_at(track), Modifiers::NONE, &mut value);
+        amount_frame(&mut s, click_at(track), Modifiers::NONE, &mut value);
+        assert_eq!(typed::open_text(&s.ctx), None, "no field opens on the track");
+    }
+
+    /// Opens the readout's field, then drags inside it: nothing is sent and the field stays open.
+    #[test]
+    fn dragging_the_amount_while_its_field_is_open_sends_nothing() {
+        let mut s = Screen::new();
+        let mut value = 0.6;
+        amount_frame(&mut s, vec![], Modifiers::NONE, &mut value); // lays the slider out
+        amount_frame(&mut s, click_at(readout_point()), Modifiers::NONE, &mut value);
+        amount_frame(&mut s, click_at(readout_point()), Modifiers::NONE, &mut value);
+        assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("60%"), "the field is open");
+        let inside = typed::field_rect(&s.ctx).expect("the field is open").center();
+        let press = Event::PointerButton { pos: inside, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        amount_frame(&mut s, vec![Event::PointerMoved(inside), press], Modifiers::NONE, &mut value);
+        for dx in [-30.0, -60.0, -90.0] {
+            amount_frame(&mut s, vec![Event::PointerMoved(Pos2::new(inside.x + dx, inside.y))], Modifiers::NONE, &mut value);
+        }
+        assert_eq!(value, 0.6, "a drag sends nothing while the field is open");
+        assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("60%"), "the field stays open");
     }
 
     #[test]

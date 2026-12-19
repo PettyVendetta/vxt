@@ -87,7 +87,7 @@ pub(super) struct Drag {
 }
 
 /// The key of a numeric control's typed-value field: the one [`drag_value`] checks for `id_salt`.
-fn drag_key(ui: &egui::Ui, id_salt: &str) -> egui::Id {
+pub(crate) fn drag_key(ui: &egui::Ui, id_salt: &str) -> egui::Id {
     ui.id().with(("drag_value", id_salt)).with("typed")
 }
 
@@ -96,11 +96,20 @@ fn shown_text(v: i32, signed: bool) -> String {
     if signed && v > 0 { format!("+{v}") } else { v.to_string() }
 }
 
-/// Runs the typed-value field of the numeral `id` over `at`. It opens on the double-click frame with
-/// the value as shown, and returns the value Enter read.
-fn numeral_entry(ui: &mut egui::Ui, id: &str, at: Rect, value: i32, range: (i32, i32), signed: bool, double_clicked: bool) -> Option<i32> {
-    let open = double_clicked.then(|| shown_text(value, signed));
-    let read = |t: &str| typed::read(t, range.0, range.1, &|v| shown_text(v, signed));
+/// Runs the typed-value field of the control `id` over `at`, the rect of its drawn numeral. It opens on
+/// the double-click frame with `label(value)` and reads back with `label` over `range`; returns the
+/// value Enter read.
+pub(crate) fn numeral_entry(
+    ui: &mut egui::Ui,
+    id: &str,
+    at: Rect,
+    value: i32,
+    range: (i32, i32),
+    label: &dyn Fn(i32) -> String,
+    double_clicked: bool,
+) -> Option<i32> {
+    let open = double_clicked.then(|| label(value));
+    let read = |t: &str| typed::read(t, range.0, range.1, label);
     typed::entry(ui, drag_key(ui, id), open, at, &read)
 }
 
@@ -283,7 +292,9 @@ pub(super) fn big_value(
     let d = drag_value(ui, id, hit, value, range.0, range.1, default);
     let shown = d.value.unwrap_or(value);
     let signed = range.0 < 0;
-    let picked = numeral_entry(ui, id, hit, value, range, signed, d.double_clicked);
+    let numeral_at = Pos2::new(origin.x, numeral_y);
+    let at = kit::numeral_rect(ui.painter(), numeral_at, Align2::LEFT_CENTER, &shown_text(value, signed), size);
+    let picked = numeral_entry(ui, id, at, value, range, &|v| shown_text(v, signed), d.double_clicked);
     if typed::is_open(ui.ctx(), drag_key(ui, id)) {
         return picked;
     }
@@ -317,7 +328,9 @@ pub(super) fn readout(
     let hit = Rect::from_min_size(Pos2::new(origin.x, origin.y + 7.0), Vec2::new(64.0, 24.0));
     let d = drag_value(ui, id, hit, value, range.0, range.1, default);
     let shown = d.value.unwrap_or(value);
-    let picked = numeral_entry(ui, id, hit, value, range, signed, d.double_clicked);
+    let numeral_at = Pos2::new(origin.x, origin.y + 19.0);
+    let at = kit::numeral_rect(ui.painter(), numeral_at, Align2::LEFT_CENTER, &shown_text(value, signed), 15.0);
+    let picked = numeral_entry(ui, id, at, value, range, &|v| shown_text(v, signed), d.double_clicked);
     if typed::is_open(ui.ctx(), drag_key(ui, id)) {
         return picked;
     }
@@ -496,7 +509,6 @@ pub(super) fn lvl_lfo_write(state: &mut NativeUiState, v: i32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nih_plug_egui::egui::{CentralPanel, Event, Key, Modifiers, PointerButton, RawInput};
 
     fn env(a: u8, d: u8, s: u8, r: u8) -> EnvState {
         EnvState { attack: a, decay: d, sustain: s, release: r }
@@ -564,6 +576,9 @@ mod tests {
         assert!(st.local.zones[0].tva_lfo.key_sync);
     }
 
+    use crate::native_ui::typed::{self, harness::{click, enter, text, Screen}};
+    use nih_plug_egui::egui::{Event, Modifiers, PointerButton};
+
     /// Top-left of the readout and of the wide numeral under test.
     const ORIGIN: Pos2 = Pos2::new(200.0, 200.0);
 
@@ -572,55 +587,14 @@ mod tests {
         Pos2::new(ORIGIN.x + 32.0, ORIGIN.y + 19.0)
     }
 
-    /// Drives the page's drag widgets one frame at a time on a 640 × 480 screen, 0.05 s a frame so two
-    /// clicks land inside egui's double-click window.
-    struct Screen {
-        ctx: egui::Context,
-        time: f64,
-    }
-
-    impl Screen {
-        fn new() -> Self {
-            let ctx = egui::Context::default();
-            ctx.set_fonts(crate::skin::fonts());
-            Self { ctx, time: 0.0 }
-        }
-
-        /// One frame with `events`; `draw` draws into the frame's root `Ui` and returns what it sent.
-        fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers, mut draw: impl FnMut(&mut egui::Ui) -> Option<i32>) -> Option<i32> {
-            let raw = RawInput {
-                time: Some(self.time),
-                modifiers,
-                events,
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
-                ..RawInput::default()
-            };
-            self.time += 0.05;
-            let mut sent = None;
-            let _ = self.ctx.run(raw, |ctx| {
-                CentralPanel::default().show(ctx, |ui| sent = draw(ui));
-            });
-            sent
-        }
-    }
-
-    /// Press and release at `pos` with `modifiers` held.
-    fn click(pos: Pos2, modifiers: Modifiers) -> Vec<Event> {
-        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
-        vec![Event::PointerMoved(pos), button(true), button(false)]
-    }
-
-    fn text(s: &str) -> Event {
-        Event::Text(s.to_owned())
-    }
-
-    fn enter() -> Event {
-        Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
-    }
-
     /// The envelope-number readout for LVL DEPTH (`-63..=63`, signed) showing `value`.
     fn depth_readout(ui: &mut egui::Ui, value: i32) -> Option<i32> {
         readout(ui, "env_depth", ORIGIN, "LVL DEPTH", value, (-63, 63), 0, true)
+    }
+
+    /// The wide numeral of the drag tests, showing `value`.
+    fn wide_numeral(ui: &mut egui::Ui, value: i32) -> Option<i32> {
+        big_value(ui, "drag_open", ORIGIN, 160.0, "LEVEL", value, (0, 127), 0, 56.0)
     }
 
     #[test]
@@ -642,24 +616,53 @@ mod tests {
         assert_eq!(s.frame(click(readout_hit(), alt), alt, |ui| depth_readout(ui, 40)), Some(0));
     }
 
+    /// The field opens centred on the numeral: its centre is within a few points of the centre of the
+    /// text as drawn (the same font, size and alignment), not on the control's hit area.
+    #[test]
+    fn the_open_field_is_centred_on_the_numeral() {
+        let mut s = Screen::new();
+        let numeral_centre = |s: &mut Screen, draw: &dyn Fn(&mut egui::Ui) -> Rect| s.frame(vec![], Modifiers::NONE, |ui| draw(ui).center());
+        let readout_text = Pos2::new(ORIGIN.x, ORIGIN.y + 19.0);
+        let want = numeral_centre(&mut s, &|ui| kit::numeral_rect(ui.painter(), readout_text, Align2::LEFT_CENTER, "-12", 15.0));
+        s.frame(vec![], Modifiers::NONE, |ui| depth_readout(ui, -12));
+        s.frame(click(readout_hit(), Modifiers::NONE), Modifiers::NONE, |ui| depth_readout(ui, -12));
+        s.frame(click(readout_hit(), Modifiers::NONE), Modifiers::NONE, |ui| depth_readout(ui, -12));
+        let field = typed::field_rect(&s.ctx).expect("the field is open");
+        assert!((field.center() - want).length() < 3.0, "field centre {:?}, numeral centre {want:?}", field.center());
+    }
+
+    #[test]
+    fn the_open_field_is_centred_on_the_wide_numeral() {
+        let mut s = Screen::new();
+        s.frame(vec![], Modifiers::NONE, |ui| wide_numeral(ui, 64)); // lays the numeral out
+        let want = s.frame(vec![], Modifiers::NONE, |ui| {
+            kit::numeral_rect(ui.painter(), Pos2::new(ORIGIN.x, ORIGIN.y + 12.0 + 56.0 * 0.55), Align2::LEFT_CENTER, "64", 56.0).center()
+        });
+        let centre = Pos2::new(ORIGIN.x + 80.0, ORIGIN.y + 39.0);
+        s.frame(click(centre, Modifiers::NONE), Modifiers::NONE, |ui| wide_numeral(ui, 64));
+        s.frame(click(centre, Modifiers::NONE), Modifiers::NONE, |ui| wide_numeral(ui, 64));
+        let field = typed::field_rect(&s.ctx).expect("the field is open");
+        assert!((field.center() - want).length() < 3.0, "field centre {:?}, numeral centre {want:?}", field.center());
+    }
+
     /// Opens a numeral's field, then drags inside it: the drag selects text, sends nothing and leaves the
     /// field open.
     #[test]
     fn drag_inside_an_open_field_sends_nothing() {
         let mut s = Screen::new();
-        let numeral = |ui: &mut egui::Ui| big_value(ui, "drag_open", ORIGIN, 160.0, "LEVEL", 64, (0, 127), 0, 56.0);
-        s.frame(vec![], Modifiers::NONE, numeral); // lays the numeral out
+        s.frame(vec![], Modifiers::NONE, |ui| wide_numeral(ui, 64)); // lays the numeral out
         let centre = Pos2::new(ORIGIN.x + 80.0, ORIGIN.y + 39.0);
-        s.frame(click(centre, Modifiers::NONE), Modifiers::NONE, numeral);
-        assert_eq!(s.frame(click(centre, Modifiers::NONE), Modifiers::NONE, numeral), None, "the double-click opens the field");
+        s.frame(click(centre, Modifiers::NONE), Modifiers::NONE, |ui| wide_numeral(ui, 64));
+        assert_eq!(s.frame(click(centre, Modifiers::NONE), Modifiers::NONE, |ui| wide_numeral(ui, 64)), None, "the double-click opens the field");
+        let centre = typed::field_rect(&s.ctx).expect("the field is open").center();
         let press = Event::PointerButton { pos: centre, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
         let release = |pos| Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
-        let mut sent = vec![s.frame(vec![Event::PointerMoved(centre), press], Modifiers::NONE, numeral)];
+        let mut sent = vec![s.frame(vec![Event::PointerMoved(centre), press], Modifiers::NONE, |ui| wide_numeral(ui, 64))];
         for dy in [-20.0, -40.0, -60.0] {
             let pos = Pos2::new(centre.x, centre.y + dy);
-            sent.push(s.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE, numeral));
+            sent.push(s.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE, |ui| wide_numeral(ui, 64)));
         }
-        sent.push(s.frame(vec![release(Pos2::new(centre.x, centre.y - 60.0))], Modifiers::NONE, numeral));
+        sent.push(s.frame(vec![release(Pos2::new(centre.x, centre.y - 60.0))], Modifiers::NONE, |ui| wide_numeral(ui, 64)));
         assert!(sent.iter().all(Option::is_none), "a drag sends nothing while the field is open: {sent:?}");
         assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("64"), "the field stays open");
     }

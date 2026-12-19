@@ -86,6 +86,16 @@ struct Entry {
     fresh: bool,
 }
 
+/// Where the open field was last drawn, kept for the tests that place it.
+#[cfg(test)]
+const FIELD_RECT: &str = "value-entry-field";
+
+/// The rect the open field was drawn at.
+#[cfg(test)]
+pub(crate) fn field_rect(ctx: &egui::Context) -> Option<Rect> {
+    ctx.data(|m| m.get_temp(egui::Id::new(FIELD_RECT)))
+}
+
 /// The stored field, whichever key it belongs to.
 fn stored(ctx: &egui::Context) -> Option<Entry> {
     ctx.memory(|m| m.data.get_temp::<Option<Entry>>(egui::Id::new(ENTRY)))
@@ -139,6 +149,8 @@ pub(crate) fn entry(
     let mut e = state.filter(|e| e.key == key)?;
 
     let field = Rect::from_center_size(at.center(), vec2(at.width().max(76.0), 30.0));
+    #[cfg(test)]
+    ui.ctx().data_mut(|m| m.insert_temp(egui::Id::new(FIELD_RECT), field));
     let layer = egui::LayerId::new(egui::Order::Foreground, key.with(ENTRY));
     let mut field_ui = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(field));
     field_ui
@@ -189,6 +201,57 @@ pub(crate) fn entry(
     }
     ui.memory_mut(|m| m.data.insert_temp(slot, keep.then_some(e)));
     picked
+}
+
+/// Test harness: drives egui a frame at a time (640 × 480, 0.05 s a frame, so two clicks land inside
+/// egui's double-click window) and builds the pointer and key events the tests send.
+#[cfg(test)]
+pub(crate) mod harness {
+    use nih_plug_egui::egui::{self, CentralPanel, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+
+    pub(crate) struct Screen {
+        pub(crate) ctx: egui::Context,
+        time: f64,
+    }
+
+    impl Screen {
+        pub(crate) fn new() -> Self {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::skin::fonts());
+            Self { ctx, time: 0.0 }
+        }
+
+        /// One frame with `events`; `draw` draws into the frame's root `Ui` and returns what it sent.
+        pub(crate) fn frame<T: Default>(&mut self, events: Vec<Event>, modifiers: Modifiers, mut draw: impl FnMut(&mut egui::Ui) -> T) -> T {
+            let raw = RawInput {
+                time: Some(self.time),
+                modifiers,
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0))),
+                ..RawInput::default()
+            };
+            self.time += 0.05;
+            let mut sent = T::default();
+            let _ = self.ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| sent = draw(ui));
+            });
+            sent
+        }
+    }
+
+    /// Press and release at `pos` with `modifiers` held.
+    pub(crate) fn click(pos: Pos2, modifiers: Modifiers) -> Vec<Event> {
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+        vec![Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    pub(crate) fn text(s: &str) -> Event {
+        Event::Text(s.to_owned())
+    }
+
+    pub(crate) fn enter() -> Event {
+        Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+    }
 }
 
 #[cfg(test)]
