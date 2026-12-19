@@ -916,6 +916,16 @@ impl<'a> InlineEmitter<'a> {
     /// the hot path).
     fn emit_slow_tail(&mut self, b: &mut FunctionBuilder, _ctx: Value, slow: Block, step_pc: u32) {
         let cur = b.current_block().expect("hot block active");
+        // Cranelift forbids leaving a block that has instructions but no terminator. If the hot
+        // block already holds code, end it with a jump to a fresh block and resume there. The jump
+        // targets the block laid out next, so it is dropped and the hot path gains no instruction.
+        let resume = if b.func.layout.first_inst(cur).is_some() {
+            let next = b.create_block();
+            b.ins().jump(next, &[]);
+            next
+        } else {
+            cur
+        };
         b.switch_to_block(slow);
         let pc_val = b.ins().iconst(types::I32, i64::from(step_pc));
         if self.meta == MetaState::Unchanged && self.pending_cycles == 0 && self.pending_steps == 0 {
@@ -926,7 +936,7 @@ impl<'a> InlineEmitter<'a> {
             let s = self.state_args(b);
             b.ins().jump(bail, &[s[0], s[1], s[2], s[3], s[4], s[5], pc_val.into()]);
         }
-        b.switch_to_block(cur);
+        b.switch_to_block(resume);
     }
 
     /// Emit all lazily created shared cold exit blocks at the end of the function.
