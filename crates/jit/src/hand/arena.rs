@@ -1,7 +1,8 @@
 //! Executable-memory arena for the hand-written backend.
 //!
 //! Write protection differs per OS. arm64 macOS uses one `MAP_JIT` mapping whose write access is
-//! toggled per thread (write xor execute, per thread). `x86_64` macOS uses a plain RWX `MAP_JIT` mapping. Linux and
+//! toggled per thread (write xor execute, per thread). `x86_64` macOS uses a plain RWX `MAP_JIT`
+//! mapping, and keeps the chunks of dropped arenas mapped for reuse (see `os::POOL`). Linux and
 //! Windows map the same pages twice, a writable view and an executable view. In every case
 //! publishing a block never changes the protection of memory other threads are running. One
 //! thread owns the arena at a time; every thread can run what it published.
@@ -109,7 +110,23 @@ mod os {
         unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
     }
 
+    /// x86-64 only: chunks an arena gave back, as `(address, length)`, kept mapped and handed out
+    /// again instead of being unmapped. Under Rosetta, new code mapped at an address whose old
+    /// mapping was unmapped can keep running the old code's translation; writing new code over a
+    /// mapping that stays mapped is a change Rosetta detects. The pool never shrinks: it holds at
+    /// most as many chunks as were alive at once.
+    #[cfg(target_arch = "x86_64")]
+    static POOL: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
     pub(super) fn map(len: usize) -> Result<Chunk, String> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut pool = POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(i) = pool.iter().position(|&(_, l)| l == len) {
+                let (p, _) = pool.swap_remove(i);
+                return Ok(Chunk { rw: p as *mut u8, rx: p as *mut u8, len });
+            }
+        }
         // SAFETY: an anonymous private mapping with a null hint; the result is checked.
         let p = unsafe {
             libc::mmap(
@@ -127,6 +144,13 @@ mod os {
         Ok(Chunk { rw: p.cast(), rx: p.cast(), len })
     }
 
+    #[cfg(target_arch = "x86_64")]
+    pub(super) unsafe fn unmap(c: &Chunk) {
+        // The caller guarantees nothing runs code from `c` any more; it stays mapped for reuse.
+        POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((c.rx as usize, c.len));
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
     pub(super) unsafe fn unmap(c: &Chunk) {
         // SAFETY: the caller guarantees `c` is a live mapping from `map`.
         unsafe { libc::munmap(c.rx.cast(), c.len) };
@@ -388,6 +412,35 @@ mod tests {
         }
         assert_eq!(last, N - 1);
         drop(worker.join().unwrap());
+    }
+
+    /// Arenas made and dropped one after the other on a worker thread, as flushes do (on x86-64
+    /// macOS the chunks come back from the pool at the same addresses): each round's code runs as
+    /// published on this thread, never as an earlier round's code at the same address.
+    #[test]
+    fn a_new_arena_runs_its_own_code_where_a_dropped_one_was() {
+        const ROUNDS: u16 = 300;
+        let (tx, rx) = mpsc::channel::<(u16, Vec<usize>)>();
+        let (ack_tx, ack_rx) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            for r in 0..ROUNDS {
+                let mut a = Arena::new().unwrap();
+                let ps = (0..8).map(|i| a.publish(&ret_imm(r * 8 + i), 16).unwrap()).collect();
+                tx.send((r, ps)).unwrap();
+                // Drop the arena only after the runner is done with its code.
+                ack_rx.recv().unwrap();
+            }
+        });
+        for (r, ps) in rx {
+            for (i, &p) in ps.iter().enumerate() {
+                // Many times: hot code is where a stale translation would be kept.
+                for _ in 0..100 {
+                    assert_eq!(call(p), u32::from(r * 8) + i as u32, "round {r} block {i}");
+                }
+            }
+            ack_tx.send(()).unwrap();
+        }
+        worker.join().unwrap();
     }
 
     #[test]
