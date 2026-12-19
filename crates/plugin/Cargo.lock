@@ -4213,6 +4213,7 @@ dependencies = [
  "png",
  "rfd",
  "rubato",
+ "rustfft",
  "serde_json",
  "vxt-engine",
  "windows-sys 0.61.2",

@@ -43,6 +43,8 @@ rubato = "5.1"
 audioadapter-buffers = "5.2"
 # The version epaint already uses; rasterises the chassis labels (src/skin/chassis.rs).
 ab_glyph = "0.2.32"
+# The HD ANALYZER page spectrum (src/analyzer).
+rustfft = "6"
 # Reads the JSON chunk of the 3D background's GLB model (src/native_ui/bg3d.rs).
 serde_json = "1"
 

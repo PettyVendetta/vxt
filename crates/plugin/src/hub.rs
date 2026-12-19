@@ -35,6 +35,7 @@ use vxt_engine::{
     PanelInput, RestoreReport, StateRequester, Stats, Status, SynthCatalog, SynthState,
 };
 
+use crate::analyzer::tap::Tap;
 use crate::config;
 use crate::state::Change;
 use crate::helpers::Helpers;
@@ -251,6 +252,8 @@ pub struct Hub {
     /// The saved state: the newest delta, the one waiting for the next start, the refresher's
     /// bookkeeping. See `state`.
     pub(crate) saved: SavedState,
+    /// The output copy for the HD ANALYZER page, written only while the editor holds a lease.
+    pub(crate) analyzer: Tap,
     /// The work copy: the sample store, the saved text, the pin, the rebuild and the read-back.
     /// See `work_copy`.
     pub(crate) work: WorkCopyState,
@@ -327,6 +330,7 @@ impl Hub {
             host_pull: AtomicUsize::new(0),
             all_notes_off: AtomicBool::new(false),
             analog_sent: std::array::from_fn(|_| AtomicU32::new(0)),
+            analyzer: Tap::new(),
             saved: {
                 // Start the saved state's clock here, not on the audio thread's first MIDI message.
                 crate::state::epoch();
