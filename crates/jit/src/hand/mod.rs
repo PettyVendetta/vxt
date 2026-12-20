@@ -244,7 +244,8 @@ pub(crate) struct HandCode {
 pub(crate) struct HandState {
     /// The published stubs (in `stub_arena`).
     pub stubs: Stubs,
-    /// Holds the stubs. Never flushed: the stubs live as long as the `Jit`.
+    /// Holds the stubs, in one page (see `Arena::for_stubs`). Never flushed: the stubs live as long
+    /// as the `Jit`.
     #[allow(dead_code, reason = "never read: it keeps the stubs' memory mapped")]
     pub stub_arena: Arena,
     /// Fragments compiled on the emulation thread. Replaced on flush, after every entry that points
@@ -259,7 +260,7 @@ impl HandState {
         if SETUP_FAILS.get() {
             return Err("the hand-written backend's setup failed (test switch)".to_owned());
         }
-        let mut stub_arena = Arena::new()?;
+        let mut stub_arena = Arena::for_stubs()?;
         let stubs = Stubs::new(&mut stub_arena)?;
         Ok(HandState { stubs, stub_arena, arena: Arena::new()? })
     }

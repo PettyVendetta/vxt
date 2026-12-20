@@ -8,7 +8,6 @@
 //! thread owns the arena at a time; every thread can run what it published. On any other OS
 //! nothing can be mapped: [`Arena::publish`] fails, so the backend cannot be set up there.
 
-
 /// Size of a normal chunk. A block larger than this gets its own chunk.
 pub(crate) const CHUNK: usize = 4 << 20;
 
@@ -27,6 +26,8 @@ pub(crate) struct Arena {
     /// Bytes already used in the current chunk.
     used: usize,
     page: usize,
+    /// Size of the chunks blocks are bump-allocated from: [`CHUNK`], or one page for the stubs.
+    chunk: usize,
 }
 
 // SAFETY: the raw pointers refer to mappings owned by this value; moving it to another thread moves
@@ -36,7 +37,22 @@ unsafe impl Send for Arena {}
 impl Arena {
     #[allow(clippy::unnecessary_wraps)] // chunks are mapped lazily; kept fallible for the callers' sake
     pub(crate) fn new() -> Result<Arena, String> {
-        Ok(Arena { chunks: Vec::new(), current: None, used: 0, page: os::page_size() })
+        Ok(Arena::with_chunk(CHUNK))
+    }
+
+    /// An arena for the entry stub, which is a few hundred bytes: its chunk is one page, so the
+    /// stub does not take a whole [`CHUNK`] (on Windows a section is charged to the commit limit at
+    /// its full size). On `x86_64` macOS the chunk stays a [`CHUNK`], so that under Rosetta it goes
+    /// to the pool when the `Jit` is dropped (see `os::Pool`); there the memory is committed only
+    /// as it is written.
+    #[allow(clippy::unnecessary_wraps)] // as `new`
+    pub(crate) fn for_stubs() -> Result<Arena, String> {
+        let chunk = if cfg!(all(target_os = "macos", target_arch = "x86_64")) { CHUNK } else { os::page_size() };
+        Ok(Arena::with_chunk(chunk))
+    }
+
+    fn with_chunk(chunk: usize) -> Arena {
+        Arena { chunks: Vec::new(), current: None, used: 0, page: os::page_size(), chunk }
     }
 
     /// Copy `bytes` into executable memory aligned to `align` (a power of two, at most the page
@@ -48,7 +64,7 @@ impl Arena {
             return Err(format!("bad block alignment {align}"));
         }
         let len = bytes.len().max(1);
-        if len > CHUNK - align {
+        if len > self.chunk - align {
             // Its own chunk; the shared chunk keeps serving small blocks.
             let size = (len + self.page - 1) & !(self.page - 1);
             let chunk = os::map(size)?;
@@ -63,7 +79,7 @@ impl Arena {
         let (c, off) = if let Some(f) = fit {
             f
         } else {
-            let chunk = os::map(CHUNK)?;
+            let chunk = os::map(self.chunk)?;
             self.chunks.push(chunk);
             self.current = Some(self.chunks.len() - 1);
             (self.chunks.len() - 1, 0)
@@ -565,6 +581,25 @@ mod tests {
         // Leave nothing mapped behind: the test's pool is dropped here.
         // SAFETY: the pooled chunk is live and runs nothing.
         unsafe { libc::munmap(at as *mut libc::c_void, CHUNK) };
+    }
+
+    /// The stub arena maps one page (a whole chunk on `x86_64` macOS, for the Rosetta pool), and a
+    /// block larger than that still gets a chunk of its own.
+    #[test]
+    fn the_stub_arena_maps_one_page() {
+        let page = os::page_size();
+        let expected = if cfg!(all(target_os = "macos", target_arch = "x86_64")) { CHUNK } else { page };
+        let mut a = Arena::for_stubs().unwrap();
+        let p = a.publish(&ret_imm(5), 16).unwrap();
+        assert_eq!(call(p), 5);
+        assert_eq!(a.chunks.iter().map(|c| c.len).collect::<Vec<_>>(), [expected]);
+        let tail = ret_imm(6);
+        let mut block = NOP.repeat((expected + 64) / NOP.len());
+        block.extend_from_slice(&tail);
+        let q = a.publish(&block, 16).unwrap();
+        assert_eq!(call(q), 6);
+        assert_eq!(a.chunks.len(), 2);
+        assert!(a.chunks[1].len >= block.len() && a.chunks[1].len % page == 0);
     }
 
     #[test]
