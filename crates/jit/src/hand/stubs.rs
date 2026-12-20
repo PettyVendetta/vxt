@@ -41,7 +41,7 @@ mod tests {
 
     use super::Stubs;
     use crate::hand::arena::Arena;
-    use crate::hand::emit::{Alu, Cond, Emit, HostEmitter, Un, V, V64};
+    use crate::hand::emit::{Alu, Cond, Emit, HostEmitter, Saves, Un, V, V64};
     use crate::hand::regmap::Gr;
     use crate::runtime::{self, BlockCtx, BlockFn, Link, STOP_BYTES};
     use crate::tests::{TestBus, TestHost, start_state};
@@ -254,9 +254,9 @@ mod tests {
         let (mut cpu, bus) = start_state(&[(0x0001_0000, program)], &|cpu, _| cpu.r[1] = 0x0100_0000);
         let mut host = AlignHost { bus, synced: 0, misaligned: 0 };
         let code = Rig::build(0, |e| {
-            e.call_helper(0x0001_0000);
+            e.call_helper(0x0001_0000, Saves::ALL);
             e.mov(V::S(3), V::Imm(0x5A5A_1234));
-            e.call_helper(0x0001_0002);
+            e.call_helper(0x0001_0002, Saves::ALL);
             // On x86-64 S(3) is a frame slot, which a helper call leaves alone.
             if cfg!(target_arch = "x86_64") {
                 e.mov(V::G(Gr::R(9)), V::S(3));
@@ -306,7 +306,7 @@ mod tests {
         let mut rig = Rig::new();
         let code = Rig::build(0, |e| {
             for i in 0..steps {
-                e.call_helper(0x0001_0000 + 2 * i);
+                e.call_helper(0x0001_0000 + 2 * i, Saves::ALL);
             }
             e.leave();
         });

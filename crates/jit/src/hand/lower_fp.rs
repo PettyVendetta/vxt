@@ -86,7 +86,7 @@ fn set_word(e: &mut impl Emit, mode: Mode, bank: usize, i: u8, src: V) {
 }
 
 /// `cpu.fpscr = S(0)` (already masked with `fpscr::VALID`), the pinned FR registers stored to the
-/// old bank before and loaded from the new one after.
+/// old bank (the key's) before and loaded from the new one (read from `cpu.fpscr`) after.
 fn set_fpscr(e: &mut impl Emit) {
     e.spill_fr();
     e.store_cpu(FPSCR, V::S(0));
@@ -144,10 +144,13 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
             set_fpscr(e);
         }
         Op::StsFpscr => lower::load_cpu(e, rn, FPSCR),
+        // The banks are the key's and the other one: both rows are known at compile time.
         Op::Frchg => {
             e.load_cpu(V::S(0), FPSCR);
             e.alu(Alu::Xor, V::S(0), V::S(0), V::Imm(fpscr::FR));
-            set_fpscr(e);
+            e.spill_fr();
+            e.store_cpu(FPSCR, V::S(0));
+            e.reload_fr_bank(mode.bank as u8 ^ 1);
         }
         Op::Fschg => {
             e.load_cpu(V::S(0), FPSCR);

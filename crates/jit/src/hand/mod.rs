@@ -31,6 +31,14 @@ pub(crate) use stubs::Stubs;
 
 use crate::inline::Mode;
 
+#[cfg(test)]
+thread_local! {
+    /// Test switch: compile without the RAM-check tracking (every access checks its address alone).
+    pub(crate) static NO_HOIST: Cell<bool> = const { Cell::new(false) };
+    /// Test switch: helper calls save and reload every pinned register, whatever the footprint.
+    pub(crate) static NO_NARROW: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Whether the hand-written backend emits `op` inline in `mode`: the branches (BT, BF, BT/S, BF/S,
 /// BRA, BSR, BRAF, BSRF, JMP, JSR, RTS), the integer instructions without a memory access that
 /// `inline::plan` runs inline (STC SR only in privileged mode, where it does not raise), its

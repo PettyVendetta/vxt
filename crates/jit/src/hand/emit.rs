@@ -205,6 +205,54 @@ pub(crate) const CTX_CHAINS: i32 = offset_of!(BlockCtx, chains) as i32;
 pub(crate) const CTX_WRITE_MAP: i32 = offset_of!(BlockCtx, write_map) as i32;
 pub(crate) const CTX_CODE_BITS: i32 = offset_of!(BlockCtx, code_bits) as i32;
 
+/// Every guest integer register as a [`Saves`] mask (bit `i` is `Gr::ALL[i]`).
+pub(crate) const ALL_GR: u32 = (1 << Gr::ALL.len()) - 1;
+/// T in a [`Saves`] mask.
+pub(crate) const T_BIT: u32 = 1 << 16;
+const _: () = assert!(matches!(Gr::ALL[16], Gr::T));
+
+/// What a helper call stores before it and reloads after it (see [`Emit::call_helper`]), from the
+/// step's footprint (`footprint.rs`). Bit `i` of a mask is `Gr::ALL[i]`, the same bit as
+/// `regcache::Reg` for R0–R15, T, PR and FPUL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Saves {
+    /// The registers the step may read or write: stored to `Cpu` before the call (T merged into
+    /// `sr`).
+    pub(crate) stored: u32,
+    /// The registers the step may write: reloaded from `Cpu` after the call (T from `sr`).
+    pub(crate) reloaded: u32,
+    /// The visible FR bank at the step (the block key's), whose row of `Cpu::fr` the FR registers
+    /// go to; `None` for the row `cpu.fpscr` selects at run time.
+    pub(crate) bank: Option<u8>,
+    /// The step may change `FPSCR.FR`: the FR registers come back from the row `cpu.fpscr` selects
+    /// after the call, not from `bank`'s.
+    pub(crate) bank_changes: bool,
+}
+
+impl Saves {
+    /// Everything, with the FR rows `cpu.fpscr` selects: the step may do anything.
+    pub(crate) const ALL: Saves = Saves { stored: ALL_GR, reloaded: ALL_GR, bank: None, bank_changes: true };
+}
+
+/// A RAM range check of a base register ([`Emit::check_range`]), as `inline::check_ram_range`
+/// makes it: the guest addresses `base + min_off ..= base + min_off + span` lie in one RAM chunk
+/// (16 MiB for loads, the 1 MiB write chunk when `write`) and `base + min_off` is `align`-aligned;
+/// with `write`, the pages of `base + w_lo` and (when `two_pages`) `base + w_hi` hold no compiled
+/// code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Range {
+    pub(crate) min_off: i32,
+    pub(crate) span: u32,
+    pub(crate) align: u8,
+    pub(crate) write: bool,
+    pub(crate) w_lo: i32,
+    pub(crate) w_hi: i32,
+    pub(crate) two_pages: bool,
+}
+
+/// Frame slots for the origins of [`Emit::check_range`]: one per guest register is always enough.
+pub(crate) const HOIST_SLOTS: u8 = 16;
+
 /// Code generation for one fragment. Fragments run between the entry stub's call and their `leave`;
 /// see `regmap` for where every register lives and `stubs` for the calling convention.
 pub(crate) trait Emit {
@@ -230,6 +278,28 @@ pub(crate) trait Emit {
     fn mul_wide(&mut self, signed: bool, a: V, b: V);
     /// `dst = (a c b) as u32`.
     fn set_cond(&mut self, c: Cond, dst: V, a: V, b: V);
+    /// `dst = ((a & b) == 0) as u32` (TST). `dst` is a guest register that is neither `a` nor `b`;
+    /// may use `S(0)`.
+    fn set_test(&mut self, dst: V, a: V, b: V) {
+        set_test_generic(self, dst, a, b);
+    }
+    /// SHAD (`arith`) or SHLD: `n` shifted left by `m & 31` when `m >= 0`, else right (arithmetic
+    /// for SHAD) by `32 - (m & 31)` (a count of 32 gives all sign bits, or zero). `n` and `m` are
+    /// guest registers, possibly the same; may use `S(0)` and `S(1)`.
+    fn shift_dynamic(&mut self, arith: bool, n: V, m: V) {
+        let (done, negative) = (self.label(), self.label());
+        let right = if arith { Alu::Sar } else { Alu::Shr };
+        self.mov(V::S(1), m);
+        self.branch(Cond::Slt, V::S(1), V::Imm(0), negative);
+        self.alu(Alu::Shl, n, n, V::S(1));
+        self.jump(done);
+        self.bind(negative);
+        // The count is 32 - (m & 31): one, then (m & 31) ^ 31.
+        self.alu(Alu::Xor, V::S(1), V::S(1), V::Imm(31));
+        self.alu(right, n, n, V::Imm(1));
+        self.alu(right, n, n, V::S(1));
+        self.bind(done);
+    }
     /// Whether `v` lives in memory (a guest register with a `Cpu` home, or x86-64's `S(3)` slot).
     /// The lowering moves one of two memory operands into a scratch register first, which the
     /// emitter could only do by saving one around the operation.
@@ -280,12 +350,16 @@ pub(crate) trait Emit {
     /// `0x8000_0000` below it), with a NaN giving `0x8000_0000`. May change `S(0)`, `S(1)` and the
     /// FP scratch registers.
     fn ftrc(&mut self, n: u8);
-    /// Store the pinned FR registers to the row of `Cpu::fr` that `cpu.fpscr` selects now (before
-    /// an FPSCR write that may select the other bank). Uses `S(1)`.
+    /// Store the pinned FR registers to the row of `Cpu::fr` of the bank of [`Emit::set_fr_bank`]
+    /// (the one `cpu.fpscr` selects: before an FPSCR write that may select the other bank). Uses
+    /// `S(1)`.
     fn spill_fr(&mut self);
     /// Load the pinned FR registers from the row of `Cpu::fr` that `cpu.fpscr` selects now (after an
     /// FPSCR write). Uses `S(1)`.
     fn reload_fr(&mut self);
+    /// Load the pinned FR registers from the row of `Cpu::fr` of `bank` (after FRCHG, which selects
+    /// the bank other than the block key's). Uses `S(1)`.
+    fn reload_fr_bank(&mut self, bank: u8);
     /// Add `n` to the run's cycle counter.
     fn add_cycles(&mut self, n: u32);
     /// Add `n` to the run's step counter.
@@ -311,14 +385,17 @@ pub(crate) trait Emit {
     fn steps(&self) -> V64 {
         V64::Steps
     }
-    /// Run the step at `pc` on the interpreter: store every pinned guest register (T into `sr`, the
-    /// FR registers into the bank `cpu.fpscr` selects) and the run counters into `ctx.cycles` /
-    /// `ctx.steps`, call `ctx.helper(ctx, pc)`, then reload all of them (FR from the bank
-    /// `cpu.fpscr` selects after the step). The packed result `(cycles << 1) | exit` is left in
-    /// `S(0)`; portable code must treat the other scratch registers as clobbered (x86-64's `S(3)`
-    /// frame slot happens to survive).
-    fn call_helper(&mut self, pc: u32);
-    /// As [`Emit::call_helper`], for the step at the PC in `cpu.pc`.
+    /// Run the step at `pc` on the interpreter: store the pinned guest registers of `saves.stored`
+    /// (T into `sr`), every pinned FR register (into the row of `saves.bank`) and the run counters
+    /// into `ctx.cycles` / `ctx.steps`, call `ctx.helper(ctx, pc)`, then reload the counters, the
+    /// registers of `saves.reloaded` and the FR registers (from the row `cpu.fpscr` selects when
+    /// `saves.bank_changes`). Every other pinned register whose host register the call may clobber
+    /// is kept: stored to its home in `Cpu` and reloaded (T, which `sr` holds only when the masks
+    /// name it, in a frame slot). The packed result `(cycles << 1) | exit` is left in `S(0)`;
+    /// portable code must treat the other scratch registers as clobbered (x86-64's `S(3)` frame
+    /// slot happens to survive).
+    fn call_helper(&mut self, pc: u32, saves: Saves);
+    /// As [`Emit::call_helper`] with [`Saves::ALL`], for the step at the PC in `cpu.pc`.
     fn call_helper_at_cpu_pc(&mut self);
     /// The RAM check of a guest access of `width` bytes (1, 2, 4 or 8) at the 32-bit address `addr`
     /// (any operand), as `inline.rs` does it: a load takes `ptr = ram_map[addr >> 24] + addr` and
@@ -328,6 +405,22 @@ pub(crate) trait Emit {
     /// RAM (outside RAM, misaligned, or a store to a page with compiled code) it jumps to `miss`;
     /// otherwise the host pointer is in `S(2)`. Uses `S(0)` to `S(2)`; nothing else changes.
     fn access(&mut self, width: u8, write: bool, addr: V, miss: Label);
+    /// The RAM check of an access of `width` bytes at the constant guest address `addr` (aligned to
+    /// `width`), as `inline.rs` resolves `AddrKind::Const`: `ptr = ram_map[addr >> 24] + addr`, a
+    /// miss when the entry is invalid (not tested when `known`: an earlier check of the chunk in
+    /// the same straight-line code passed), and for a store, a miss when the page holds compiled
+    /// code. The host pointer is left in `S(2)`. Uses `S(0)` to `S(2)`.
+    fn access_const(&mut self, width: u8, write: bool, addr: u32, known: bool, miss: Label);
+    /// The check of a whole range of accesses off the guest register `base` (see [`Range`] and
+    /// `inline::check_ram_range`): when it holds, the host address of `base`'s current value (the
+    /// range's origin) is left in `S(2)` and in frame slot `slot` (`0..HOIST_SLOTS`); otherwise it
+    /// jumps to `miss`. Uses `S(0)` to `S(2)`; `S(3)` too on arm64.
+    fn check_range(&mut self, base: V, range: Range, slot: u8, miss: Label);
+    /// `S(2) = slot + off` (64-bit): the host address `off` bytes from the origin in frame slot
+    /// `slot`.
+    fn slot_ptr(&mut self, slot: u8, off: i32);
+    /// `S(2) += off` (64-bit, signed).
+    fn ptr_add(&mut self, off: i32);
     /// `dst` = the `width`-byte value (1, 2 or 4) at the host pointer in `S(2)`, sign-extended when
     /// `signed`, else zero-extended. `dst` is not `S(2)`; may use `S(0)`.
     fn load_ptr(&mut self, width: u8, signed: bool, dst: V);
@@ -357,6 +450,12 @@ pub(crate) trait Emit {
     fn finish(self) -> Result<Vec<u8>, String>
     where
         Self: Sized;
+}
+
+/// [`Emit::set_test`] as an AND into `S(0)` and a compare.
+pub(crate) fn set_test_generic<E: Emit + ?Sized>(e: &mut E, dst: V, a: V, b: V) {
+    e.alu(Alu::And, V::S(0), a, b);
+    e.set_cond(Cond::Eq, dst, V::S(0), V::Imm(0));
 }
 
 /// The emitter of the host architecture.

@@ -13,10 +13,26 @@
 //! **Run state.** The run counters live in host registers. The CPU's `pc`, `cur_pc`, `in_slot` and
 //! the context's `last_pc` live in memory, but inline steps defer them, as `inline::MetaState` does:
 //! [`St`] holds the cycles and steps not yet added to the counters and, after an inline step, the
-//! values of the four fields at compile time ([`Meta::Known`]). A unit head, a native loop's head and
-//! every helper call see them materialized (memory exact); an exit stores them; a chain stores
-//! `pc` and `last_pc` but leaves `cur_pc` and `in_slot` to the successor's first step (which always
-//! sets both), and the path that does not chain stores them.
+//! values of the four fields at compile time ([`Meta::Known`]). A unit head, the first entry of a
+//! native loop's head and every helper call see them materialized (memory exact); an exit stores
+//! them; a region edge stores them only when it is taken; a chain stores `pc` and `last_pc` but
+//! leaves `cur_pc` and `in_slot` to the successor's first step (which always sets both), and the
+//! path that does not chain stores them. A native loop's later passes run a copy of the loop that
+//! starts from the fields the back edge leaves (known at compile time), so a pass stores none of
+//! them, as Cranelift keeps them in variables.
+//!
+//! **Memory checks.** The RAM checks follow `inline::InlineEmitter::resolve_access` rule for rule,
+//! with the same tracking of constant registers and validated base registers
+//! (`inline::AddrTrack`): a constant address checks its chunk once per straight-line stretch, a
+//! base register with more accesses ahead in the unit checks the whole range of them once and keeps
+//! the range's host origin in a frame slot, and the other accesses check alone. The literal-pool
+//! constants and the other constants the tracking knows feed it, and the delayed register branches
+//! whose target is known. The tracking starts over at unit and loop heads, after helper steps and
+//! on the not-taken side of a conditional unit end, as Cranelift's does.
+//!
+//! **Helper calls** store and reload the pinned registers the step's footprint (`footprint.rs`)
+//! reads or writes, the ones the call would clobber, and the FR registers in the row of the key's
+//! bank (see `Emit::call_helper`).
 //!
 //! **Budgets.** Region edges, native loop passes and chains enter only while `cycles + margin <
 //! cycle_limit` and `steps + their steps <= step_limit` (`codegen::entry_margin`); native loops and
@@ -32,15 +48,16 @@ use sh4::decode::{Op, decode, n};
 
 use super::HandCode;
 use super::emit::{
-    Alu, CTX_CHAINS, CTX_CYCLE_LIMIT, CTX_LAST_PC, CTX_LINK_HITS, CTX_LINKS, CTX_STEP_LIMIT, CTX_STOPS, Cond, Emit,
-    HostEmitter, Label, V, V64,
+    ALL_GR, Alu, CTX_CHAINS, CTX_CYCLE_LIMIT, CTX_LAST_PC, CTX_LINK_HITS, CTX_LINKS, CTX_STEP_LIMIT, CTX_STOPS, Cond,
+    Emit, HOIST_SLOTS, HostEmitter, Label, Range, Saves, V, V64,
 };
 use super::lower::{self, Target, hand_plan};
 use super::lower_mem;
 use super::regmap::Gr;
 use crate::codegen::{SITE_EDGE, SITE_EXIT, SITE_UNIT, entry_margin, may_chain_after, step_cycles, unit_loop_head};
 use crate::discover::StepInfo;
-use crate::inline::{Mode, Plan, branch_target};
+use crate::footprint::Footprint;
+use crate::inline::{AddrForm, AddrTrack, Mode, Plan, ValidatedBase, access_form, branch_target, scan_base_uses};
 use crate::region::Region;
 use crate::runtime::{Link, STOP_BITS};
 use crate::{DIRECT_SLOTS, Key};
@@ -137,6 +154,22 @@ struct Gen<'a> {
     /// Runs the step at `cpu.pc` on the helper and leaves the run: the shared end of every
     /// [`Cold::Helper`].
     slow_tail: Label,
+    /// What the code knows of the guest registers' values here, for the memory checks: constants,
+    /// and validated base registers with their origin's frame slot.
+    addr: AddrTrack<u8>,
+    /// The RAM chunks (`addr >> 24`) a constant-address check validated here.
+    known_chunks: Vec<u8>,
+    /// The head of each unit's native loop, entered with the state settled.
+    loop_heads: Vec<Option<Label>>,
+    /// The steady copies of the native loops: unit, the state the back edge leaves, label.
+    steady: Vec<(usize, Meta, Label)>,
+    /// The copies to emit.
+    pending: Vec<(usize, Meta, Label)>,
+    /// The counter sites each unit makes from its loop head on, in order: a steady copy uses the same
+    /// sites as the loop it copies.
+    loop_sites: Vec<Vec<usize>>,
+    /// The unit whose loop sites are being recorded, or replayed (with the next index).
+    sites_of: Option<(usize, Option<usize>)>,
 }
 
 /// Generate the fragment of `region` (see the module docs). Unit 0's head is at offset 0.
@@ -181,6 +214,7 @@ fn generate(
     let heads = (0..region.units.len()).map(|_| e.label()).collect();
     let out = e.label();
     let slow_tail = e.label();
+    let n = region.units.len();
     let mut g = Gen {
         e,
         region,
@@ -189,14 +223,24 @@ fn generate(
         hot,
         margin,
         counters,
-        kinds: vec![SITE_UNIT; region.units.len()],
+        kinds: vec![SITE_UNIT; n],
         cold: Vec::new(),
         slow_tail,
+        addr: AddrTrack::new(),
+        known_chunks: Vec::new(),
+        loop_heads: vec![None; n],
+        steady: Vec::new(),
+        pending: Vec::new(),
+        loop_sites: vec![Vec::new(); n],
+        sites_of: None,
     };
-    let mut offsets = Vec::with_capacity(region.units.len());
-    for u in 0..region.units.len() {
+    let mut offsets = Vec::with_capacity(n);
+    for u in 0..n {
         offsets.push(g.e.offset());
         g.unit(u);
+    }
+    while let Some((u, meta, at)) = g.pending.pop() {
+        g.steady_copy(u, meta, at);
     }
     let mut helpers = false;
     for cold in std::mem::take(&mut g.cold) {
@@ -233,8 +277,34 @@ fn generate(
 impl Gen<'_> {
     /// A new counter site of `kind`; returns its index.
     fn site(&mut self, kind: u8) -> usize {
-        self.kinds.push(kind);
-        self.kinds.len() - 1
+        match self.sites_of {
+            Some((u, Some(next))) => {
+                self.sites_of = Some((u, Some(next + 1)));
+                if let Some(&site) = self.loop_sites[u].get(next)
+                    && self.kinds[site] == kind
+                {
+                    return site;
+                }
+                // Not the original's site (never expected): a site of its own counts correctly.
+                self.kinds.push(kind);
+                self.kinds.len() - 1
+            }
+            Some((u, None)) => {
+                self.kinds.push(kind);
+                self.loop_sites[u].push(self.kinds.len() - 1);
+                self.kinds.len() - 1
+            }
+            None => {
+                self.kinds.push(kind);
+                self.kinds.len() - 1
+            }
+        }
+    }
+
+    /// Forget what the memory checks know (unit and loop heads, helper steps).
+    fn forget(&mut self) {
+        self.addr.reset();
+        self.known_chunks.clear();
     }
 
     /// Add one to counter `site` when profiling. Uses `S(1)` and `S(2)`.
@@ -298,20 +368,83 @@ impl Gen<'_> {
         at
     }
 
-    /// Emit the non-branch instruction `op` (raw `raw` at `pc`) of unit `u` inline in `mode`, from
-    /// the state `st` before its step (which a memory miss runs on the helper from the step at
-    /// `step_pc`).
-    #[allow(clippy::too_many_arguments, reason = "the step's facts, one value each")]
-    fn inline_op(&mut self, u: usize, st: St, step_pc: u32, op: Op, raw: u16, pc: u32, mode: Mode) {
-        let pool = &self.region.units[u].pool;
-        if let Some(v) = lower_mem::pool_value(pool, op, pc, raw) {
+    /// Emit the step `step` (unit `u`'s `i`th, a plan of one instruction `op`) inline, from the state
+    /// `st` before it (which a memory miss runs on the helper).
+    fn inline_op(&mut self, u: usize, i: usize, st: St, step: StepInfo, op: Op) {
+        let region = self.region;
+        let unit = &region.units[u];
+        let (raw, pc, mode) = (step.raw, step.pc, Mode::of(unit.keys[i]));
+        if let Some(v) = lower_mem::pool_value(&unit.pool, op, pc, raw) {
             self.e.mov(V::G(Gr::R(n(raw) as u8)), V::Imm(v));
-        } else if lower_mem::is_mem(op) {
-            let miss = self.slow(st, step_pc);
-            lower_mem::emit(&mut self.e, op, raw, pc, mode, miss);
+            self.addr.set_const(n(raw), v);
+            return;
+        }
+        if lower_mem::is_mem(op) {
+            let miss = self.slow(st, pc);
+            self.mem_check(op, raw, pc, mode, miss, &unit.steps[i..], &unit.keys[i..]);
+            lower_mem::effect(&mut self.e, op, raw, mode);
         } else {
             lower::simple(&mut self.e, op, raw, pc, mode);
         }
+        self.addr.update(op, raw, pc, mode);
+    }
+
+    /// The RAM check of the memory instruction `op` (raw `raw` at `pc`, in `mode`): the host pointer
+    /// in `S(2)`, or a jump to `miss`. It resolves the access as `inline::InlineEmitter::
+    /// resolve_access` does: a constant address checks its chunk unless an earlier check here did; an
+    /// access off a base register whose validated range covers it takes the range's origin; one
+    /// with another access off the same register ahead (`tail`, the steps from this one on under
+    /// `keys`) checks the range of all of them and validates it; any other checks alone.
+    #[allow(clippy::too_many_arguments, reason = "the access and its context, one value each")]
+    fn mem_check(&mut self, op: Op, raw: u16, pc: u32, mode: Mode, miss: Label, tail: &[StepInfo], keys: &[Key]) {
+        let Some((form, write, width)) = access_form(op, pc, raw, mode, &self.addr.const_r) else {
+            unreachable!("{op:?} has no memory access");
+        };
+        if !hoisting() {
+            return lower_mem::check(&mut self.e, op, raw, pc, mode, miss);
+        }
+        match form {
+            AddrForm::Const(addr) if addr & (u32::from(width) - 1) != 0 => self.e.jump(miss),
+            AddrForm::Const(addr) => {
+                let chunk = (addr >> 24) as u8;
+                let known = self.known_chunks.contains(&chunk);
+                self.e.access_const(width, write, addr, known, miss);
+                if !known {
+                    self.known_chunks.push(chunk);
+                }
+            }
+            AddrForm::Affine { reg, disp } => {
+                if let Some((slot, off)) = self.addr.reuse(reg, disp, width, write) {
+                    return self.e.slot_ptr(slot, off);
+                }
+                let scan = scan_base_uses(reg, disp, width, write, self.addr.const_r, tail, keys);
+                if scan.count < 2 {
+                    return lower_mem::check(&mut self.e, op, raw, pc, mode, miss);
+                }
+                let slot = self.free_slot(reg);
+                let range = Range {
+                    min_off: scan.min_off,
+                    span: (scan.max_end - scan.min_off) as u32,
+                    align: scan.max_align,
+                    write: scan.has_write,
+                    w_lo: scan.min_w_off,
+                    w_hi: scan.max_w_end,
+                    two_pages: scan.has_write && i64::from(scan.max_w_end) - i64::from(scan.min_w_off) >= 4,
+                };
+                self.e.check_range(V::G(Gr::R(reg as u8)), range, slot, miss);
+                self.addr.validate(reg, ValidatedBase::of(slot, scan));
+                self.e.ptr_add(disp);
+            }
+            AddrForm::R0Plus(_) | AddrForm::Gbr(_) => lower_mem::check(&mut self.e, op, raw, pc, mode, miss),
+        }
+    }
+
+    /// A frame slot for a new origin of `reg`: one no other register's validated range holds. The
+    /// register's own may be reused, since its range is replaced.
+    fn free_slot(&self, reg: usize) -> u8 {
+        (0..HOIST_SLOTS)
+            .find(|&s| (0..16).all(|j| j == reg || self.addr.valid_base[j].is_none_or(|vb| vb.host_origin != s)))
+            .unwrap_or_else(|| unreachable!("sixteen registers hold at most fifteen other slots"))
     }
 
     /// A label that stores `st` and leaves the run.
@@ -344,27 +477,62 @@ impl Gen<'_> {
 
     /// Emit unit `u`: its steps, then its end (a native loop, region edges, or a chain or exit).
     fn unit(&mut self, u: usize) {
+        self.e.bind(self.heads[u]);
+        self.bump(u);
+        self.body(u, 0, St::SETTLED, false);
+        self.sites_of = None;
+    }
+
+    /// The steady copy of unit `u`'s native loop at `at`, entered from a back edge that leaves `meta`
+    /// (the counts settled): the steps from the loop head on, with the counter sites of the loop it
+    /// copies.
+    fn steady_copy(&mut self, u: usize, meta: Meta, at: Label) {
+        let j = unit_loop_head(&self.region.units[u]).unwrap_or_else(|| unreachable!("a loop has a head"));
+        self.e.bind(at);
+        if j == 0 {
+            self.bump(u);
+        }
+        self.sites_of = Some((u, Some(0)));
+        self.body(u, j, St { cycles: 0, steps: 0, meta }, true);
+        self.sites_of = None;
+    }
+
+    /// The label of the steady copy of unit `u`'s loop entered with `meta`, made on first use.
+    fn steady_label(&mut self, u: usize, meta: Meta) -> Label {
+        if let Some(&(_, _, l)) = self.steady.iter().find(|&&(v, m, _)| v == u && m == meta) {
+            return l;
+        }
+        let l = self.e.label();
+        self.steady.push((u, meta, l));
+        self.pending.push((u, meta, l));
+        l
+    }
+
+    /// Steps `from..` of unit `u` from the state `st`, then the unit's end. `copy`: a steady copy of
+    /// the native loop, which starts at the loop head.
+    fn body(&mut self, u: usize, from: usize, mut st: St, copy: bool) {
         let region = self.region;
         let unit = &region.units[u];
         let steps = &unit.steps;
         let len = steps.len();
-        self.e.bind(self.heads[u]);
-        self.bump(u);
-        let mut st = St::SETTLED;
         let cur = unit.end;
         let last = steps[len - 1];
         let loop_head = unit_loop_head(unit);
-        let mut loop_label = None;
-        for (i, &step) in steps.iter().enumerate() {
+        self.forget();
+        for (i, &step) in steps.iter().enumerate().skip(from) {
             if loop_head == Some(i) {
-                if i == 0 {
-                    loop_label = Some(self.heads[u]);
-                } else {
-                    self.materialize(&mut st);
-                    let l = self.e.label();
-                    self.e.bind(l);
-                    loop_label = Some(l);
+                if !copy {
+                    if i == 0 {
+                        self.loop_heads[u] = Some(self.heads[u]);
+                    } else {
+                        self.materialize(&mut st);
+                        let l = self.e.label();
+                        self.e.bind(l);
+                        self.loop_heads[u] = Some(l);
+                    }
+                    self.sites_of = Some((u, None));
                 }
+                self.forget();
             }
             if i > 0 && self.margin > 0 {
                 // Exact timing: the step runs only when it ends strictly before the cycle limit;
@@ -381,12 +549,12 @@ impl Gen<'_> {
                 && let Some(Plan::Branch { op: br @ (Op::Bt | Op::Bf | Op::BtS | Op::BfS), slot }) =
                     hand_plan(step, key)
             {
-                self.conditional_end(st, u, step, key, br, slot, loop_head, loop_label);
+                self.conditional_end(st, u, step, key, br, slot);
                 return;
             } else if i + 1 == len && !step.delayed && op == Op::LdcSr && Mode::of(key).md {
                 self.ldc_sr_fast(&mut st, step);
             } else {
-                self.step(&mut st, u, step, key);
+                self.step(&mut st, u, i);
             }
         }
         if !may_chain_after(last) || (decode(last.raw) == Op::LdcSr && !Mode::of(cur).md) {
@@ -394,7 +562,7 @@ impl Gen<'_> {
             self.e.leave();
             return;
         }
-        self.finish_unit_exit(st, u, loop_head, loop_label);
+        self.finish_unit_exit(st, u);
     }
 
     /// The exact-timing check before a step after a unit's first: leave with `st` when the step's
@@ -407,36 +575,52 @@ impl Gen<'_> {
         self.e.branch64(Cond::Uge, V64::S(0), V64::S(1), exit);
     }
 
-    /// One step of unit `u` that is neither a side exit nor a unit's conditional end.
-    fn step(&mut self, st: &mut St, u: usize, step: StepInfo, key: Key) {
+    /// Step `i` of unit `u`, which is neither a side exit nor the unit's conditional end.
+    fn step(&mut self, st: &mut St, u: usize, i: usize) {
+        let region = self.region;
+        let unit = &region.units[u];
+        let (step, key) = (unit.steps[i], unit.keys[i]);
+        let mode = Mode::of(key);
         match hand_plan(step, key) {
             Some(Plan::Simple(op)) => {
-                self.inline_op(u, *st, step.pc, op, step.raw, step.pc, Mode::of(key));
+                self.inline_op(u, i, *st, step, op);
                 *st = st.then(1, straight(step.pc));
             }
             Some(Plan::Branch { op, slot: Some(slot) }) if !matches!(op, Op::BtS | Op::BfS) => {
-                let miss = lower_mem::is_mem(slot).then(|| self.slow(*st, step.pc));
-                let next = match lower::delayed(&mut self.e, step, op, slot, Mode::of(key), miss) {
+                let slot_pc = step.pc.wrapping_add(2);
+                if lower_mem::is_mem(slot) {
+                    let miss = self.slow(*st, step.pc);
+                    self.mem_check(slot, step.slot, slot_pc, mode, miss, &[step], &[key]);
+                }
+                // A register target the tracking knows is a constant, as `inline.rs` takes it.
+                let rn = self.addr.const_r[n(step.raw)];
+                let known = match op {
+                    Op::Jmp | Op::Jsr => rn,
+                    Op::Braf | Op::Bsrf => rn.map(|v| step.pc.wrapping_add(4).wrapping_add(v)),
+                    _ => None,
+                };
+                let next = match lower::delayed(&mut self.e, step, op, slot, mode, known) {
                     Target::Const(pc) => Pc::Const(pc),
                     Target::InCpu => Pc::Mem,
                 };
-                let slot_pc = step.pc.wrapping_add(2);
+                self.addr.update(slot, step.slot, slot_pc, mode);
                 *st = st.then(2, Meta::Known { next, cur_pc: slot_pc, in_slot: true, last_pc: step.pc });
             }
             // A conditional branch reaches here only where `unit` does not split it, which it does
             // wherever one can be inline: the helper is always exact.
-            _ => self.helper_step(st, step.pc),
+            _ => self.helper_step(st, step, key),
         }
     }
 
-    /// Run the step at `pc` on the helper: memory exact before, the counters and every pinned
-    /// register reloaded after; the run leaves when the helper says so.
-    fn helper_step(&mut self, st: &mut St, pc: u32) {
+    /// Run `step` on the helper: memory exact before, the counters and the pinned registers the
+    /// call may change reloaded after; the run leaves when the helper says so.
+    fn helper_step(&mut self, st: &mut St, step: StepInfo, key: Key) {
         self.materialize(st);
-        self.e.call_helper(pc);
+        self.e.call_helper(step.pc, saves(step, key));
         self.e.alu(Alu::And, V::S(0), V::S(0), V::Imm(1));
         self.e.branch(Cond::Ne, V::S(0), V::Imm(0), self.out);
         *st = St::SETTLED;
+        self.forget();
     }
 
     /// Jump to `l` when the branch `op` (BT, BF, BT/S or BF/S) is not taken.
@@ -455,9 +639,9 @@ impl Gen<'_> {
         let mut taken =
             st.then(1, Meta::Known { next: Pc::Const(target), cur_pc: step.pc, in_slot: false, last_pc: step.pc });
         if let Some(t) = self.region.target(target, key) {
-            self.materialize(&mut taken);
+            self.settle_counts(&mut taken);
             let fail = self.e.label();
-            self.edge(t, None, fail);
+            self.edge(t, None, taken, fail);
             self.e.bind(fail);
         }
         self.leave_chain(taken, key);
@@ -467,18 +651,7 @@ impl Gen<'_> {
 
     /// A conditional branch (BT, BF, BT/S, BF/S) at the end of unit `u`: both sides have a PC known
     /// at compile time, and each goes on to the loop-back, region edge and chain tests of the end.
-    #[allow(clippy::too_many_arguments, reason = "the unit's end, one value each")]
-    fn conditional_end(
-        &mut self,
-        st: St,
-        u: usize,
-        step: StepInfo,
-        key: Key,
-        op: Op,
-        slot: Option<Op>,
-        loop_head: Option<usize>,
-        loop_label: Option<Label>,
-    ) {
+    fn conditional_end(&mut self, st: St, u: usize, step: StepInfo, key: Key, op: Op, slot: Option<Op>) {
         let not_taken = self.e.label();
         self.unless_taken(op, not_taken);
         let target = branch_target(step.pc, step.raw, false);
@@ -489,63 +662,63 @@ impl Gen<'_> {
             let mode = Mode::of(key);
             if lower_mem::is_mem(slot) {
                 let miss = self.slow(st, step.pc);
-                lower_mem::emit(&mut self.e, slot, step.slot, slot_pc, mode, miss);
+                self.mem_check(slot, step.slot, slot_pc, mode, miss, &[step], &[key]);
+                lower_mem::effect(&mut self.e, slot, step.slot, mode);
             } else {
                 lower::simple(&mut self.e, slot, step.slot, slot_pc, mode);
             }
+            self.addr.update(slot, step.slot, slot_pc, mode);
             st.then(2, Meta::Known { next: Pc::Const(target), cur_pc: slot_pc, in_slot: true, last_pc: step.pc })
         } else {
             st.then(1, Meta::Known { next: Pc::Const(target), cur_pc: step.pc, in_slot: false, last_pc: step.pc })
         };
-        self.finish_unit_exit(taken, u, loop_head, loop_label);
+        self.finish_unit_exit(taken, u);
         self.e.bind(not_taken);
-        self.finish_unit_exit(st.then(1, straight(step.pc)), u, loop_head, loop_label);
+        self.forget();
+        self.finish_unit_exit(st.then(1, straight(step.pc)), u);
     }
 
     /// The end of a path through unit `u`: the native loop back, the region edges, then the chain
     /// or the exit. Always ends in a jump.
-    fn finish_unit_exit(&mut self, mut st: St, u: usize, loop_head: Option<usize>, loop_label: Option<Label>) {
+    fn finish_unit_exit(&mut self, mut st: St, u: usize) {
         let region = self.region;
         let unit = &region.units[u];
         let cur = unit.end;
         let const_pc = st.const_pc();
-        if let (Some(j), Some(head)) = (loop_head, loop_label)
+        if let Some(j) = unit_loop_head(unit)
             && (const_pc.is_none() || const_pc == Some(unit.steps[j].pc))
         {
             let no_loop = self.e.label();
             let pass = (unit.steps.len() - j) as u32;
-            self.loop_back(st, unit.steps[j].pc, pass, head, no_loop);
+            self.loop_back(st, u, unit.steps[j].pc, pass, no_loop);
             self.e.bind(no_loop);
         }
         if let Some(pc) = const_pc {
             if let Some(t) = region.target(pc, cur) {
-                self.materialize(&mut st);
+                self.settle_counts(&mut st);
                 let fail = self.e.label();
-                self.edge(t, None, fail);
+                self.edge(t, None, st, fail);
                 self.e.bind(fail);
             }
         } else {
-            let mut materialized = false;
             for pc in region.end_candidates(u) {
                 let Some(t) = region.target(pc, cur) else {
                     continue;
                 };
-                if !materialized {
-                    self.materialize(&mut st);
-                    materialized = true;
-                }
+                self.settle_counts(&mut st);
                 let fail = self.e.label();
-                self.edge(t, Some(pc), fail);
+                self.edge(t, Some(pc), st, fail);
                 self.e.bind(fail);
             }
         }
         self.leave_chain(st, cur);
     }
 
-    /// The native loop test at the end of a unit: when the CPU's PC is `target` (the start of the
+    /// The native loop test at the end of unit `u`: when the CPU's PC is `target` (the start of the
     /// loop's head step), the pass of `pass` steps fits both budgets of the run and `target` is not
-    /// a stop, store the state and jump to `head`; otherwise jump to `no_loop` with `st` untouched.
-    fn loop_back(&mut self, st: St, target: u32, pass: u32, head: Label, no_loop: Label) {
+    /// a stop, add the counts and jump to the loop: its head when `st` has the fields in memory, else
+    /// the steady copy that starts from them; otherwise jump to `no_loop` with `st` untouched.
+    fn loop_back(&mut self, st: St, u: usize, target: u32, pass: u32, no_loop: Label) {
         if st.const_pc() != Some(target) {
             self.e.load_cpu(V::S(0), PC);
             self.e.branch(Cond::Ne, V::S(0), V::Imm(target), no_loop);
@@ -554,14 +727,19 @@ impl Gen<'_> {
         self.steps_fit(st.steps + pass, no_loop);
         self.stop_test(Some(target), no_loop);
         let mut taken = st;
-        self.materialize(&mut taken);
+        self.settle_counts(&mut taken);
+        let head = match taken.meta {
+            Meta::Mem => self.loop_heads[u].unwrap_or_else(|| unreachable!("the loop head is emitted first")),
+            meta @ Meta::Known { .. } => self.steady_label(u, meta),
+        };
         self.e.jump(head);
     }
 
-    /// The test of a region edge to unit `t` (with the state materialized): when `pc` is given the
-    /// CPU's PC must be it, and the unit must fit both budgets of the run. Taken, jump to the unit's
-    /// head; otherwise to `fail`. Region edges have no stop test.
-    fn edge(&mut self, t: usize, pc: Option<u32>, fail: Label) {
+    /// The test of a region edge to unit `t` from `st` (its counts settled): when `pc` is given the
+    /// CPU's PC (in memory) must be it, and the unit must fit both budgets of the run. Taken, store
+    /// the rest of `st` and jump to the unit's head; otherwise jump to `fail`, where `st` is as it
+    /// was. Region edges have no stop test.
+    fn edge(&mut self, t: usize, pc: Option<u32>, mut st: St, fail: Label) {
         let site = self.site(SITE_EDGE);
         if let Some(pc) = pc {
             self.e.load_cpu(V::S(0), PC);
@@ -571,6 +749,7 @@ impl Gen<'_> {
         let unit_steps = self.region.units[t].steps.len() as u32;
         self.steps_fit(unit_steps, fail);
         self.bump(site);
+        self.materialize(&mut st);
         self.e.jump(self.heads[t]);
     }
 
@@ -710,6 +889,32 @@ impl Gen<'_> {
         let unmasked = self.exit_to(*st);
         self.e.branch(Cond::Ult, V::S(0), V::S(1), unmasked);
     }
+}
+
+/// Whether the memory checks use the tracking (see the module docs); a test switch turns it off.
+fn hoisting() -> bool {
+    #[cfg(test)]
+    let on = !super::NO_HOIST.with(Cell::get);
+    #[cfg(not(test))]
+    let on = true;
+    on
+}
+
+/// What the helper call of `step` under `key` saves: the pinned registers its footprint
+/// (`footprint.rs`) reads or writes, the FR registers in the row of the key's bank, and those again
+/// from the row `cpu.fpscr` selects after a step that may change the bank (FRCHG, LDS and LDS.L to
+/// FPSCR, or any step that may raise). A test switch saves everything.
+fn saves(step: StepInfo, key: Key) -> Saves {
+    #[cfg(test)]
+    if super::NO_NARROW.with(Cell::get) {
+        return Saves::ALL;
+    }
+    let fp = Footprint::of_step(step, key);
+    let bank_op = |op: Op| matches!(op, Op::Frchg | Op::LdsFpscr | Op::LdsLFpscr);
+    let bank_changes =
+        fp == Footprint::FULL || bank_op(decode(step.raw)) || (step.delayed && bank_op(decode(step.slot)));
+    let gr = |m: u64| (m & u64::from(ALL_GR)) as u32;
+    Saves { stored: gr(fp.read | fp.write), reloaded: gr(fp.write), bank: Some(Mode::of(key).bank as u8), bank_changes }
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]

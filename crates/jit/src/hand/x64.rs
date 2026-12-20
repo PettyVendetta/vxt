@@ -23,7 +23,7 @@ use sh4::cpu::jit_layout as cpu_off;
 
 use super::emit::{
     Alu, CTX_CODE_BITS, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_RAM_MAP, CTX_STEPS, CTX_WRITE_MAP, Cond, Emit,
-    FBin, Label, Un, V, V64,
+    FBin, HOIST_SLOTS, Label, Range, Saves, T_BIT, Un, V, V64, set_test_generic,
 };
 use super::regmap::{CPU, CTX, CYCLES, FPSCR, FPSCR_FR_SHIFT, FR, Gr, Home, RAM_MAP, SCRATCH, SR, STEPS, fr_home, home};
 use crate::runtime::{RAM_MAP_CODE, RAM_MAP_INVALID};
@@ -92,9 +92,15 @@ const RSP: u8 = 4;
 /// Offset of the `S(3)` slot from rsp inside a fragment: the entry stub's frame, above the return
 /// address the stub's call pushed.
 pub(crate) const S3_SLOT: i32 = 8;
-/// Bytes the entry stub reserves below its saved registers (the `S(3)` slot and a spare one). With
-/// the six pushes and the call's return address it leaves rsp 16-byte aligned inside fragments.
-const FRAME: i32 = 16;
+/// Offset of the slot that keeps T across a helper call that does not merge it into `sr`.
+const T_SLOT: i32 = 16;
+/// Offset of the first origin slot of [`Emit::check_range`].
+const SLOTS: i32 = 24;
+/// Bytes the entry stub reserves below its saved registers (the `S(3)` slot, the T slot and the
+/// origin slots). With the six pushes and the call's return address it leaves rsp 16-byte aligned
+/// inside fragments.
+const FRAME: i32 = 16 + 8 * HOIST_SLOTS as i32;
+const _: () = assert!(FRAME % 16 == 0);
 
 /// A resolved operand: a host register, a memory word `[base + disp]`, or a constant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,18 +149,40 @@ struct CodeCheck {
     width: u8,
 }
 
+/// The out-of-line part of a range check that writes (see [`Emit::check_range`]), placed after the
+/// fragment: entered at `at` when the write map's test fails (the pointer in rdx), it jumps to
+/// `miss` unless only the chunk's code flag was set and the written pages hold no compiled code,
+/// in which case it clears the flag in the pointer, puts the range's lowest address back in ecx
+/// and returns to `back`.
+struct RangeCheck {
+    at: Label,
+    back: Label,
+    miss: Label,
+    /// The range's base register.
+    base: Loc,
+    range: Range,
+}
+
 /// The x86-64 fragment emitter.
 pub(crate) struct X64 {
     ops: VecAssembler<X64Relocation>,
     fr_bank: u8,
     err: Option<String>,
     code_checks: Vec<CodeCheck>,
+    range_checks: Vec<RangeCheck>,
     fp_fixes: Vec<FpFix>,
 }
 
 impl X64 {
     pub(crate) fn new() -> Self {
-        Self { ops: VecAssembler::new(0), fr_bank: 0, err: None, code_checks: Vec::new(), fp_fixes: Vec::new() }
+        Self {
+            ops: VecAssembler::new(0),
+            fr_bank: 0,
+            err: None,
+            code_checks: Vec::new(),
+            range_checks: Vec::new(),
+            fp_fixes: Vec::new(),
+        }
     }
 
     /// Where `FRn` of the visible bank is (the bank of [`Emit::set_fr_bank`]).
@@ -191,22 +219,35 @@ impl X64 {
         }
     }
 
-    /// Store the pinned FR registers to the row `cpu.fpscr` selects. Uses `t` as a temporary.
-    fn store_fr(&mut self, t: u8) {
-        self.fr_row(t);
+    /// The base register and offset of a row of `Cpu::fr`: `bank`'s, or (`None`) the row
+    /// `cpu.fpscr` selects, through `t`.
+    fn fr_base(&mut self, bank: Option<u8>, t: u8) -> (u8, i32) {
+        if let Some(bank) = bank {
+            (CPU, FR + 64 * i32::from(bank & 1))
+        } else {
+            self.fr_row(t);
+            (t, 0)
+        }
+    }
+
+    /// Store the pinned FR registers to the row of `bank` (`None`: the row `cpu.fpscr` selects).
+    /// Uses `t` as a temporary.
+    fn store_fr(&mut self, bank: Option<u8>, t: u8) {
+        let (base, off) = self.fr_base(bank, t);
         for n in 0..16u8 {
             if let Home::Host(x) = fr_home(n) {
-                x64!(self.ops ; movss DWORD [Rq(t) + 4 * i32::from(n)], Rx(x));
+                x64!(self.ops ; movss DWORD [Rq(base) + off + 4 * i32::from(n)], Rx(x));
             }
         }
     }
 
-    /// Load the pinned FR registers from the row `cpu.fpscr` selects. Uses `t` as a temporary.
-    fn load_fr(&mut self, t: u8) {
-        self.fr_row(t);
+    /// Load the pinned FR registers from the row of `bank` (`None`: the row `cpu.fpscr` selects).
+    /// Uses `t` as a temporary.
+    fn load_fr(&mut self, bank: Option<u8>, t: u8) {
+        let (base, off) = self.fr_base(bank, t);
         for n in 0..16u8 {
             if let Home::Host(x) = fr_home(n) {
-                x64!(self.ops ; movss Rx(x), DWORD [Rq(t) + 4 * i32::from(n)]);
+                x64!(self.ops ; movss Rx(x), DWORD [Rq(base) + off + 4 * i32::from(n)]);
             }
         }
     }
@@ -641,39 +682,79 @@ impl X64 {
         );
     }
 
+    /// The pinned guest registers whose host registers a call may clobber (rsi, rdi, r8–r11).
+    fn caller_saved() -> u32 {
+        let mut m = 0;
+        for (i, g) in Gr::ALL.into_iter().enumerate() {
+            if matches!(home(g), Home::Host(r) if matches!(r, 0..=2 | 6..=11)) {
+                m |= 1 << i;
+            }
+        }
+        m
+    }
+
+    /// Store (`store`) or load the pinned guest registers of mask `m` (bit `i` is `Gr::ALL[i]`),
+    /// T aside, at their homes in `Cpu`.
+    fn move_guest(&mut self, m: u32, store: bool) {
+        for (i, g) in Gr::ALL.into_iter().enumerate() {
+            if m >> i & 1 == 0 || g == Gr::T {
+                continue;
+            }
+            if let Home::Host(r) = home(g) {
+                if store {
+                    x64!(self.ops ; mov DWORD [Rq(CPU) + g.cpu_off()], Rd(r));
+                } else {
+                    x64!(self.ops ; mov Rd(r), DWORD [Rq(CPU) + g.cpu_off()]);
+                }
+            }
+        }
+    }
+
+    /// The host register of T.
+    fn t_reg(&mut self) -> u8 {
+        if let Home::Host(r) = home(Gr::T) {
+            r
+        } else {
+            self.fail("T has a memory home".to_owned());
+            RAX
+        }
+    }
+
+    /// Merge T into bit 0 of `cpu.sr`. Uses `t` as a temporary.
+    fn store_t(&mut self, t: u8) {
+        let r = self.t_reg();
+        // Only bit 0 of T goes into `sr`, as arm64's `bfi` does.
+        x64!(self.ops
+            ; mov Rd(t), Rd(r)
+            ; and Rd(t), 1
+            ; and DWORD [Rq(CPU) + SR], -2
+            ; or DWORD [Rq(CPU) + SR], Rd(t)
+        );
+    }
+
+    /// Load T from bit 0 of `cpu.sr`.
+    fn load_t(&mut self) {
+        let r = self.t_reg();
+        x64!(self.ops
+            ; mov Rd(r), DWORD [Rq(CPU) + SR]
+            ; and Rd(r), 1
+        );
+    }
+
     /// Store every pinned guest register to `Cpu` (T into `sr`, FR into the row `cpu.fpscr` selects).
     /// Uses `t` as a temporary.
     fn store_guest(&mut self, t: u8) {
-        for g in Gr::ALL {
-            match (g, home(g)) {
-                // Only bit 0 of T goes into `sr`, as arm64's `bfi` does.
-                (Gr::T, Home::Host(r)) => x64!(self.ops
-                    ; mov Rd(t), Rd(r)
-                    ; and Rd(t), 1
-                    ; and DWORD [Rq(CPU) + SR], -2
-                    ; or DWORD [Rq(CPU) + SR], Rd(t)
-                ),
-                (_, Home::Host(r)) => x64!(self.ops ; mov DWORD [Rq(CPU) + g.cpu_off()], Rd(r)),
-                (_, Home::Cpu(_)) => {}
-            }
-        }
-        self.store_fr(t);
+        self.move_guest(u32::MAX, true);
+        self.store_t(t);
+        self.store_fr(None, t);
     }
 
     /// Load every pinned guest register from `Cpu` (T from `sr`, FR from the row `cpu.fpscr`
     /// selects). Uses `t` as a temporary.
     fn load_guest(&mut self, t: u8) {
-        for g in Gr::ALL {
-            match (g, home(g)) {
-                (Gr::T, Home::Host(r)) => x64!(self.ops
-                    ; mov Rd(r), DWORD [Rq(CPU) + SR]
-                    ; and Rd(r), 1
-                ),
-                (_, Home::Host(r)) => x64!(self.ops ; mov Rd(r), DWORD [Rq(CPU) + g.cpu_off()]),
-                (_, Home::Cpu(_)) => {}
-            }
-        }
-        self.load_fr(t);
+        self.move_guest(u32::MAX, false);
+        self.load_t();
+        self.load_fr(None, t);
     }
 
     fn store_counters(&mut self) {
@@ -701,8 +782,18 @@ impl X64 {
     }
 
     /// The helper call of [`Emit::call_helper`]: the step's PC is `pc`, or the one in `cpu.pc`.
-    fn helper(&mut self, pc: Option<u32>) {
-        self.store_guest(RAX);
+    fn helper(&mut self, pc: Option<u32>, saves: Saves) {
+        let keep = Self::caller_saved();
+        // T comes back from `sr` when it went there, else (a caller-saved home) from its slot.
+        let t_in_sr = (saves.stored | saves.reloaded) & T_BIT != 0;
+        self.move_guest(saves.stored | keep, true);
+        if saves.stored & T_BIT != 0 {
+            self.store_t(RAX);
+        } else if keep & T_BIT != 0 {
+            let r = self.t_reg();
+            x64!(self.ops ; mov DWORD [rsp + T_SLOT], Rd(r));
+        }
+        self.store_fr(saves.bank, RAX);
         self.store_counters();
         x64!(self.ops ; mov rdi, Rq(CTX));
         if let Some(pc) = pc {
@@ -712,7 +803,56 @@ impl X64 {
         }
         x64!(self.ops ; call QWORD [Rq(CTX) + CTX_HELPER]);
         self.load_counters();
-        self.load_guest(RCX);
+        self.move_guest(saves.reloaded | keep, false);
+        if t_in_sr && (saves.reloaded | keep) & T_BIT != 0 {
+            self.load_t();
+        } else if keep & T_BIT != 0 {
+            let r = self.t_reg();
+            x64!(self.ops ; mov Rd(r), DWORD [rsp + T_SLOT]);
+        }
+        self.load_fr(if saves.bank_changes { None } else { saves.bank }, RCX);
+    }
+
+    /// The out-of-line part of a range check that writes (see [`RangeCheck`]): the pages of `base +
+    /// w_lo` and `base + w_hi` in `code_bits`, as [`X64::code_check`] reads them.
+    fn range_check(&mut self, c: &RangeCheck) {
+        let (miss, back, r) = (c.miss, c.back, c.range);
+        self.bind(c.at);
+        x64!(self.ops
+            ; test rdx, rdx
+            ; js =>miss
+        );
+        if r.align > 1 {
+            x64!(self.ops
+                ; test dl, (r.align - 1) as i8
+                ; jnz =>miss
+            );
+        }
+        let pages = if r.two_pages { vec![r.w_lo, r.w_hi] } else { vec![r.w_lo] };
+        for off in pages {
+            self.ld(RAX, c.base);
+            x64!(self.ops
+                ; add eax, off
+                ; and eax, 0x1FFF_FFFF
+                ; shr eax, 12
+                ; mov ecx, eax
+                ; shr eax, 3
+                ; add rax, QWORD [Rq(CTX) + CTX_CODE_BITS]
+                ; movzx eax, BYTE [rax]
+                ; and ecx, 7
+                ; shr eax, cl
+                ; test al, 1
+                ; jnz =>miss
+            );
+        }
+        self.ld(RCX, c.base);
+        x64!(self.ops
+            ; add ecx, r.min_off
+            // Bits 62 (the code flag) and 63 (clear, tested above) of the pointer.
+            ; shl rdx, 2
+            ; shr rdx, 2
+            ; jmp =>back
+        );
     }
 
     /// The out-of-line part of a store check (see [`CodeCheck`]). The physical page
@@ -900,6 +1040,32 @@ impl Emit for X64 {
             V::S(n) => n == 3,
             V::Imm(_) => false,
         }
+    }
+
+    fn set_test(&mut self, dst: V, a: V, b: V) {
+        let (la, lb) = (self.loc(a), self.loc(b));
+        let d = match self.dst(dst) {
+            Some(Loc::R(d)) if la != Loc::R(d) && lb != Loc::R(d) => d,
+            _ => return set_test_generic(self, dst, a, b),
+        };
+        let (x, y) = match (la, lb) {
+            (Loc::I(x), Loc::I(y)) => return self.ld(d, Loc::I(u32::from(x & y == 0))),
+            (Loc::M(..), Loc::M(..)) => return set_test_generic(self, dst, a, b),
+            (Loc::I(_), y) => (y, la),
+            (x, y) => (x, y),
+        };
+        // `xor` first: it changes the flags.
+        x64!(self.ops ; xor Rd(d), Rd(d));
+        match (x, y) {
+            (Loc::R(r), Loc::R(s)) => x64!(self.ops ; test Rd(r), Rd(s)),
+            (Loc::R(r), Loc::I(v)) => x64!(self.ops ; test Rd(r), v as i32),
+            (Loc::R(r), Loc::M(b, o)) | (Loc::M(b, o), Loc::R(r)) => {
+                x64!(self.ops ; test DWORD [Rq(b) + o], Rd(r));
+            }
+            (Loc::M(b, o), Loc::I(v)) => x64!(self.ops ; test DWORD [Rq(b) + o], v as i32),
+            _ => self.fail(format!("test of {x:?} and {y:?}")),
+        }
+        x64!(self.ops ; sete Rb(d));
     }
 
     fn set_cond(&mut self, c: Cond, dst: V, a: V, b: V) {
@@ -1103,11 +1269,15 @@ impl Emit for X64 {
     }
 
     fn spill_fr(&mut self) {
-        self.store_fr(RCX);
+        self.store_fr(Some(self.fr_bank), RCX);
     }
 
     fn reload_fr(&mut self) {
-        self.load_fr(RCX);
+        self.load_fr(None, RCX);
+    }
+
+    fn reload_fr_bank(&mut self, bank: u8) {
+        self.load_fr(Some(bank), RCX);
     }
 
     fn add64(&mut self, dst: V, a: V64, k: u32) {
@@ -1203,12 +1373,12 @@ impl Emit for X64 {
         self.add_counter(STEPS, n);
     }
 
-    fn call_helper(&mut self, pc: u32) {
-        self.helper(Some(pc));
+    fn call_helper(&mut self, pc: u32, saves: Saves) {
+        self.helper(Some(pc), saves);
     }
 
     fn call_helper_at_cpu_pc(&mut self) {
-        self.helper(None);
+        self.helper(None, Saves::ALL);
     }
 
     fn access(&mut self, width: u8, write: bool, addr: V, miss: Label) {
@@ -1250,6 +1420,106 @@ impl Emit for X64 {
             self.code_checks.push(CodeCheck { at, back, miss, width });
         } else {
             x64!(self.ops ; jnz =>miss);
+        }
+    }
+
+    fn access_const(&mut self, width: u8, write: bool, addr: u32, known: bool, miss: Label) {
+        if addr & (u32::from(width) - 1) != 0 {
+            self.fail(format!("constant access of {width} bytes at {addr:#x} is misaligned"));
+            return;
+        }
+        x64!(self.ops ; mov rdx, QWORD [Rq(RAM_MAP) + (addr >> 24) as i32 * 8]);
+        if !known {
+            x64!(self.ops
+                ; test rdx, rdx
+                ; js =>miss
+            );
+        }
+        if write {
+            let phys = addr & 0x1FFF_FFFF;
+            x64!(self.ops
+                ; mov rax, QWORD [Rq(CTX) + CTX_CODE_BITS]
+                ; mov rax, QWORD [rax + ((phys >> 18) * 8) as i32]
+                ; bt rax, ((phys >> 12) & 63) as i8
+                ; jc =>miss
+            );
+        }
+        if i32::try_from(addr).is_ok() {
+            x64!(self.ops ; add rdx, addr as i32);
+        } else {
+            x64!(self.ops ; mov ecx, addr as i32 ; add rdx, rcx);
+        }
+    }
+
+    fn check_range(&mut self, base: V, range: Range, slot: u8, miss: Label) {
+        if !matches!(range.align, 1 | 2 | 4 | 8) || slot >= HOIST_SLOTS {
+            self.fail(format!("range check {range:?} in slot {slot}"));
+            return;
+        }
+        let b = self.loc(base);
+        if !matches!(b, Loc::R(_) | Loc::M(CPU, _)) {
+            self.fail(format!("range base {base:?}"));
+            return;
+        }
+        // The lowest address of the range in ecx (zero-extended), the map entry's index in rax,
+        // the pointer in rdx.
+        self.ld(RCX, b);
+        if range.min_off != 0 {
+            x64!(self.ops ; add ecx, range.min_off);
+        }
+        let chunk_mask: i32 = if range.write {
+            x64!(self.ops
+                ; mov rdx, QWORD [Rq(CTX) + CTX_WRITE_MAP]
+                ; mov eax, ecx
+                ; shr eax, 20
+                ; mov rdx, QWORD [rdx + rax * 8]
+            );
+            0x000F_FFFF
+        } else {
+            x64!(self.ops
+                ; mov eax, ecx
+                ; shr eax, 24
+                ; mov rdx, QWORD [Rq(RAM_MAP) + rax * 8]
+            );
+            0x00FF_FFFF
+        };
+        let code = if range.write { RAM_MAP_CODE } else { 0 };
+        let mask = RAM_MAP_INVALID | code | u64::from(range.align - 1);
+        x64!(self.ops
+            ; add rdx, rcx
+            ; mov rax, QWORD mask as i64
+            ; test rdx, rax
+        );
+        if range.write {
+            let (at, back) = (self.label(), self.label());
+            x64!(self.ops ; jnz =>at);
+            self.bind(back);
+            self.range_checks.push(RangeCheck { at, back, miss, base: b, range });
+        } else {
+            x64!(self.ops ; jnz =>miss);
+        }
+        if range.span > 0 {
+            // The range ends in the chunk it starts in.
+            x64!(self.ops
+                ; and ecx, chunk_mask
+                ; cmp ecx, chunk_mask - range.span as i32
+                ; ja =>miss
+            );
+        }
+        if range.min_off != 0 {
+            x64!(self.ops ; sub rdx, range.min_off);
+        }
+        x64!(self.ops ; mov QWORD [rsp + SLOTS + 8 * i32::from(slot)], rdx);
+    }
+
+    fn slot_ptr(&mut self, slot: u8, off: i32) {
+        x64!(self.ops ; mov rdx, QWORD [rsp + SLOTS + 8 * i32::from(slot)]);
+        self.ptr_add(off);
+    }
+
+    fn ptr_add(&mut self, off: i32) {
+        if off != 0 {
+            x64!(self.ops ; add rdx, off);
         }
     }
 
@@ -1315,6 +1585,9 @@ impl Emit for X64 {
     fn finish(mut self) -> Result<Vec<u8>, String> {
         for c in std::mem::take(&mut self.code_checks) {
             self.code_check(&c);
+        }
+        for c in std::mem::take(&mut self.range_checks) {
+            self.range_check(&c);
         }
         for f in std::mem::take(&mut self.fp_fixes) {
             self.fp_fix(&f);

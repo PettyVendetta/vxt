@@ -4132,3 +4132,144 @@ fn inline_frchg_in_a_region_loop_matches_interpreter() {
         assert!(jit.stats.regions_formed > 0, "the loop did not run as a region");
     }
 }
+
+/// The length of the hand-written code of one unit of `code` at 0x10000 (privileged mode, FPSCR 0),
+/// compiled with the test switch `switch` set to `on`.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn hand_unit_len(code: &[u16], switch: &'static std::thread::LocalKey<std::cell::Cell<bool>>, on: bool) -> usize {
+    let key = Key::of(sr::MD, 0);
+    let steps: Vec<crate::discover::StepInfo> = code
+        .iter()
+        .enumerate()
+        .map(|(i, &raw)| crate::discover::StepInfo { pc: 0x0001_0000 + 2 * i as u32, raw, delayed: false, slot: 0 })
+        .collect();
+    let region = crate::region::Region::single(0x0001_0000, key, steps);
+    switch.with(|s| s.set(on));
+    let code = crate::hand::compile_region(&region, None, false, false);
+    switch.with(|s| s.set(false));
+    code.expect("the unit compiles").bytes.len()
+}
+
+/// Four loads off R15 at known offsets check RAM once for the whole range, as `inline.rs` does: the
+/// hand code is shorter with the hoisting than without, and both match the interpreter, with R15 in
+/// the middle of RAM and at the last word of the RAM bank, where the hoisted range check misses
+/// (the first load is in RAM, the range is not) and the step runs on the helper. Four stores do the
+/// same with the write map, also across a MiB into a page of compiled code.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn hand_hoists_ram_checks_like_cranelift() {
+    use crate::hand::NO_HOIST;
+
+    let code = vec![
+        0x51F0, // mov.l @(0,r15),r1     0x10000
+        0x52F1, // mov.l @(4,r15),r2     0x10002
+        0x53F2, // mov.l @(8,r15),r3     0x10004
+        0x54F3, // mov.l @(12,r15),r4    0x10006
+        0x4710, // dt r7                 0x10008
+        0x8BF9, // bf 0x10000            0x1000A
+        0xAFFE, // bra (itself)          0x1000C
+        NOP,
+    ];
+    let hoisted = hand_unit_len(&code[..6], &NO_HOIST, false);
+    let plain = hand_unit_len(&code[..6], &NO_HOIST, true);
+    assert!(hoisted < plain, "hoisted {hoisted} bytes, plain {plain}");
+    for r15 in [0x0020_0100, 0x00FF_FFFC, 0x00FF_FFF0, 0x00FF_FFF4] {
+        for no_hoist in [false, true] {
+            NO_HOIST.with(|s| s.set(no_hoist));
+            compare_on(
+                Backend::Hand,
+                &[(0x0001_0000, code.clone())],
+                |cpu, bus| {
+                    cpu.r[15] = r15;
+                    cpu.r[7] = 20;
+                    for i in 0..4u32 {
+                        bus.write32(r15.wrapping_add(4 * i) & 0x00FF_FFFF, 0x1111_1111 * (i + 1));
+                    }
+                },
+                200,
+            );
+            NO_HOIST.with(|s| s.set(false));
+        }
+    }
+    // Four stores off R15, the loop at the start of the second MiB of RAM. From 0x000F_FFF8 the
+    // range starts in a write-map chunk without code and ends on the loop's own page: the range check
+    // misses, and the last two stores turn the four stores into `add #1,r5` for the next pass.
+    let base = 0x0010_0000;
+    let stores = vec![
+        0x1F10, // mov.l r1,@(0,r15)
+        0x1F21, // mov.l r2,@(4,r15)
+        0x1F32, // mov.l r3,@(8,r15)
+        0x1F43, // mov.l r4,@(12,r15)
+        0x4710, // dt r7
+        0x8BF9, // bf base
+        0xAFFE, // bra (itself)
+        NOP,
+    ];
+    for r15 in [0x0020_0100, 0x002F_FFF8, base - 8] {
+        for no_hoist in [false, true] {
+            NO_HOIST.with(|s| s.set(no_hoist));
+            compare_on(
+                Backend::Hand,
+                &[(base, stores.clone())],
+                |cpu, _| {
+                    cpu.pc = base;
+                    cpu.r[1] = 0x1111_1111;
+                    cpu.r[2] = 0x2222_2222;
+                    cpu.r[3] = 0x7501_7501;
+                    cpu.r[4] = 0x7501_7501;
+                    cpu.r[7] = 20;
+                    cpu.r[15] = r15;
+                },
+                200,
+            );
+            NO_HOIST.with(|s| s.set(false));
+        }
+    }
+}
+
+/// A helper step whose footprint is R1 alone (OCBI @R1) saves and reloads only R1 and the
+/// caller-saved pinned registers: the code is shorter than with every pinned register saved, and
+/// the run equals the interpreter's for random register contents, T and FR included.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn hand_helper_call_saves_only_the_footprint() {
+    use crate::hand::NO_NARROW;
+
+    let code = vec![
+        0x0193, // ocbi @r1              0x10000
+        0x304C, // add r4,r0             0x10002
+        0x3EFC, // add r15,r14           0x10004
+        0x0529, // movt r5               0x10006
+        0xF12C, // fmov fr2,fr1          0x10008
+        0x4710, // dt r7                 0x1000A
+        0x8BF8, // bf 0x10000            0x1000C
+        0xAFFE, // bra (itself)          0x1000E
+        NOP,
+    ];
+    let narrow = hand_unit_len(&code[..7], &NO_NARROW, false);
+    let full = hand_unit_len(&code[..7], &NO_NARROW, true);
+    assert!(narrow < full, "narrowed {narrow} bytes, full saves {full}");
+    for seed in 1..=40u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let regs = random_regs(&mut rng);
+        let fr: [[u32; 16]; 2] = std::array::from_fn(|_| std::array::from_fn(|_| random_fr(&mut rng)));
+        let t = rng.below(2) as u32;
+        let bank = if rng.below(2) == 0 { 0 } else { sh4::cpu::fpscr::FR };
+        for no_narrow in [false, true] {
+            NO_NARROW.with(|s| s.set(no_narrow));
+            compare_on(
+                Backend::Hand,
+                &[(0x0001_0000, code.clone())],
+                |cpu, _| {
+                    cpu.r = regs;
+                    cpu.r[7] = 1 + (regs[7] & 15);
+                    cpu.fr = fr;
+                    cpu.fpscr = bank;
+                    cpu.set_sr(sr::MD | t);
+                },
+                150,
+            );
+            NO_NARROW.with(|s| s.set(false));
+        }
+    }
+}

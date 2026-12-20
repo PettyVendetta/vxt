@@ -6,9 +6,11 @@
 //! Each instruction is emitted in two parts. [`check`] computes the guest address and runs the RAM
 //! check ([`Emit::access`]): it changes no guest state, and when the access is not plain RAM it
 //! jumps to the step's miss label, where the region runs the whole step on the helper from its
-//! state before the step. [`effect`] then makes the access through the host pointer the check left
-//! in `S(2)` and updates the registers. A delayed branch emits its own part (the target, PR) between
-//! the two, so a slot that misses finds the step untouched, as in `inline.rs`.
+//! state before the step. The region uses it for the accesses it does not resolve itself (constant
+//! addresses and validated base registers, see `region`). [`effect`] then makes the access through
+//! the host pointer the check left in `S(2)` and updates the registers. A delayed branch emits its
+//! own part (the target, PR) between the two, so a slot that misses finds the step untouched, as in
+//! `inline.rs`.
 //!
 //! The literal-pool loads of a region's unit read a constant where the unit's pool holds one
 //! ([`pool_value`]), as `inline.rs`'s `set_pool` does.
@@ -207,10 +209,4 @@ pub(crate) fn effect(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
         }
         _ => unreachable!("{op:?} is not a memory instruction lower_mem emits"),
     }
-}
-
-/// The whole memory instruction `op` (raw `raw` at `pc`, in `mode`): [`check`], then [`effect`].
-pub(crate) fn emit(e: &mut impl Emit, op: Op, raw: u16, pc: u32, mode: Mode, miss: Label) {
-    check(e, op, raw, pc, mode, miss);
-    effect(e, op, raw, mode);
 }

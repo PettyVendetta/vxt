@@ -20,7 +20,7 @@ use std::mem::offset_of;
 use sh4::cpu::jit_layout as cpu_off;
 use sh4::decode::{Op, m, n, s8imm, u8imm};
 
-use super::emit::{Alu, Cond, Emit, Label, Un, V};
+use super::emit::{Alu, Cond, Emit, Un, V};
 use super::lowered;
 use super::regmap::Gr;
 use super::{lower_fp, lower_mem};
@@ -161,14 +161,8 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, pc: u32, mode: Mode) {
             e.alu(Alu::Sub, rn, rn, V::Imm(1));
             e.set_cond(Cond::Eq, t, rn, V::Imm(0));
         }
-        Op::Tst => {
-            e.alu(Alu::And, V::S(0), rn, rm);
-            e.set_cond(Cond::Eq, t, V::S(0), V::Imm(0));
-        }
-        Op::TstI => {
-            e.alu(Alu::And, V::S(0), r0, V::Imm(u8imm(raw)));
-            e.set_cond(Cond::Eq, t, V::S(0), V::Imm(0));
-        }
+        Op::Tst => e.set_test(t, rn, rm),
+        Op::TstI => e.set_test(t, r0, V::Imm(u8imm(raw))),
         Op::CmpEq | Op::CmpHs | Op::CmpHi | Op::CmpGe | Op::CmpGt => {
             let c = match op {
                 Op::CmpEq => Cond::Eq,
@@ -229,19 +223,7 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, pc: u32, mode: Mode) {
         // by 32 - k, written as (v >> 1) >> (k ^ 31), which is 32 - k for k = 1..31 and the sign
         // fill (SHAD) or zero (SHLD) for k = 0. Shift counts are taken modulo 32, so Rm itself is
         // the left count and Rm ^ 31 the right one. The count is in S(1) (cl on x86-64).
-        Op::Shad | Op::Shld => {
-            let right = if op == Op::Shad { Alu::Sar } else { Alu::Shr };
-            let (negative, done) = (e.label(), e.label());
-            e.mov(V::S(1), rm);
-            e.branch(Cond::Slt, V::S(1), V::Imm(0), negative);
-            e.alu(Alu::Shl, rn, rn, V::S(1));
-            e.jump(done);
-            e.bind(negative);
-            e.alu(Alu::Xor, V::S(1), V::S(1), V::Imm(31));
-            e.alu(right, rn, rn, V::Imm(1));
-            e.alu(right, rn, rn, V::S(1));
-            e.bind(done);
-        }
+        Op::Shad | Op::Shld => e.shift_dynamic(op == Op::Shad, rn, rm),
         Op::MulL => {
             e.alu(Alu::Mul, V::S(0), rn, rm);
             e.store_cpu(MACL, V::S(0));
@@ -315,33 +297,31 @@ pub(crate) enum Target {
 /// read first (a register target goes to `cpu.pc` before the slot runs, as the interpreter reads
 /// it before the slot), then a call sets PR to the return point, then the slot runs.
 ///
-/// A memory slot (`lower_mem`) runs its RAM check before all of that, as `inline.rs` does: when the
-/// access is not plain RAM it jumps to `miss` with nothing of the step done (`cpu.pc` and PR as
-/// before the step), and the region runs the whole step on the helper. Between the check and the
-/// access only `S(0)` is used, so the host pointer stays in `S(2)`. `miss` is needed only for a
-/// memory slot.
-pub(crate) fn delayed(e: &mut impl Emit, step: StepInfo, op: Op, slot: Op, mode: Mode, miss: Option<Label>) -> Target {
+/// A memory slot (`lower_mem`) runs its RAM check before all of that, as `inline.rs` does; the
+/// region emits it before this: when the access is not plain RAM it jumps out with nothing
+/// of the step done (`cpu.pc` and PR as before the step), and the region runs the whole step on
+/// the helper. Between the check and the access only `S(0)` is used, so the host pointer stays in
+/// `S(2)`. A register target whose value is known at compile time (`known`, the target itself) is
+/// not stored: the region keeps it, as `inline.rs` does.
+pub(crate) fn delayed(e: &mut impl Emit, step: StepInfo, op: Op, slot: Op, mode: Mode, known: Option<u32>) -> Target {
     let pc = step.pc;
     let slot_pc = pc.wrapping_add(2);
     let rn = V::G(Gr::R(n(step.raw) as u8));
     let pc_off = cpu_off::PC as i32;
     let memory = lower_mem::is_mem(slot);
-    if memory {
-        let miss = miss.expect("a memory slot needs a miss label");
-        lower_mem::check(e, slot, step.slot, slot_pc, mode, miss);
-    }
-    let target = match op {
-        Op::Bra | Op::Bsr => Target::Const(branch_target(pc, step.raw, true)),
-        Op::Braf | Op::Bsrf => {
+    let target = match (op, known) {
+        (Op::Bra | Op::Bsr, _) => Target::Const(branch_target(pc, step.raw, true)),
+        (Op::Braf | Op::Bsrf | Op::Jmp | Op::Jsr, Some(target)) => Target::Const(target),
+        (Op::Braf | Op::Bsrf, None) => {
             e.alu(Alu::Add, V::S(0), rn, V::Imm(pc.wrapping_add(4)));
             e.store_cpu(pc_off, V::S(0));
             Target::InCpu
         }
-        Op::Jmp | Op::Jsr => {
+        (Op::Jmp | Op::Jsr, None) => {
             e.store_cpu(pc_off, rn);
             Target::InCpu
         }
-        Op::Rts => {
+        (Op::Rts, _) => {
             e.store_cpu(pc_off, V::G(Gr::Pr));
             Target::InCpu
         }
