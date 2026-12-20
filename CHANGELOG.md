@@ -16,11 +16,13 @@ Each release's notes. The section of a version also goes into its GitHub release
 
 - Each plugin version keeps its own cache folder and deletes other versions' caches, so the first start after an update boots from scratch.
 - The plugin no longer checks for updates itself; the Zerosize Audio manager installs and updates it.
+- The JIT generates its code with its own arm64 and x86-64 code generator instead of Cranelift, which runs faster on Apple silicon; set SH4_JIT_BACKEND=cranelift to use Cranelift.
 
 ### Fixed
 
 - Patch names read from the synth's memory no longer start with stray spaces.
 - The ESP DSP's compiled code gives the same output as its interpreter, bit for bit.
+- The JIT drops its compiled code on the next 4 KiB page when two nearby byte or word stores cross into it.
 
 ## 0.2.4
 
