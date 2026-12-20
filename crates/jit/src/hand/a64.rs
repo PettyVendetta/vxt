@@ -1,8 +1,10 @@
 //! The arm64 emitter of the hand-written backend, and its entry stub.
 //!
 //! Every guest register lives in a host register (see `regmap`). Where an instruction cannot take an
-//! operand as it is (a constant that does not encode, for example), a scratch register is borrowed:
-//! pushed to the stack, used, and popped, so no value the caller holds is lost.
+//! operand as it is (a constant that does not encode, for example), a temporary is borrowed: x30,
+//! which fragments do not need for their return (the entry stub keeps its return point in a frame
+//! slot, see [`RA_SLOT`]), or, while x30 is in use, a scratch register pushed to the stack and
+//! popped after, so no value the caller holds is lost.
 
 // dynasm! expands each dynamic operand into `let _dyn_reg: u8 = expr.into();` and similar
 // statements carrying our spans, which these lints flag; register code uses one-letter operand names.
@@ -83,10 +85,19 @@ struct RangeCheck {
 }
 
 /// Bytes of the entry stub's frame: x29, x30 and x19–x28, then the [`HOIST_SLOTS`] origin slots of
-/// [`Emit::check_range`] at `[sp + SLOTS]` (fragments run on the stub's sp).
-const STUB_FRAME: u32 = SLOTS + 8 * HOIST_SLOTS as u32;
+/// [`Emit::check_range`] at `[sp + SLOTS]` (fragments run on the stub's sp), then the stub's return
+/// point at [`RA_SLOT`] and 8 bytes of padding.
+const STUB_FRAME: u32 = RA_SLOT + 16;
 /// Offset of the first origin slot from sp inside a fragment.
 const SLOTS: u32 = 96;
+/// Offset from sp of the stub's return point: the address after the stub's `blr` into the run's
+/// first fragment. A fragment leaves with `ldr x30, [sp, #RA_SLOT]; ret`, so x30 is free inside
+/// fragments, and the return still pairs with the stub's call (a `ret` the return-address stack
+/// predicts).
+const RA_SLOT: u32 = SLOTS + 8 * HOIST_SLOTS as u32;
+const _: () = assert!(STUB_FRAME % 16 == 0);
+/// The emitter's own temporary (see [`A64::borrow`]).
+const TMP: u8 = 30;
 
 /// An out-of-line FP fix-up, placed after the fragment: entered at `at` when an FP result is a
 /// NaN, it puts the interpreter's NaN in place of the host's and returns to `back`.
@@ -107,6 +118,8 @@ pub(crate) struct A64 {
     code_checks: Vec<CodeCheck>,
     range_checks: Vec<RangeCheck>,
     fp_fixes: Vec<FpFix>,
+    /// x30 is borrowed ([`A64::borrow`]).
+    tmp_busy: bool,
 }
 
 impl A64 {
@@ -118,6 +131,7 @@ impl A64 {
             code_checks: Vec::new(),
             range_checks: Vec::new(),
             fp_fixes: Vec::new(),
+            tmp_busy: false,
         }
     }
 
@@ -276,15 +290,25 @@ impl A64 {
         }
     }
 
-    /// Push a scratch register that is none of `avoid` and return it; [`A64::give_back`] pops it.
+    /// A temporary that is none of `avoid`, for [`A64::give_back`]: x30 when it is free (no operand
+    /// is ever x30), else a scratch register pushed to the stack.
     fn borrow(&mut self, avoid: &[u8]) -> u8 {
+        if !self.tmp_busy {
+            self.tmp_busy = true;
+            return TMP;
+        }
         let t = SCRATCH.iter().copied().find(|r| !avoid.contains(r)).unwrap_or(SCRATCH[0]);
         a64!(self.ops ; str X(t), [sp, #-16]!);
         t
     }
 
+    /// Give back a temporary of [`A64::borrow`]: free x30, or pop the pushed register.
     fn give_back(&mut self, t: u8) {
-        a64!(self.ops ; ldr X(t), [sp], #16);
+        if t == TMP {
+            self.tmp_busy = false;
+        } else {
+            a64!(self.ops ; ldr X(t), [sp], #16);
+        }
     }
 
     /// `d = v` (32-bit).
@@ -621,6 +645,9 @@ impl A64 {
         if keep & T_BIT != 0 {
             self.fail("T in a caller-saved register".to_owned());
         }
+        if self.tmp_busy {
+            self.fail("a helper call while x30 is borrowed".to_owned());
+        }
         self.move_guest(saves.stored | keep, true);
         if saves.stored & T_BIT != 0 {
             self.store_t(SCRATCH[0]);
@@ -632,11 +659,10 @@ impl A64 {
             Some(pc) => self.mov_imm(SCRATCH[1], pc),
             None => a64!(self.ops ; ldr W(SCRATCH[1]), [XSP(CPU), cpu_off::PC as u32]),
         }
+        // The call clobbers x30, which `leave` reloads from the frame.
         a64!(self.ops
             ; ldr X(SCRATCH[2]), [XSP(CTX), CTX_HELPER as u32]
-            ; str x30, [sp, #-16]!
             ; blr X(SCRATCH[2])
-            ; ldr x30, [sp], #16
         );
         self.load_counters();
         self.move_guest(saves.reloaded | keep, false);
@@ -723,7 +749,8 @@ impl A64 {
     }
 
     /// The entry stub (see `stubs`): a `BlockFn` that saves the callee-saved registers, loads the
-    /// pinned state, calls `ctx.entry`, stores the pinned state back and returns 0.
+    /// pinned state, calls `ctx.entry` (with its return point in [`RA_SLOT`] for the fragments'
+    /// `leave`), stores the pinned state back and returns 0.
     pub(crate) fn entry_stub() -> Result<Vec<u8>, String> {
         let mut e = Self::new();
         let frame = -(STUB_FRAME as i32);
@@ -743,7 +770,10 @@ impl A64 {
         e.load_guest(SCRATCH[0]);
         a64!(e.ops
             ; ldr x0, [XSP(CTX), CTX_ENTRY as u32]
+            ; adr x1, >back
+            ; str x1, [sp, RA_SLOT]
             ; blr x0
+            ; back:
         );
         e.store_guest(SCRATCH[0]);
         e.store_counters();
@@ -1382,7 +1412,10 @@ impl Emit for A64 {
     }
 
     fn leave(&mut self) {
-        a64!(self.ops ; ret);
+        a64!(self.ops
+            ; ldr x30, [sp, RA_SLOT]
+            ; ret
+        );
     }
 
     fn jump_to(&mut self, target: V) {
@@ -1408,5 +1441,89 @@ impl Emit for A64 {
             return Err(err);
         }
         self.ops.finalize().map_err(|e| format!("arm64 assembly failed: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{A64, RA_SLOT, STUB_FRAME};
+    use crate::hand::emit::{Alu, CTX_LAST_PC, CTX_STEP_LIMIT, Cond, Emit, V};
+    use crate::hand::regmap::Gr;
+
+    fn words(code: &[u8]) -> Vec<u32> {
+        code.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect()
+    }
+
+    /// `str xN, [sp, #-16]!`: a push of a scratch register.
+    fn is_push(w: u32) -> bool {
+        w & 0xFFFF_FFE0 == 0xF81F_0FE0
+    }
+
+    /// `ldr xN, [sp], #16`: a pop.
+    fn is_pop(w: u32) -> bool {
+        w & 0xFFFF_FFE0 == 0xF841_07E0
+    }
+
+    /// `ldr x30, [sp, #RA_SLOT]`.
+    const LDR_RA: u32 = 0xF940_0000 | (RA_SLOT / 8) << 10 | 31 << 5 | 30;
+    const RET: u32 = 0xD65F_03C0;
+
+    /// Every operation that needs a temporary once (a constant that does not encode as an
+    /// immediate, into a register that is also an operand, or stored) takes x30 and pushes nothing.
+    #[test]
+    fn a_single_borrow_pushes_nothing() {
+        let cases: [(&str, fn(&mut A64)); 9] = [
+            ("store_ctx", |e| e.store_ctx(CTX_LAST_PC, V::Imm(0x8950_D0FC))),
+            ("store_ctx64", |e| e.store_ctx64(CTX_STEP_LIMIT, V::Imm(0x1234_5678))),
+            ("store_cpu", |e| e.store_cpu(0, V::Imm(0x8C00_1234))),
+            ("alu d == a", |e| e.alu(Alu::Add, V::G(Gr::R(1)), V::G(Gr::R(1)), V::Imm(0x0012_3457))),
+            ("alu imm first", |e| e.alu(Alu::Sub, V::G(Gr::R(2)), V::Imm(0x0012_3457), V::G(Gr::R(2)))),
+            ("cmp", |e| {
+                let l = e.label();
+                e.branch(Cond::Eq, V::G(Gr::R(3)), V::Imm(0x8950_7520), l);
+                e.bind(l);
+            }),
+            ("add_cycles", |e| e.add_cycles(0x0012_3457)),
+            ("set_fr_bits", |e| e.set_fr_bits(5, V::Imm(0x3F80_0001))),
+            ("add64 d == a", |e| {
+                e.load_ctx64(V::S(1), CTX_STEP_LIMIT);
+                e.add64(V::S(1), crate::hand::emit::V64::S(1), 0x0012_3457);
+            }),
+        ];
+        // movz or movn of a 32-bit constant into w30.
+        let into_x30 = |w: u32| w & 0x1F == 30 && matches!(w & 0x7F80_0000, 0x5280_0000 | 0x1280_0000);
+        for (what, body) in cases {
+            let mut e = A64::new();
+            body(&mut e);
+            e.leave();
+            let w = words(&e.finish().expect("fragment assembles"));
+            assert!(!w.iter().any(|&w| is_push(w) || is_pop(w)), "{what} pushes a scratch register");
+            assert!(w.iter().any(|&w| into_x30(w)), "{what} does not take x30");
+        }
+    }
+
+    /// The entry stub calls the first fragment with `blr` (so the fragment's `ret` pairs with a
+    /// call), and stores the address after it, taken with `adr`, in the return slot; a fragment
+    /// leaves with `ldr x30, [sp, #RA_SLOT]; ret`. The slot lies inside the stub's frame.
+    #[test]
+    fn the_entry_stub_and_leave_pair_blr_with_ret() {
+        assert!(RA_SLOT + 8 <= STUB_FRAME && STUB_FRAME.is_multiple_of(16));
+        let w = words(&A64::entry_stub().expect("entry stub"));
+        let blr: Vec<usize> = (0..w.len()).filter(|&i| w[i] & 0xFFFF_FC1F == 0xD63F_0000).collect();
+        assert_eq!(blr.len(), 1, "one blr in the stub");
+        assert!(!w.iter().any(|&w| w & 0xFFFF_FC1F == 0xD61F_0000), "a br in the stub");
+        let call = blr[0];
+        // adr x1, <the instruction after the blr>
+        let adr = (0..call).find(|&i| w[i] & 0x9F00_001F == 0x1000_0001).expect("adr x1 before the blr");
+        let imm = (((w[adr] >> 5) & 0x7_FFFF) << 2 | (w[adr] >> 29) & 3) as i32;
+        let imm = imm << 11 >> 11;
+        assert_eq!(adr as i32 * 4 + imm, (call as i32 + 1) * 4, "the stored return point is after the blr");
+        // str x1, [sp, #RA_SLOT], between the adr and the blr.
+        let str_ra = 0xF900_0000 | (RA_SLOT / 8) << 10 | 31 << 5 | 1;
+        assert!(w[adr..call].contains(&str_ra), "the return point is stored in the slot");
+
+        let mut e = A64::new();
+        e.leave();
+        assert_eq!(words(&e.finish().expect("leave")), [LDR_RA, RET]);
     }
 }

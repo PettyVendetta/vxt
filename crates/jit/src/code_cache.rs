@@ -91,23 +91,31 @@ pub fn code_key(backend: Backend, block_timing: bool) -> Result<CodeKey, String>
             isa_bytes.extend_from_slice(b"opt_level=speed");
         }
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-        Backend::Hand => isa_bytes.extend_from_slice(&hand_isa()),
+        Backend::Hand => isa_bytes.extend_from_slice(&hand_isa(crate::hand::regmap::REGMAP_VERSION)),
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         Backend::Hand => return Err("the hand-written backend does not support this architecture".to_owned()),
     }
     Ok(key_from_parts(&isa_bytes, &layout_fingerprint(), block_timing))
 }
 
-/// The code generator's part of the hand-written backend's key (see [`code_key`]).
+/// The code generator's part of the hand-written backend's key (see [`code_key`]) with register map
+/// version `regmap_version`.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-fn hand_isa() -> Vec<u8> {
+fn hand_isa(regmap_version: u32) -> Vec<u8> {
     let mut isa = b"hand".to_vec();
-    isa.extend_from_slice(&crate::hand::regmap::REGMAP_VERSION.to_le_bytes());
+    isa.extend_from_slice(&regmap_version.to_le_bytes());
     isa.extend_from_slice(std::env::consts::ARCH.as_bytes());
     if cfg!(target_arch = "x86_64") {
         isa.extend_from_slice(b"sse2");
     }
     isa
+}
+
+/// The hand-written backend's [`code_key`] as a build with register map version `regmap_version`
+/// makes it.
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) fn hand_code_key(regmap_version: u32, block_timing: bool) -> CodeKey {
+    key_from_parts(&hand_isa(regmap_version), &layout_fingerprint(), block_timing)
 }
 
 /// The key from the code generator's description `isa`, the layout fingerprint `layout` (see

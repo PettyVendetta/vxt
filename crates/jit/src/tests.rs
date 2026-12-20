@@ -2933,6 +2933,45 @@ fn hand_ignores_a_cranelift_cache() {
     assert!(bus.mem == bus_i.mem, "RAM differs");
 }
 
+/// A cache file saved by a build with the register map's previous version (arm64 fragments that
+/// returned through x30) is not loaded: under this build's key the hand backend finds no entry,
+/// compiles everything and matches the interpreter.
+#[test]
+fn a_hand_cache_of_the_previous_regmap_version_is_not_loaded() {
+    use crate::code_cache::hand_code_key;
+    use crate::hand::regmap::REGMAP_VERSION;
+    const STEPS: u64 = 3_000;
+    // 2: arm64 fragments return through the entry stub's return slot.
+    assert!(REGMAP_VERSION >= 2, "the return convention changed in version 2");
+    let old = hand_code_key(REGMAP_VERSION - 1, false);
+    assert_eq!(hand_code_key(REGMAP_VERSION, false), code_key(Backend::Hand, false).unwrap());
+    assert_ne!(old, code_key(Backend::Hand, false).unwrap());
+    let file = CacheFile::new("regmap");
+    let program = [(0x1_0000, alu_loop_program())];
+    {
+        let (mut cpu, bus) = start_state(&program, &|_, _: &mut TestBus| {});
+        let mut host = TestHost { bus, advances: Vec::new() };
+        let mut jit = Jit::with_backend(Backend::Hand).expect("JIT");
+        jit.set_async(true).expect("compile worker");
+        jit.set_hot_after(1);
+        jit.attach_code_cache(CodeCache::open(&file.0, old, Backend::Hand, false, MacKey([7; 32])));
+        run_jit_async(&mut cpu, &mut host, &mut jit, STEPS, 1);
+        jit.wait_pending(&mut host.bus);
+        assert!(jit.stats.cache_saved > 0, "the run under the old key saved its blocks");
+    }
+    let reopened = CodeCache::open(&file.0, old, Backend::Hand, false, MacKey([7; 32]));
+    assert!(!reopened.is_empty(), "the old version's entries are in the file");
+    drop(reopened);
+    let (cpu, bus, totals, hand) = run_cached_on(Backend::Hand, &program, STEPS, &file, 1, false);
+    assert_eq!(hand.code_cache().expect("cache attached").len(), 0, "an entry of the old version was loaded");
+    assert_eq!(hand.stats.cache_installs, 0);
+    assert!(hand.stats.async_installs > 0, "the hand backend compiled its blocks");
+    let (cpu_i, bus_i, totals_i) = interpret(&program, STEPS);
+    assert_eq!(totals, totals_i, "cycles and steps differ");
+    assert_eq!(format!("{cpu:?}"), format!("{cpu_i:?}"), "CPU state differs");
+    assert!(bus.mem == bus_i.mem, "RAM differs");
+}
+
 /// A cache opened for `cache_backend` does not attach to a JIT on `other`, even under the key of
 /// `other`'s code (only the backend the cache records differs), and attaches to a JIT on
 /// `cache_backend`.

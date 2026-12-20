@@ -8,8 +8,10 @@
 //! Fragments are not functions: they share the stub's frame and the fixed register assignment of
 //! `regmap`, chain to each other with indirect jumps (so the return address into the stub stays
 //! valid), and leave the run with `ret`. On x86-64 a fragment keeps rsp where the stub's call left it
-//! (16-byte aligned, return address at `[rsp]`); on arm64 x30 holds the return address and helper
-//! calls save it around the call.
+//! (16-byte aligned, return address at `[rsp]`). On arm64 the stub stores the return point of its
+//! `blr` in a frame slot, and a fragment leaves with `ldr x30, [sp, #slot]; ret`: x30 is free for
+//! the emitter inside fragments (helper calls clobber it), and every `ret` still pairs with the
+//! stub's call, so the return-address stack predicts it.
 //!
 //! After the call the stub stores every pinned guest register back (`sr = sr & !1 | T`; FR into the
 //! bank `cpu.fpscr` selects), stores `ctx.cycles` / `ctx.steps`, restores the frame and returns 0,
@@ -270,6 +272,49 @@ mod tests {
         }
         assert!(host.synced >= 2, "both helper steps reached the host");
         assert_eq!(host.misaligned, 0, "the helper ran on a misaligned stack");
+    }
+
+    /// Helper calls between operations that need a temporary (x30 on arm64, which the calls
+    /// clobber): each call returns into the fragment, the operations after it run, and `leave`
+    /// returns to the stub, which stores the state. Interpreter steps on the same start give the rest.
+    #[test]
+    fn helper_calls_return_into_the_fragment_and_leave_returns_to_the_stub() {
+        let program = vec![
+            0xE37B, // mov #0x7b,r3
+            0xE0F1, // mov #-15,r0
+            0xE57F, // mov #0x7f,r5
+        ];
+        let setup = |cpu: &mut Cpu, _: &mut TestBus| {
+            let pattern = patterned_cpu(0, false, false);
+            cpu.r = pattern.r;
+        };
+        let (mut cpu_i, mut bus_i) = start_state(&[(0x0001_0000, program.clone())], &setup);
+        let mut cycles_i = 0u64;
+        for _ in 0..3 {
+            cycles_i += u64::from(cpu_i.step(&mut bus_i));
+        }
+        let r = |n| V::G(Gr::R(n));
+        let mut expect = cpu_i.clone();
+        expect.r[9] = expect.r[9].wrapping_add(0x0012_3457);
+        expect.r[10] = expect.r[10].wrapping_sub(0x0045_6789);
+        expect.r[11] ^= 0x1234_5678;
+        expect.r[12] = expect.r[9] | 0x0F0F_0F0F;
+        let (mut cpu, bus) = start_state(&[(0x0001_0000, program)], &setup);
+        let mut host = TestHost { bus, advances: Vec::new() };
+        let mut rig = Rig::new();
+        let code = Rig::build(0, |e| {
+            e.alu(Alu::Add, r(9), r(9), V::Imm(0x0012_3457));
+            e.call_helper(0x0001_0000, Saves::ALL);
+            e.alu(Alu::Sub, r(10), r(10), V::Imm(0x0045_6789));
+            e.call_helper(0x0001_0002, Saves::ALL);
+            e.alu(Alu::Xor, r(11), r(11), V::Imm(0x1234_5678));
+            e.call_helper(0x0001_0004, Saves::ALL);
+            e.alu(Alu::Or, r(12), r(9), V::Imm(0x0F0F_0F0F));
+            e.leave();
+        });
+        let out = rig.run(&code, &mut cpu, &mut host, FREE);
+        assert_eq!((out.steps, out.cycles), (3, cycles_i));
+        same(&cpu, &expect, "after the helper steps");
     }
 
     #[test]

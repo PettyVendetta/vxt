@@ -14,7 +14,9 @@
 //! - infrastructure: x19 ctx, x20 cpu, x21 `ram_map`, x22 cycles, x23 steps (callee-saved)
 //! - callee-saved guest homes x24–x28: R15, R14, R0, R4, T
 //! - caller-saved guest homes x4–x17: R1, R2, R3, R5–R13, PR, FPUL
-//! - scratch x0–x3 (`S(0..=3)`); x18 is never touched, x29/x30 hold the frame and the return address
+//! - scratch x0–x3 (`S(0..=3)`); x18 is never touched; x29 holds the frame
+//! - x30 is the emitter's own temporary inside fragments: the entry stub keeps the return point of
+//!   its call in a frame slot, and a fragment leaves with `ldr x30, [sp, #slot]; ret`
 //! - FR0–FR15 of the visible bank in v16–v31; FP scratch v0–v7
 //!
 //! **x86-64** (System V on every OS)
@@ -28,8 +30,9 @@ use std::mem::offset_of;
 
 use sh4::cpu::jit_layout as cpu_off;
 
-/// Version of the register assignment below; part of the code-cache key.
-pub(crate) const REGMAP_VERSION: u32 = 1;
+/// Version of the register assignment below and of the fragments' calling convention; part of the
+/// code-cache key. 2: arm64 fragments return through the entry stub's return slot, not x30.
+pub(crate) const REGMAP_VERSION: u32 = 2;
 
 /// A guest integer register: R0–R15 of the visible bank, the T bit (always 0 or 1 in its home), PR or
 /// FPUL.
@@ -196,7 +199,8 @@ mod tests {
         for g in Gr::ALL {
             if let Home::Host(r) = home(g) {
                 assert!(used.insert(r), "{g:?} shares host register {r}");
-                // x18 (arm64 platform register), x29/x30 (frame, return address), rsp: never homes.
+                // x18 (arm64 platform register), x29 (frame), x30 (the emitter's temporary), rsp:
+                // never homes.
                 #[cfg(target_arch = "aarch64")]
                 assert!(r < 29 && r != 18, "{g:?} in x{r}");
                 #[cfg(target_arch = "x86_64")]
