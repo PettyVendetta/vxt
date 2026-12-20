@@ -12,7 +12,9 @@
     reason = "HOME layout arithmetic on bounded 592-point content geometry"
 )]
 
-use nih_plug_egui::egui::{self, Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use nih_plug_egui::egui::{self, Align2, Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use zerosize_ui::metrics::SPACE_4;
+use zerosize_ui::{Type, paint_tracked, tracked_width};
 use vxt_engine::synth_state::{
     ANALOG_WAVES, CATEGORIES, CHORUS_TYPES, COSM_TYPES, MFX_TYPES, MOD_TYPES, OscState, REVERB_TYPES, SynthCatalog, addr_cosm,
     addr_zone, dt1_biased, dt1_nib4_biased, dt1_u7,
@@ -21,7 +23,7 @@ use vxt_engine::synth_state::{
 use super::kit::{self, RingSize, RingSpec};
 use super::page_filter::{TB_RESONANCE_DEFAULT, cosm_default};
 use super::random_run::{Progress, RunKind};
-use super::theme::{self, font_mono, font_ui_bold};
+use super::theme;
 use super::{CosmSel, NativeAction, NativeUiState, OscSel, Page, page_amp, typed};
 
 /// One of the eight E1–E8 controls.
@@ -194,7 +196,7 @@ enum Hop {
     Fx,
 }
 
-/// Draw the HOME page inside `rect` (the 592 × 416 content area between the status and nav lines).
+/// Draw the HOME page inside `rect` (the 1200 × 780 content area between the status and nav lines).
 #[allow(clippy::too_many_lines, reason = "one screen: number, signal path and E1-E8 rings laid out in order")]
 pub fn draw(
     ui: &mut egui::Ui,
@@ -207,27 +209,25 @@ pub fn draw(
     let top = rect.top();
     let right = rect.right();
 
-    // 1. Patch number in big numerals between thin chevrons, the name beside it
-    let num_cy = top + 60.0;
+    // 1. Patch number in big numerals between chevrons, the name beside it
+    let num_cy = top + 96.0;
     let num_text = format!("{:03}", state.local.patch_num + 1);
-    let num_font = font_mono(ui.painter(), 96.0);
-    let num_w = kit::text_width(ui.painter(), &num_font, &num_text);
-    let num_x = left + 40.0;
-    let num_r = Rect::from_min_size(Pos2::new(num_x, num_cy - 52.0), Vec2::new(num_w, 104.0));
-    let prev_r = Rect::from_min_size(Pos2::new(left, num_cy - 24.0), Vec2::new(32.0, 48.0));
-    let next_r = Rect::from_min_size(Pos2::new(num_r.right() + 8.0, num_cy - 24.0), Vec2::new(32.0, 48.0));
+    let num_x = left + NUMERAL_X;
+    let num_w = tracked_width(ui.painter(), Type::PATCH_NUMBER, &num_text);
+    let num_at = Rect::from_min_size(Pos2::new(num_x, num_cy - NUMERAL_H / 2.0), Vec2::new(num_w, NUMERAL_H));
+    let prev_r = Rect::from_min_size(Pos2::new(left, num_cy - CHEVRON_H / 2.0), Vec2::new(CHEVRON_W, CHEVRON_H));
+    let next_r = Rect::from_min_size(Pos2::new(num_at.right() + SPACE_4, num_cy - CHEVRON_H / 2.0), Vec2::new(CHEVRON_W, CHEVRON_H));
 
     for (r, dir, delta, id) in [(prev_r, -1i8, -1i32, "home_prev"), (next_r, 1i8, 1i32, "home_next")] {
         let resp = ui.interact(r, ui.id().with(id), Sense::click());
         let col = if resp.hovered() { theme::INK } else { theme::INK_SEC };
-        draw_thin_chevron(ui.painter(), r.center(), dir, col);
+        kit::draw_chevron(ui.painter(), r.center(), dir, col);
         if resp.clicked() {
             step_patch(state, actions, catalog, delta);
         }
     }
 
-    let num_resp = ui.interact(num_r, ui.id().with("home_num"), Sense::click());
-    let num_at = kit::numeral_rect(ui.painter(), Pos2::new(num_x, num_cy), Align2::LEFT_CENTER, &num_text, 96.0);
+    let num_resp = ui.interact(num_at, ui.id().with("home_num"), Sense::click());
     let num_double = num_resp.double_clicked() && !ui.input(|i| i.modifiers.alt);
     let typed_patch = page_amp::numeral_entry(
         ui,
@@ -240,30 +240,31 @@ pub fn draw(
     );
     let patch_open = typed::is_open(ui.ctx(), page_amp::drag_key(ui, "home_patch"));
     if !patch_open {
-        ui.painter().text(Pos2::new(num_x, num_cy), Align2::LEFT_CENTER, &num_text, num_font, theme::INK);
+        paint_tracked(ui.painter(), Pos2::new(num_x, num_cy), Align2::LEFT_CENTER, &num_text, Type::PATCH_NUMBER, theme::INK);
     }
     if let Some(patch) = typed_patch {
         state.select_patch(actions, patch as u16, catalog);
     }
 
-    // The name column sits on the 8 px grid, right of the largest (3-digit) number and its chevrons.
-    let name_x = left + 272.0;
-    let name_r = Rect::from_min_max(Pos2::new(name_x, top + 24.0), Pos2::new(right, top + 92.0));
+    // The name column sits right of the largest (3-digit) number and its chevrons.
+    let name_x = left + NAME_X;
+    let name_r = Rect::from_min_max(Pos2::new(name_x, top + 20.0), Pos2::new(right, top + 112.0));
     let name_resp = ui.interact(name_r, ui.id().with("home_name"), Sense::click());
     let title = if state.local.patch_name.is_empty() { "Init Patch".to_owned() } else { state.local.patch_name.clone() };
-    let painter = ui.painter();
-    // Long names shrink to 18 pt at the least, then end in an ellipsis: never clipped mid-glyph.
-    let (title, name_size) = kit::fit_name(painter, &title, name_r.width(), 28.0, 18.0);
-    painter.text(
-        Pos2::new(name_x, top + 40.0),
+    let painter = ui.painter().clone();
+    // Long names shrink to 32 pt at the least, then end in an ellipsis: never clipped mid-glyph.
+    let (title, title_style) = zerosize_ui::text::fit(&painter, Type::TITLE, &title, name_r.width(), 32.0);
+    paint_tracked(
+        &painter,
+        Pos2::new(name_x, top + 52.0),
         Align2::LEFT_CENTER,
         &title,
-        font_ui_bold(painter, name_size),
+        title_style,
         if name_resp.hovered() { theme::INK_SEC } else { theme::INK },
     );
     let category = CATEGORIES.get(usize::from(state.local.category)).copied().unwrap_or("Patch").to_uppercase();
-    let _ = kit::spaced_label(painter, Pos2::new(name_x, top + 72.0), Align2::LEFT_CENTER, &category, 8.0, 1.6, theme::INK_SEC);
-    random_row(ui, name_x, right, top + 92.0, state, catalog);
+    paint_tracked(&painter, Pos2::new(name_x, top + 96.0), Align2::LEFT_CENTER, &category, Type::CAPTION, theme::INK_SEC);
+    random_row(ui, name_x, right, top + 140.0, state, catalog);
 
     if name_resp.clicked() {
         state.page = Page::Patches;
@@ -282,13 +283,13 @@ pub fn draw(
         }
     }
 
-    // 2. Signal path, centred in the band between the header and the E1–E8 rings. Under each node the
+    // 2. Signal path, centred in the band between the name and the E1–E8 rings. Under each node the
     // module's current type in tiny grey caps (muted when the module is off). OSC 1 and OSC 2 are
     // stacked in the first column.
     let divider_y = rect.bottom() - RingSize::Large.slot_height() - 52.0;
-    let band_top = top + 112.0;
-    let band_bot = divider_y - 12.0;
-    let y_c = (band_top + band_bot) * 0.5 - 14.0;
+    let band_top = top + 184.0;
+    let band_bot = divider_y - 24.0;
+    let y_c = f32::midpoint(band_top, band_bot) - 20.0;
     let col_w = (right - left) / 6.0;
     let col_x = |i: usize| left + col_w * (i as f32 + 0.5);
     let z = state.local.zones[usize::from(state.active_zone)];
@@ -299,23 +300,23 @@ pub fn draw(
     ui.painter().line_segment([Pos2::new(col_x(0), y_c), Pos2::new(col_x(5), y_c)], Stroke::new(1.0_f32, theme::HAIRLINE));
 
     let mut hop: Option<Hop> = None;
-    let osc_cy = [y_c - 26.0, y_c + 26.0];
-    let osc_text_x = col_x(0) + 24.0;
-    let osc_caption_w = col_x(1) - osc_text_x - 6.0;
-    let osc_hit = |cy: f32| Rect::from_min_max(Pos2::new(col_x(0) - 14.0, cy - 14.0), Pos2::new(col_x(0) + 90.0, cy + 16.0));
+    let osc_cy = [y_c - 44.0, y_c + 44.0];
+    let osc_text_x = col_x(0) + 48.0;
+    let osc_caption_w = col_x(1) - osc_text_x - 12.0;
+    let osc_hit = |cy: f32| Rect::from_min_max(Pos2::new(col_x(0) - 32.0, cy - 32.0), Pos2::new(col_x(0) + 112.0, cy + 32.0));
     for (i, (id, label, osc, sel)) in [("osc1", "OSC 1", z.osc1, OscSel::One), ("osc2", "OSC 2", z.osc2, OscSel::Two)].into_iter().enumerate() {
         let cy = osc_cy[i];
-        if path_node(ui, id, Pos2::new(col_x(0), cy), label, Pos2::new(osc_text_x, cy - 6.0), Align2::LEFT_CENTER, osc.sw, osc_hit(cy), zone_pulse) {
+        if path_node(ui, id, Pos2::new(col_x(0), cy), label, Pos2::new(osc_text_x, cy - 10.0), Align2::LEFT_CENTER, osc.sw, osc_hit(cy), zone_pulse) {
             hop = Some(Hop::Osc(sel));
         }
         let text = osc_type_name(&osc, catalog);
-        module_caption(ui.painter(), Pos2::new(osc_text_x, cy + 9.0), Align2::LEFT_CENTER, &text, osc_caption_w, osc.sw);
+        module_caption(ui.painter(), Pos2::new(osc_text_x, cy + 12.0), Align2::LEFT_CENTER, &text, osc_caption_w, osc.sw);
     }
 
     let single = |i: usize| {
         let c = Pos2::new(col_x(i), y_c);
-        let hit = Rect::from_min_max(Pos2::new(c.x - 40.0, c.y - 16.0), Pos2::new(c.x + 40.0, c.y + 50.0));
-        (c, hit, Pos2::new(c.x, c.y + 25.0), Pos2::new(c.x, c.y + 39.0))
+        let hit = Rect::from_min_max(Pos2::new(c.x - 72.0, c.y - 36.0), Pos2::new(c.x + 72.0, c.y + 84.0));
+        (c, hit, Pos2::new(c.x, c.y + 46.0), Pos2::new(c.x, c.y + 68.0))
     };
     let caption_w = col_w - 8.0;
     let (c, hit, lp, cp) = single(1);
@@ -374,7 +375,7 @@ pub fn draw(
         let cx = left + slot_w * (i as f32 + 0.5);
         let slot = Rect::from_min_size(Pos2::new(left + slot_w * i as f32, ring_top), Vec2::new(slot_w, RingSize::Large.slot_height()));
         let tag = format!("E{} {}", i + 1, v.group);
-        let _ = kit::spaced_label(ui.painter(), Pos2::new(cx, ring_top - 14.0), Align2::CENTER_CENTER, &tag, 7.5, 1.0, theme::INK_SEC);
+        paint_tracked(ui.painter(), Pos2::new(cx, ring_top - 14.0), Align2::CENTER_CENTER, &tag, Type::CAPTION, theme::INK_SEC);
         let spec = RingSpec { label: v.label, value: v.value, min: v.min, max: v.max, default: v.default, signed: v.signed, entry_at: None };
         if let Some(nv) = kit::value_ring(ui, &format!("home_e{}", i + 1), slot, RingSize::Large, &spec) {
             apply(state, actions, enc, nv);
@@ -382,9 +383,15 @@ pub fn draw(
     }
 }
 
-/// Tiny caption size and tracking for the module names under the signal path.
-const CAPTION_SIZE: f32 = 7.0;
-const CAPTION_SPACING: f32 = 0.6;
+/// Patch number: the numeral's height, its left end, and the chevrons beside it.
+const NUMERAL_H: f32 = 128.0;
+const NUMERAL_X: f32 = 56.0;
+const CHEVRON_W: f32 = 40.0;
+const CHEVRON_H: f32 = 64.0;
+/// Left end of the name column: right of the largest number and its chevrons.
+const NAME_X: f32 = 376.0;
+/// Radius of a signal-path node: the kit's node, 56 pt across.
+const NODE_R: f32 = 28.0;
 
 /// Name of the oscillator's current source: the analog wave, the PCM wave or "EXT IN".
 fn osc_type_name(osc: &OscState, catalog: Option<&SynthCatalog>) -> String {
@@ -418,29 +425,12 @@ fn fx_names(local: &vxt_engine::synth_state::SynthState) -> String {
     if names.is_empty() { "OFF".to_owned() } else { names.join(" · ").to_uppercase() }
 }
 
-/// Shrink `text` to fit `max_w` at the caption size, ending in an ellipsis when it still does not.
-fn fit_caps(painter: &egui::Painter, text: &str, max_w: f32) -> String {
-    let font = font_mono(painter, CAPTION_SIZE);
-    let width = |s: &str| kit::text_width(painter, &font, s) + CAPTION_SPACING * s.chars().count().saturating_sub(1) as f32;
-    if width(text) <= max_w {
-        return text.to_owned();
-    }
-    let mut chars: Vec<char> = text.chars().collect();
-    while !chars.is_empty() {
-        chars.pop();
-        let candidate: String = chars.iter().collect::<String>() + "…";
-        if width(&candidate) <= max_w {
-            return candidate;
-        }
-    }
-    "…".to_owned()
-}
-
-/// Tiny grey caption under a signal path node: the module's current type. Muted when it is off.
+/// Tiny grey caption under a signal path node: the module's current type, ellipsised to `max_w`. Muted
+/// when the module is off.
 fn module_caption(painter: &egui::Painter, pos: Pos2, align: Align2, text: &str, max_w: f32, on: bool) {
-    let shown = fit_caps(painter, &text.to_uppercase(), max_w);
+    let shown = zerosize_ui::text::ellipsize(painter, Type::SUBLABEL, &text.to_uppercase(), max_w);
     let color = if on { theme::INK_SEC } else { theme::INK_MUTED };
-    let _ = kit::spaced_label(painter, pos, align, &shown, CAPTION_SIZE, CAPTION_SPACING, color);
+    paint_tracked(painter, pos, align, &shown, Type::SUBLABEL, color);
 }
 
 fn step_patch(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, catalog: Option<&SynthCatalog>, delta: i32) {
@@ -492,7 +482,7 @@ fn path_node(
     let resp = ui.interact(hit, ui.id().with(("home_path", id)), Sense::click());
     let hot = resp.hovered();
     let painter = ui.painter();
-    painter.circle_filled(center, 13.0, theme::VOID);
+    painter.circle_filled(center, NODE_R, theme::VOID);
     let ring: Color32 = if let Some(c) = busy {
         c
     } else if on {
@@ -502,9 +492,9 @@ fn path_node(
     } else {
         theme::HAIRLINE_HI
     };
-    painter.circle_stroke(center, 13.0, Stroke::new(1.0_f32, ring));
+    painter.circle_stroke(center, NODE_R, Stroke::new(1.0_f32, ring));
     if let Some(c) = busy.or(on.then_some(theme::INK)) {
-        painter.circle_filled(center, 3.0, c);
+        painter.circle_filled(center, 6.0, c);
     }
     let caption = busy.unwrap_or(if on {
         theme::INK
@@ -513,7 +503,7 @@ fn path_node(
     } else {
         theme::INK_MUTED
     });
-    let _ = kit::spaced_label(painter, label_pos, label_align, label, 8.0, 1.4, caption);
+    paint_tracked(painter, label_pos, label_align, label, Type::BUTTON, caption);
     resp.clicked()
 }
 
@@ -563,17 +553,7 @@ pub(crate) fn roll_seed() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 
-/// Thin two-stroke chevron (`dir`: `-1` left, `1` right) centred at `c`.
-fn draw_thin_chevron(painter: &egui::Painter, c: Pos2, dir: i8, color: Color32) {
-    let s = 6.0_f32;
-    let d = if dir < 0 { 1.0 } else { -1.0 };
-    let pts = vec![
-        Pos2::new(c.x + d * s * 0.5, c.y - s),
-        Pos2::new(c.x - d * s * 0.5, c.y),
-        Pos2::new(c.x + d * s * 0.5, c.y + s),
-    ];
-    painter.add(Shape::line(pts, Stroke::new(1.2_f32, color)));
-}
+
 
 #[cfg(test)]
 mod tests {
@@ -670,7 +650,7 @@ mod tests {
         st.sync_from_engine(Some(loaded), false);
         st.local.zones[0].osc1.time = 40; // scrolled away from the loaded value
 
-        let rect = Rect::from_min_size(Pos2::new(24.0, 24.0), Vec2::new(592.0, 416.0));
+        let rect = Rect::from_min_size(Pos2::new(40.0, 100.0), Vec2::new(1200.0, 780.0));
         // E1 is the first of eight rings across the bottom of the page (see `draw`).
         let slot_w = rect.width() / 8.0;
         let ring_top = rect.bottom() - RingSize::Large.slot_height() - 16.0;
@@ -708,7 +688,7 @@ mod tests {
         use nih_plug_egui::egui::Modifiers;
         use vxt_engine::synth_state::midi_select_patch;
 
-        let rect = Rect::from_min_size(Pos2::new(24.0, 24.0), Vec2::new(592.0, 416.0));
+        let rect = Rect::from_min_size(Pos2::new(40.0, 100.0), Vec2::new(1200.0, 780.0));
         let mut st = NativeUiState::default();
         let mut s = Screen::new();
         let root = home_frame(&mut s, &mut st, rect, vec![], Modifiers::NONE).1;

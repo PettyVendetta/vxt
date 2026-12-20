@@ -1,5 +1,6 @@
-//! Native HD synth editor rendered with `egui` vector primitives: a 24 px status line, six pages
-//! (HOME, PATCHES, OSC, FILTER, AMP, FX) in a 640 × 416 body, and a 40 px navigation line.
+//! Native HD synth editor rendered with `egui` vector primitives: a 60 px status line, the pages
+//! (HOME, PATCHES, OSC, FILTER, AMP, FX, MATRIX, ANALYZER) in a 1200 × 780 body, and an 80 px
+//! navigation line, all on the UI kit's 1280 × 960 canvas.
 //!
 //! Draws directly inside the `640×480` screen well, reading live patch state from
 //! `vxt_engine::SynthState` and writing all edits as Roland `SysEx` `DT1` and MIDI Bank Select +
@@ -32,14 +33,15 @@ pub(crate) mod typed;
 
 use std::time::{Duration, Instant};
 
-use nih_plug_egui::egui::{self, Align2, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
+use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use zerosize_ui::metrics::{BUTTON_H, SPACE_2, SPACE_3, SPACE_6};
+use zerosize_ui::{KnobStyle, Type, paint_ring, paint_tracked, tracked_width};
 use vxt_engine::synth_state::{
     SynthCatalog, SynthState, dt1_biased, dt1_nib4_u16, dt1_u7, midi_select_patch,
 };
 
 use crate::controller::ControllerEdit;
 use crate::gain::{self, Gain, GainEdit};
-use theme::font_mono;
 
 use crate::analyzer::analysis::Analyzer;
 use page_analyzer::PageState;
@@ -457,17 +459,26 @@ pub(crate) const BODY_MARGIN: f32 = zerosize_ui::metrics::SPACE_10;
 const PAGE_TOP: f32 = zerosize_ui::metrics::SPACE_10;
 /// Height of the sub-selector row above OSC and FILTER pages.
 const SELECTOR_H: f32 = 48.0;
-/// Gap between status line items.
-const STATUS_GAP: f32 = 9.0;
-/// Widths of the level cells (`IN`, `OUT`: the label, then the ring), their height and the gap
-/// between the two. Each is just wide enough for its label, as the V-Synth status line is full.
-const LEVEL_CELL_W: [f32; 2] = [24.0, 28.0];
-const LEVEL_CELL_H: f32 = 16.0;
-const LEVEL_CELL_GAP: f32 = 6.0;
+/// Gap between status line items: the kit's `SPACE_6`.
+const STATUS_GAP: f32 = SPACE_6;
+/// Gap between a status-line caption and the value or control after it.
+const CAPTION_GAP: f32 = SPACE_3;
+/// Height of a status-line value's box, for the typed field and the hover.
+const STATUS_TEXT_H: f32 = 24.0;
+/// Width of a stepper's chevron hit area.
+const CHEVRON_W: f32 = 16.0;
+/// Widths of the level cells (`IN`, `OUT`: the label on the left, the ring at the right), their height
+/// and the gap between the two. The rings are twice the old size, so the cells are too.
+const LEVEL_CELL_W: [f32; 2] = [52.0, 60.0];
+const LEVEL_CELL_H: f32 = 32.0;
+const LEVEL_CELL_GAP: f32 = SPACE_3;
 /// Radius of a level ring, to its centre line.
-const LEVEL_RING_R: f32 = 6.0;
+const LEVEL_RING_R: f32 = 12.0;
 /// Width the level rings take in a status line, with the gap that follows them.
 pub(crate) const LEVEL_RINGS_SPAN: f32 = LEVEL_CELL_W[0] + LEVEL_CELL_W[1] + LEVEL_CELL_GAP + STATUS_GAP;
+/// The widths of the system keys (`LCD`, SETUP, PANIC) and of their group.
+pub(crate) const SYSTEM_KEY_WIDTHS: [f32; 3] = [56.0, 40.0, 40.0];
+pub(crate) const SYSTEM_KEYS_W: f32 = SYSTEM_KEY_WIDTHS[0] + SYSTEM_KEY_WIDTHS[1] + SYSTEM_KEY_WIDTHS[2];
 
 /// The navigation item of SETUP: the ninth, after the editor's eight pages.
 pub(crate) const SETUP_ITEM: usize = 8;
@@ -576,15 +587,33 @@ pub fn draw(
     (actions, content)
 }
 
+/// Pitch of the zone dots under the status line's zone indicator.
+const ZONE_DOT_PITCH: f32 = 10.0;
+
+/// A status-line caption (`Type::CAPTION`, tracked) with its left end at `pos`, in `color`. Returns its width.
+fn status_caption(painter: &egui::Painter, pos: Pos2, text: &str, color: Color32) -> f32 {
+    paint_tracked(painter, pos, Align2::LEFT_CENTER, text, Type::CAPTION, color).width()
+}
+
+/// Width of a status-line value (`Type::READOUT`).
+fn status_readout_width(painter: &egui::Painter, text: &str) -> f32 {
+    tracked_width(painter, Type::READOUT, text)
+}
+
+/// The box a status-line value `width` wide at `x` takes, centred on `cy`: where a typed field centres.
+fn status_text_rect(x: f32, cy: f32, width: f32) -> Rect {
+    Rect::from_min_size(Pos2::new(x, cy - STATUS_TEXT_H / 2.0), Vec2::new(width, STATUS_TEXT_H))
+}
+
 /// Under the status line's zone indicator: 16 dots, one per zone, filled ACCENT once the writes of
 /// that zone have been sent during a roll or an undo.
 fn zone_dots(ui: &egui::Ui, status: Rect, progress: &random_run::Progress) {
     let painter = ui.painter();
-    let y = status.bottom() + 5.0;
+    let y = status.bottom() + 6.0;
     for (i, &done) in progress.zones_done.iter().enumerate() {
-        let x = status.left() + BODY_MARGIN + 6.0 * i as f32;
+        let x = status.left() + BODY_MARGIN + ZONE_DOT_PITCH * i as f32;
         let color = if done { theme::ACCENT } else { theme::TRACK };
-        painter.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(4.0, 2.0)), CornerRadius::ZERO, color);
+        painter.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(6.0, 3.0)), CornerRadius::ZERO, color);
     }
 }
 
@@ -618,29 +647,27 @@ fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, ac
     x = zone.end + STATUS_GAP;
 
     // Structure: `STRUCT 1 2 3`
-    let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "STRUCT", 7.5, 1.0, theme::INK_SEC);
-    let seg_x = x + cap + 6.0;
+    let seg_x = x + status_caption(&painter, Pos2::new(x, cy), "STRUCT", theme::INK_SEC) + CAPTION_GAP;
     let structure = usize::from(state.local.zones[zi].structure);
-    if let Some(ns) = kit::segment(ui, "status_struct", Pos2::new(seg_x, cy), &["1", "2", "3"], structure, zerosize_ui::Type::SEGMENT) {
+    if let Some(ns) = kit::segment(ui, "status_struct", Pos2::new(seg_x, cy), &["1", "2", "3"], structure, Type::SEGMENT) {
         let bytes = page_osc::structure_write(state, ns as u8);
         state.emit(actions, bytes);
     }
-    x = seg_x + kit::segment_width(&painter, &["1", "2", "3"], zerosize_ui::Type::SEGMENT) + STATUS_GAP;
+    x = seg_x + kit::segment_width(&painter, &["1", "2", "3"], Type::SEGMENT) + STATUS_GAP;
 
     // Mono / poly
     let mp_opts = ["MONO", "POLY"];
-    if let Some(mp) = kit::segment(ui, "status_mp", Pos2::new(x, cy), &mp_opts, usize::from(state.local.mono_poly), zerosize_ui::Type::SEGMENT) {
+    if let Some(mp) = kit::segment(ui, "status_mp", Pos2::new(x, cy), &mp_opts, usize::from(state.local.mono_poly), Type::SEGMENT) {
         let bytes = page_osc::mono_poly_write(state, mp as u8);
         state.emit(actions, bytes);
     }
-    x += kit::segment_width(&painter, &mp_opts, zerosize_ui::Type::SEGMENT) + STATUS_GAP;
+    x += kit::segment_width(&painter, &mp_opts, Type::SEGMENT) + STATUS_GAP;
 
     // Tempo: drag or scroll over `BPM 120.0`
-    let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "BPM", 7.5, 1.0, theme::INK_SEC);
+    let cap_w = status_caption(&painter, Pos2::new(x, cy), "BPM", theme::INK_SEC);
     let tempo_txt = tenths_text(i32::from(state.local.tempo_x10));
-    let val_font = font_mono(&painter, 9.5);
-    let val_x = x + cap + 6.0;
-    let val_w = kit::text_width(&painter, &val_font, &tempo_txt);
+    let val_x = x + cap_w + CAPTION_GAP;
+    let val_w = status_readout_width(&painter, &tempo_txt);
     let tempo_r = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(val_x + val_w + 2.0, rect.bottom()));
     let tempo_resp = ui.interact(tempo_r, ui.id().with("status_tempo"), Sense::click_and_drag());
     let tempo_key = status_typing_key(ui, "status_tempo");
@@ -673,20 +700,15 @@ fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, ac
             }
         }
     }
-    let tempo_value_r = kit::numeral_rect(&painter, Pos2::new(val_x, cy), Align2::LEFT_CENTER, &tempo_txt, 9.5);
+    let tempo_value_r = status_text_rect(val_x, cy, val_w);
     let open = (tempo_resp.double_clicked() && !ui.input(|i| i.modifiers.alt)).then(|| tempo_txt.clone());
     if let Some(v) = typed::entry(ui, tempo_key, open, tempo_value_r, &|t| typed::read(t, 200, 2500, &tenths_text)) {
         set_tempo(state, actions, v);
     }
     let tempo_hot = tempo_resp.hovered() || tempo_resp.dragged();
     if !typed::is_open(ui.ctx(), tempo_key) {
-        painter.text(
-            Pos2::new(val_x, cy),
-            Align2::LEFT_CENTER,
-            tempo_txt,
-            val_font,
-            if tempo_hot { theme::ACCENT } else { theme::INK },
-        );
+        let color = if tempo_hot { theme::ACCENT } else { theme::INK };
+        paint_tracked(&painter, Pos2::new(val_x, cy), Align2::LEFT_CENTER, &tempo_txt, Type::READOUT, color);
     }
     x = tempo_r.right() + STATUS_GAP;
 
@@ -725,16 +747,18 @@ fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, ac
 }
 
 /// The keys at the status line's right end, one outlined group: `LCD` (the firmware's own screen,
-/// for its utilities), SETUP (a gear whose hub is the engine's light) and PANIC (all notes off).
+/// for its utilities), SETUP (a gear whose hub is the engine's light) and PANIC (all notes off). The
+/// group is a kit button's height, centred in `rect`, and the level rings sit to its left.
 pub(crate) fn system_keys(ui: &mut egui::Ui, rect: Rect, engine: &EngineInfo, actions: &mut Vec<NativeAction>) {
-    const WIDTHS: [f32; 3] = [34.0, 25.0, 25.0];
     let painter = ui.painter().clone();
     let cy = rect.center().y;
-    let total: f32 = WIDTHS.iter().sum();
-    let group = Rect::from_min_size(Pos2::new(rect.right() - BODY_MARGIN - total, cy - 8.0), Vec2::new(total, 16.0));
+    let group = Rect::from_min_size(
+        Pos2::new(rect.right() - BODY_MARGIN - SYSTEM_KEYS_W, cy - BUTTON_H / 2.0),
+        Vec2::new(SYSTEM_KEYS_W, BUTTON_H),
+    );
     let mut x = group.left();
     let mut cells = [Rect::NOTHING; 3];
-    for (cell, w) in cells.iter_mut().zip(WIDTHS) {
+    for (cell, w) in cells.iter_mut().zip(SYSTEM_KEY_WIDTHS) {
         *cell = Rect::from_min_size(Pos2::new(x, group.top()), Vec2::new(w, group.height()));
         x += w;
     }
@@ -752,22 +776,22 @@ pub(crate) fn system_keys(ui: &mut egui::Ui, rect: Rect, engine: &EngineInfo, ac
     painter.rect_stroke(group, CornerRadius::same(2), Stroke::new(1.0_f32, theme::HAIRLINE_HI), StrokeKind::Inside);
     for divider in [lcd.right(), setup.right()] {
         painter.line_segment(
-            [Pos2::new(divider, group.top() + 3.0), Pos2::new(divider, group.bottom() - 3.0)],
+            [Pos2::new(divider, group.top() + 6.0), Pos2::new(divider, group.bottom() - 6.0)],
             Stroke::new(1.0_f32, theme::HAIRLINE_HI),
         );
     }
     let ink = |resp: &egui::Response| if resp.hovered() { theme::ACCENT } else { theme::INK_SEC };
 
-    painter.text(lcd.center(), Align2::CENTER_CENTER, "LCD", font_mono(&painter, 7.5), ink(&lcd_resp));
+    paint_tracked(&painter, lcd.center(), Align2::CENTER_CENTER, "LCD", Type::CAPTION, ink(&lcd_resp));
 
     // SETUP: an eight-toothed gear; its hub is the engine's light.
     let c = setup.center();
-    let gear = Stroke::new(1.1_f32, ink(&setup_resp));
-    painter.circle_stroke(c, 3.6, gear);
+    let gear = Stroke::new(1.4_f32, ink(&setup_resp));
+    painter.circle_stroke(c, 6.0, gear);
     for i in 0..8 {
         let a = i as f32 * std::f32::consts::FRAC_PI_4;
         let dir = Vec2::angled(a);
-        painter.line_segment([c + dir * 3.6, c + dir * 5.6], Stroke::new(1.6_f32, ink(&setup_resp)));
+        painter.line_segment([c + dir * 6.0, c + dir * 10.0], Stroke::new(2.2_f32, ink(&setup_resp)));
     }
     let light = match engine.light {
         EngineLight::Idle => theme::INK_MUTED,
@@ -775,12 +799,12 @@ pub(crate) fn system_keys(ui: &mut egui::Ui, rect: Rect, engine: &EngineInfo, ac
         EngineLight::Ready => theme::INK,
         EngineLight::Warn => egui::Color32::from_rgb(0xE0, 0x36, 0x2A),
     };
-    painter.circle_filled(c, 1.5, light);
+    painter.circle_filled(c, 2.5, light);
 
     // PANIC: a stop square in a ring.
     let c = panic.center();
-    painter.circle_stroke(c, 5.2, Stroke::new(1.1_f32, ink(&panic_resp)));
-    painter.rect_filled(Rect::from_center_size(c, Vec2::splat(4.0)), CornerRadius::ZERO, ink(&panic_resp));
+    painter.circle_stroke(c, 9.0, Stroke::new(1.4_f32, ink(&panic_resp)));
+    painter.rect_filled(Rect::from_center_size(c, Vec2::splat(7.0)), CornerRadius::ZERO, ink(&panic_resp));
 
     if lcd_resp.clicked() {
         actions.push(NativeAction::SwitchToLcd);
@@ -814,14 +838,12 @@ pub(crate) fn compiling_label(percent: f32) -> String {
 /// beneath does not cover it, and its hover says why the CPU runs high.
 fn compiling_pill(ui: &mut egui::Ui, keys: Rect, percent: f32) {
     let text = compiling_label(percent);
-    let font = font_mono(ui.painter(), 7.5);
-    let text_width = ui.painter().layout_no_wrap(text.clone(), font.clone(), theme::ACCENT).size().x;
-    let width = text_width + 16.0;
-    let rect = Rect::from_min_size(Pos2::new(keys.right() - width, keys.bottom() + 8.0), Vec2::new(width, 18.0));
+    let width = tracked_width(ui.painter(), Type::STATUS, &text) + 24.0;
+    let rect = Rect::from_min_size(Pos2::new(keys.right() - width, keys.bottom() + 8.0), Vec2::new(width, 24.0));
     let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.id().with("compiling_pill")));
     painter.rect_filled(rect, CornerRadius::same(2), theme::with_alpha(theme::VOID, 230));
     painter.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0_f32, theme::HAIRLINE_HI), StrokeKind::Inside);
-    painter.text(rect.center(), Align2::CENTER_CENTER, text, font, theme::ACCENT);
+    paint_tracked(&painter, rect.center(), Align2::CENTER_CENTER, &text, Type::STATUS, theme::ACCENT);
     let fill = (rect.width() - 2.0) * percent.clamp(0.0, 100.0) / 100.0;
     let bar = Rect::from_min_size(Pos2::new(rect.left() + 1.0, rect.bottom() - 3.0), Vec2::new(fill, 2.0));
     painter.rect_filled(bar, CornerRadius::ZERO, theme::ACCENT);
@@ -858,21 +880,12 @@ fn level_rings(ui: &mut egui::Ui, right: f32, cy: f32, levels: &[Level; 2], acti
 
         let hot = resp.hovered() || resp.dragged();
         let shown = gain::shown(ui, &resp, level.normalized);
-        painter.text(
-            Pos2::new(cell.left(), cell.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            font_mono(&painter, 7.5),
-            if hot { theme::ACCENT } else { theme::INK_SEC },
-        );
+        paint_tracked(&painter, Pos2::new(cell.left(), cell.center().y), Align2::LEFT_CENTER, label, Type::CAPTION, if hot { theme::ACCENT } else { theme::INK_SEC });
+        // The kit's knob drawn at the cell's right end: 0 dB is the top, the arc runs from there to the
+        // level, left for a cut, right for a boost.
         let centre = Pos2::new(cell.right() - LEVEL_RING_R, cell.center().y);
-        let track = Stroke::new(1.0_f32, theme::HAIRLINE_HI);
-        painter.add(Shape::line(ring_arc(centre, LEVEL_RING_R, -135.0, 135.0), track));
-        let value = Stroke::new(1.5_f32, theme::ACCENT);
-        // 0 dB is the top: the arc runs from there to the level, left for a cut, right for a boost.
-        painter.add(Shape::line(ring_arc(centre, LEVEL_RING_R, 0.0, gain::degrees(shown)), value));
-        let tip = ring_point(centre, LEVEL_RING_R - 1.0, gain::degrees(shown));
-        painter.line_segment([centre, tip], Stroke::new(1.0_f32, theme::INK));
+        let frac = (gain::degrees(shown) + 135.0) / 270.0;
+        paint_ring(&painter, &theme::SKIN, centre, LEVEL_RING_R, frac, 0.5, hot, KnobStyle::Dot);
 
         resp.on_hover_text(format!("{label} {} · drag or scroll, double-click to type, Alt-click for 0 dB", level.text));
         x += w + LEVEL_CELL_GAP;
@@ -882,9 +895,8 @@ fn level_rings(ui: &mut egui::Ui, right: f32, cy: f32, levels: &[Level; 2], acti
 /// A status line on/off switch drawn as a segment option: orange when on. Returns whether it was
 /// clicked and the x where it ends.
 fn status_switch(ui: &mut egui::Ui, id: &str, x: f32, cy: f32, label: &str, on: bool) -> (bool, f32) {
-    const SIZE: f32 = 9.0;
-    let w = kit::segment_width(ui.painter(), &[label], zerosize_ui::Type::SEGMENT);
-    let hit = Rect::from_min_max(Pos2::new(x - 4.0, cy - SIZE), Pos2::new(x + w + 4.0, cy + SIZE));
+    let w = kit::segment_width(ui.painter(), &[label], Type::SEGMENT);
+    let hit = Rect::from_min_max(Pos2::new(x - SPACE_2, cy - BUTTON_H / 2.0), Pos2::new(x + w + SPACE_2, cy + BUTTON_H / 2.0));
     let resp = ui.interact(hit, ui.id().with(id), Sense::click());
     let color = if on {
         theme::ACCENT
@@ -893,21 +905,13 @@ fn status_switch(ui: &mut egui::Ui, id: &str, x: f32, cy: f32, label: &str, on: 
     } else {
         theme::INK_SEC
     };
-    let _ = kit::spaced_label(ui.painter(), Pos2::new(x, cy), Align2::LEFT_CENTER, label, SIZE, 1.0, color);
+    paint_tracked(ui.painter(), Pos2::new(x, cy), Align2::LEFT_CENTER, label, Type::SEGMENT, color);
     (resp.clicked(), x + w)
 }
 
-/// A point `r` from `centre` at `degrees` (0 = up, clockwise positive).
-fn ring_point(centre: Pos2, r: f32, degrees: f32) -> Pos2 {
-    let a = degrees.to_radians();
-    centre + Vec2::new(a.sin(), -a.cos()) * r
-}
 
-/// An arc of a ring from `from` to `to` degrees, as a polyline.
-fn ring_arc(centre: Pos2, r: f32, from: f32, to: f32) -> Vec<Pos2> {
-    const STEPS: u8 = 24;
-    (0..=STEPS).map(|i| ring_point(centre, r, from + (to - from) * f32::from(i) / f32::from(STEPS))).collect()
-}
+
+
 
 /// One `CAPTION ‹ value ›` stepper as drawn this frame. `step` is what a chevron click or a scroll
 /// asked for (`-1`, `0` or `1`), and `end` is where the item ends. `value` is the value's own area,
@@ -944,13 +948,13 @@ pub(crate) fn stepper_entry(ui: &mut egui::Ui, id: &str, s: &Stepper, shown: &st
 pub(crate) fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, caption: &str, value: &str, accent: bool) -> Stepper {
     let painter = ui.painter().clone();
     let cy = rect.center().y;
-    let cap_w = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, caption, 7.5, 1.0, theme::INK_SEC);
-    let font = font_mono(&painter, 9.5);
-    let val_w = kit::text_width(&painter, &font, value);
-    let dec_r = Rect::from_min_size(Pos2::new(x + cap_w + 6.0, rect.top()), Vec2::new(9.0, rect.height()));
-    let val_x = dec_r.right() + 3.0;
-    let inc_r = Rect::from_min_size(Pos2::new(val_x + val_w + 3.0, rect.top()), Vec2::new(9.0, rect.height()));
-    let value_r = kit::numeral_rect(&painter, Pos2::new(val_x, cy), Align2::LEFT_CENTER, value, 9.5);
+    let cap_w = status_caption(&painter, Pos2::new(x, cy), caption, theme::INK_SEC);
+    let val_w = status_readout_width(&painter, value);
+    let chevron = |left: f32| Rect::from_min_size(Pos2::new(left, cy - BUTTON_H / 2.0), Vec2::new(CHEVRON_W, BUTTON_H));
+    let dec_r = chevron(x + cap_w + CAPTION_GAP);
+    let val_x = dec_r.right() + SPACE_2;
+    let inc_r = chevron(val_x + val_w + SPACE_2);
+    let value_r = status_text_rect(val_x, cy, val_w);
     let dec = ui.interact(dec_r, ui.id().with((id, "dec")), Sense::click());
     let inc = ui.interact(inc_r, ui.id().with((id, "inc")), Sense::click());
     let area = ui.interact(Rect::from_min_max(dec_r.min, inc_r.max), ui.id().with((id, "area")), Sense::hover());
@@ -962,13 +966,8 @@ pub(crate) fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, capt
     kit::draw_chevron(&painter, dec_r.center(), -1, if dec.hovered() { theme::INK } else { theme::INK_SEC });
     kit::draw_chevron(&painter, inc_r.center(), 1, if inc.hovered() { theme::INK } else { theme::INK_SEC });
     if !open {
-        painter.text(
-            Pos2::new(val_x, cy),
-            Align2::LEFT_CENTER,
-            value,
-            font,
-            if accent { theme::ACCENT } else { theme::INK },
-        );
+        let color = if accent { theme::ACCENT } else { theme::INK };
+        paint_tracked(&painter, Pos2::new(val_x, cy), Align2::LEFT_CENTER, value, Type::READOUT, color);
     }
 
     // While the field is open it takes the value: no chevron click or wheel step until it closes.
@@ -1505,7 +1504,7 @@ pub(crate) mod tests {
         // HOME during an undo of that roll.
         ui_state.local.patch_name = "Test Patch".into();
         finish_run(&mut ui_state);
-        let total = queue_writes(&mut ui_state, |s| s.start_undo(), 0.59);
+        let total = queue_writes(&mut ui_state, NativeUiState::start_undo, 0.59);
         assert!(total > 0, "the undo changes the rolled patch back");
         let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
         write_png(&out_dir.join("native_ui_home_undoing.png"), 1280, 960, &rgba);
@@ -1623,7 +1622,7 @@ pub(crate) mod tests {
             let clip_bottom = (prim.clip_rect.bottom() * ppp).ceil().min(h as f32) as i32;
             let tex = atlas.textures.get(&mesh.texture_id).filter(|t| t.w > 0 && t.h > 0);
 
-            for tri in mesh.indices.chunks_exact(3) {
+            for tri in mesh.indices.as_chunks::<3>().0 {
                 let v0 = mesh.vertices[tri[0] as usize];
                 let v1 = mesh.vertices[tri[1] as usize];
                 let v2 = mesh.vertices[tri[2] as usize];
