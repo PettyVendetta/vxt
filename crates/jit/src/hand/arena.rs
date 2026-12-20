@@ -5,10 +5,9 @@
 //! mapping; under Rosetta it keeps the chunks of dropped arenas mapped for reuse (see `os::Pool`).
 //! Linux and Windows map the same pages twice, a writable view and an executable view. In every case
 //! publishing a block never changes the protection of memory other threads are running. One
-//! thread owns the arena at a time; every thread can run what it published.
+//! thread owns the arena at a time; every thread can run what it published. On any other OS
+//! nothing can be mapped: [`Arena::publish`] fails, so the backend cannot be set up there.
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
-compile_error!("the hand-written JIT arena supports macOS, Linux and Windows only");
 
 /// Size of a normal chunk. A block larger than this gets its own chunk.
 pub(crate) const CHUNK: usize = 4 << 20;
@@ -388,7 +387,28 @@ mod os {
     }
 }
 
-#[cfg(test)]
+/// Any other OS: no executable memory, so publishing fails and the backend cannot be set up (the
+/// JIT runs on Cranelift there, see `Backend::DEFAULT`).
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
+mod os {
+    use super::Chunk;
+
+    pub(super) fn page_size() -> usize {
+        4096
+    }
+
+    pub(super) fn map(_len: usize) -> Result<Chunk, String> {
+        Err("the hand-written backend does not support this OS".to_owned())
+    }
+
+    /// Never called: [`map`] makes no chunk.
+    pub(super) unsafe fn unmap(_c: &Chunk) {}
+
+    /// Never called: [`map`] makes no chunk.
+    pub(super) unsafe fn write(_rw: *mut u8, _rx: *mut u8, _bytes: &[u8]) {}
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
 mod tests {
     use super::*;
     use std::sync::mpsc;

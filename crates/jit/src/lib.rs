@@ -47,27 +47,24 @@ pub use saved::{RelocKind, SavedCode, SavedReloc};
 /// entered while `cycles < cycle_limit`, and runs to its end.
 pub const MAX_STEP_CYCLES: u64 = 2;
 
-/// The code generator of a [`Jit`]: the hand-written backend (`dynasm`, arm64 and x86-64 only), or
-/// Cranelift. Both run every step exactly as the interpreter does.
+/// The code generator of a [`Jit`]: the hand-written backend (`dynasm`; arm64 and x86-64 on macOS,
+/// Linux and Windows only), or Cranelift. Both run every step exactly as the interpreter does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     /// Cranelift.
     Cranelift,
-    /// The hand-written backend (the default on arm64 and x86-64).
+    /// The hand-written backend (the default where it can run).
     Hand,
 }
 
 impl Backend {
     /// The backend used when none is selected: the hand-written backend where it can target the
-    /// host, Cranelift elsewhere.
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    const DEFAULT: Backend = Backend::Hand;
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    const DEFAULT: Backend = Backend::Cranelift;
+    /// host (arm64 and x86-64 on macOS, Linux and Windows), Cranelift elsewhere.
+    const DEFAULT: Backend = if hand::SUPPORTED { Backend::Hand } else { Backend::Cranelift };
 
     /// The backend a setting names: `"hand"` or `"cranelift"`, ignoring case and surrounding
-    /// whitespace; anything else (or none) gives the default, the hand-written backend on arm64 and
-    /// x86-64.
+    /// whitespace; anything else (or none) gives the default, the hand-written backend where it can
+    /// run.
     #[must_use]
     pub fn parse(v: Option<&str>) -> Backend {
         Backend::named(v).unwrap_or(Backend::DEFAULT)

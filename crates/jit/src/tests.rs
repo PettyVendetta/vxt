@@ -3157,8 +3157,8 @@ fn backend_parse_selects() {
     assert_eq!(Backend::parse(Some("nonsense")), Backend::parse(None));
     assert_eq!(Backend::parse(Some(" Cranelift\n")), Backend::Cranelift);
     assert_eq!(Backend::parse(Some("HAND ")), Backend::Hand);
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    assert_eq!(Backend::parse(None), Backend::Hand);
+    let default = if crate::hand::SUPPORTED { Backend::Hand } else { Backend::Cranelift };
+    assert_eq!(Backend::parse(None), default);
 }
 
 /// When the hand-written backend cannot be set up (the host gives no executable memory, say), a JIT

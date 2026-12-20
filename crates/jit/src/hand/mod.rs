@@ -31,6 +31,13 @@ pub(crate) use stubs::Stubs;
 
 use crate::inline::Mode;
 
+/// Whether the backend can run on this host: code generation exists for arm64 and x86-64, and the
+/// arena maps executable memory on macOS, Linux and Windows.
+pub(crate) const SUPPORTED: bool = cfg!(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "android", windows)
+));
+
 #[cfg(test)]
 thread_local! {
     /// Test switch: compile without the RAM-check tracking (every access checks its address alone).
