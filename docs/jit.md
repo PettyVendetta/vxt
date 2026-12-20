@@ -345,15 +345,17 @@ pages. Any flash write discards all flash blocks.
 
 The JIT has two code generators (`Backend`), and both run every step exactly as the interpreter
 does. The hand-written backend (`crates/jit/src/hand`, assembled with `dynasm`) is the default on
-arm64 and x86-64; Cranelift is the default only on other architectures, where the hand-written
-backend has no code generation. `SH4_JIT_BACKEND=cranelift` selects Cranelift and
+arm64 and x86-64 under macOS, Linux and Windows; Cranelift is the default elsewhere: on other
+architectures the hand-written backend has no code generation, and on other OSes its arena maps no
+executable memory (`hand::SUPPORTED`). `SH4_JIT_BACKEND=cranelift` selects Cranelift and
 `SH4_JIT_BACKEND=hand` the hand-written backend, in every build (the engine, the plugin, `poc`,
 `jit_bench` and the tests), so the two can be compared in one binary. Case and surrounding
-whitespace are ignored; any other value, or none, gives the default. The variable is read when the `Jit` is made (`Jit::new`, `Backend::from_env`).
-When it names no backend and the hand-written backend cannot be set up (its arena gets no
-executable memory, for example in a host process that does not allow `MAP_JIT`), the `Jit` runs on
-Cranelift instead, and `Jit::backend` reports Cranelift, so the code cache is keyed for it. A
-variable that names the hand-written backend makes that failure an error.
+whitespace are ignored; any other value, or none, gives the default. The variable is read when the
+`Jit` is made (`Jit::new`, `Backend::from_env`). When it names no backend and the hand-written
+backend cannot be set up (its arena gets no executable memory, for example in a host process that
+does not allow `MAP_JIT`), the `Jit` runs on Cranelift instead, and `Jit::backend` reports
+Cranelift, so the code cache is keyed for it. A variable that names the hand-written backend makes
+that failure an error.
 
 Both backends compile the same regions (a block is a region of one unit) and follow the same
 rules: the same inline plans (`inline::plan`; a step whose plan holds anything else runs on the
@@ -408,8 +410,14 @@ rcx). Fragments and helper calls use the System V convention on every OS, Window
 **Memory.** Code lives in `hand::arena`: on arm64 macOS one `MAP_JIT` mapping with a per-thread
 write window, on x86-64 macOS an RWX `MAP_JIT` mapping, on Linux and Windows two views of the same
 pages (writable and executable). Publishing never changes the protection of memory another thread
-runs. The compile workers own an arena each; the stubs live in their own arena for the life of the
-`Jit`.
+runs. The compile workers own an arena each, which maps 4 MiB chunks as it fills; the stubs live in
+an arena of their own, one page, for the life of the `Jit`. Under Rosetta (x86-64 macOS on Apple
+silicon) a dropped arena's 4 MiB chunks stay mapped in a process-wide pool (`os::Pool`) and are
+handed out again. When code is unmapped and new code is mapped at the same address, Rosetta can
+keep running the old code's translation (seen as a fragment running another fragment's steps after
+a flush); new code written over memory that stays mapped is a change it detects. The pool never
+shrinks: it holds as many chunks as were alive at once. On x86-64 macOS the stubs' arena keeps a
+whole 4 MiB chunk, so it goes to the pool too.
 
 **Tools.** `SH4_JIT_PROFILE=1` (debug and profiling builds) works with both backends.
 `SH4_JIT_DISASM` prints Cranelift code only. `cargo test -p sh4-jit --lib` runs the differential
@@ -419,9 +427,10 @@ apply to one backend only select it themselves, never through a filter on the co
 ## Asynchronous compilation
 
 Code generation (about 0.9 ms per block with Cranelift, about 10 µs with the hand-written backend)
-can run on a worker thread, so the emulation thread never generates code. `Jit::set_async(true)` starts it (`crates/jit/src/worker.rs`); the engine uses it
-by default (`Options::jit_async`, `host_sim --jit-sync` turns it off), `poc --jit-async` selects it
-and `poc --jit` keeps the synchronous path.
+can run on a worker thread, so the emulation thread never generates code. `Jit::set_async(true)`
+starts it (`crates/jit/src/worker.rs`); the engine uses it by default (`Options::jit_async`,
+`host_sim --jit-sync` turns it off), `poc --jit-async` selects it and `poc --jit` keeps the
+synchronous path.
 
 * **Who does what.** The emulation thread discovers the block (`discover`, which reads guest
   memory), marks its pages as code pages, and sends a `Region` (plain data: steps and keys) to the
@@ -444,15 +453,15 @@ and `poc --jit` keeps the synchronous path.
   queued, so a store into it is seen. The machine drains dirty pages before every lookup
   (`run_unit`), and `invalidate_pages` cancels the pending requests on those pages;
   `invalidate_all` (flash writes) cancels all of them; a flush (cache full) clears the requests and
-  resets the workers' generators, and their results are dropped by id. So a result that could be stale is
-  never installed.
+  resets the workers' generators, and their results are dropped by id. So a result that could be
+  stale is never installed.
 * **Shutdown.** Dropping the `Jit` sets a cancel flag, drops the channel, and joins the thread after
   the job in progress; queued jobs are not compiled. A panic in code generation fails that request
   only (`catch_unwind`); the block stays interpreted.
 * **Threads.** `SH4_JIT_WORKERS` compile threads (default 2), each with its own code generator;
-  requests are dealt to them in turn. A reset (flush) starts a new module or arena on every thread. The engine narrows
-  to one thread once the warm-up queue has drained (`Jit::set_compile_threads`); the idle threads
-  keep their code.
+  requests are dealt to them in turn. A reset (flush) starts a new module or arena on every thread.
+  The engine narrows to one thread once the warm-up queue has drained (`Jit::set_compile_threads`);
+  the idle threads keep their code.
 * **Covered PCs.** While a request is pending, the PCs of its steps are *covered*: a lookup at one
   of them is answered "interpret" without a new request. Without this, every interpreted step
   requested a block at its own PC, which is 2–3× the compiles the synchronous path makes.
@@ -599,7 +608,8 @@ file once at start, after the JIT is set up for play (`engine::worker::attach_co
   never wait for the writer: a record that would take its backlog of unwritten records past 64 MiB
   (`QUEUE_BYTES`, about twice a whole warm-up's records on x86-64) is dropped and counted in
   `cache_dropped`. A writer that stops after a failed write gives back the backlog of the records
-  still queued, and later saves are refused without counting. On open, a torn tail (a short or corrupt last entry) is cut before the first append.
+  still queued, and later saves are refused without counting. On open, a torn tail (a short or
+  corrupt last entry) is cut before the first append.
 * **Compaction and the swap.** A file is worth compacting when it holds more than 1.5 times as many
   entries as distinct blocks, or when it is full (within 1 MiB of its cap, or the writer has dropped
   a record). The writer then writes one copy of each distinct block, the latest, the entries of the
@@ -733,9 +743,10 @@ hottest blocks and their disassembly. Native loop passes are not counted as runs
 counts under-count loops (the step mix is not affected).
 
 `SH4_JIT_DISASM=<hex pc>` (Cranelift backend only) prints, for every compiled function that holds
-that guest PC, the Cranelift IR and the ARM64 host code (`codegen::compile_region`, on stderr). The functions are separated by
-their `jit disasm: IR` and `jit disasm: host code` lines, so the host instructions of one function
-can be counted from the section between them. It changes nothing else, and it is off by default.
+that guest PC, the Cranelift IR and the ARM64 host code (`codegen::compile_region`, on stderr).
+The functions are separated by their `jit disasm: IR` and `jit disasm: host code` lines, so the host
+instructions of one function can be counted from the section between them. It changes nothing else,
+and it is off by default.
 
 ## Status
 
