@@ -27,7 +27,7 @@ pub(crate) mod random;
 
 use std::time::{Duration, Instant};
 
-use nih_plug_egui::egui::{self, CornerRadius, Pos2, Rect, Vec2};
+use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Vec2};
 use vxt_engine::card_sysex::{self, Model};
 use vxt_engine::{CardImage, PatchNames};
 
@@ -42,19 +42,19 @@ use random_run::CardRandom;
 use crate::native_ui::random_run::RunKind;
 
 use super::kit::{self, RingSize, RingSpec};
+use super::{BODY_MARGIN, NAV_H, PAGE_TOP, STATUS_H};
 use super::theme;
 use super::NativeAction;
 
-/// Height of the status line at the top of a card editor.
-pub(crate) const STATUS_H: f32 = 24.0;
-/// Height of the navigation line at the bottom.
-pub(crate) const NAV_H: f32 = 40.0;
-/// Side margin of the page body.
-pub(crate) const BODY_MARGIN: f32 = 24.0;
-/// Space between the status line's hairline and a page's first row.
-pub(crate) const PAGE_TOP: f32 = 16.0;
 /// Gap between status line items.
-pub(crate) const STATUS_GAP: f32 = 12.0;
+pub(crate) const STATUS_GAP: f32 = zerosize_ui::metrics::SPACE_6;
+/// Gap between a status line caption and the item after it.
+pub(crate) const CAPTION_GAP: f32 = zerosize_ui::metrics::SPACE_4;
+
+/// A caption in the kit's caption style, anchored at `at`; returns its width.
+pub(crate) fn caption_at(painter: &egui::Painter, at: Pos2, align: Align2, text: &str, color: Color32) -> f32 {
+    zerosize_ui::paint_tracked(painter, at, align, text, zerosize_ui::Type::CAPTION, color).width()
+}
 
 /// How a parameter's raw byte is shown to the player.
 #[derive(Clone, Copy)]

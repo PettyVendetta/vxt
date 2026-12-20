@@ -40,21 +40,21 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
         rows.push(("PW VELO", p::P_PW_VELO.at(base)));
         rows.push(("PW AFT", p::P_PW_AFT.at(base)));
     }
-    ring_row(ui, "vc1_wg_rings", band(content, 136.0, ROW_RING.slot_height()), ROW_RING, st, actions, &rows);
+    ring_row(ui, "vc1_wg_rings", band(content, 272.0, ROW_RING.slot_height()), ROW_RING, st, actions, &rows);
 
     if !pcm {
         let lfo = [("PW LFO", p::P_PW_LFO_SEL.at(base)), ("PW LFO DEPTH", p::P_PW_LFO_DEPTH.at(base))];
-        ring_row(ui, "vc1_wg_pwlfo", band(content, 206.0, ROW_RING.slot_height()), ROW_RING, st, actions, &lfo);
+        ring_row(ui, "vc1_wg_pwlfo", band(content, 412.0, ROW_RING.slot_height()), ROW_RING, st, actions, &lfo);
     }
 
     // The three modulation modes, as segments on one row.
-    let cy = content.top() + 300.0;
+    let cy = content.top() + 600.0;
     let modes = [("LFO", p::P_LFO_MODE.at(base)), ("P-ENV", p::P_ENV_MODE.at(base)), ("BENDER", p::P_BENDER_MODE.at(base))];
     let mut x = content.left();
     for (i, (label, param)) in modes.into_iter().enumerate() {
-        caption(ui, Pos2::new(x, cy - 12.0), label);
-        let w = words(ui, &format!("vc1_wg_mode{i}"), Pos2::new(x, cy + 8.0), zerosize_ui::Type::SEGMENT, st, actions, &param);
-        x += w.max(120.0) + 40.0;
+        caption(ui, Pos2::new(x, cy - 24.0), label);
+        let w = words(ui, &format!("vc1_wg_mode{i}"), Pos2::new(x, cy + 16.0), zerosize_ui::Type::SEGMENT, st, actions, &param);
+        x += w.max(240.0) + 80.0;
     }
 }
 
@@ -63,10 +63,10 @@ fn synth_hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &
     let painter = ui.painter().clone();
     let wave_p = p::P_WAVE.at(base);
     let square = st.value(&wave_p) == 0;
-    caption(ui, Pos2::new(content.left(), content.top() + 8.0), "WAVE");
-    let _ = words(ui, "vc1_wg_wave", Pos2::new(content.left() + 56.0, content.top() + 8.0), zerosize_ui::Type::SEGMENT, st, actions, &wave_p);
+    caption(ui, Pos2::new(content.left(), content.top() + 16.0), "WAVE");
+    let _ = words(ui, "vc1_wg_wave", Pos2::new(content.left() + 112.0, content.top() + 16.0), zerosize_ui::Type::SEGMENT, st, actions, &wave_p);
 
-    let well = Rect::from_min_max(Pos2::new(content.left(), content.top() + 28.0), Pos2::new(content.right(), content.top() + 116.0));
+    let well = Rect::from_min_max(Pos2::new(content.left(), content.top() + 56.0), Pos2::new(content.right(), content.top() + 232.0));
     let pw = f32::from(st.value(&p::P_PW.at(base))) / 100.0;
     let duty = 0.1 + 0.8 * pw;
     let pts: Vec<Pos2> = wave_points(square, duty)
@@ -76,7 +76,7 @@ fn synth_hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &
     painter.line_segment([Pos2::new(well.left(), well.bottom()), Pos2::new(well.right(), well.bottom())], Stroke::new(1.0_f32, theme::HAIRLINE));
     painter.add(Shape::line(pts, Stroke::new(1.5_f32, theme::INK)));
     let pw_text = format!("PW {}", st.value(&p::P_PW.at(base)));
-    painter.text(Pos2::new(well.right(), content.top() + 8.0), Align2::RIGHT_CENTER, pw_text, font_mono(&painter, 9.0), theme::INK_SEC);
+    painter.text(Pos2::new(well.right(), content.top() + 16.0), Align2::RIGHT_CENTER, pw_text, font_mono(&painter, 18.0), theme::INK_SEC);
 }
 
 /// Two periods of the wave, x and y in 0..=1 (y 1 is high). A square is a pulse of width `duty`;
@@ -97,16 +97,16 @@ fn wave_points(square: bool, duty: f32) -> Vec<(f32, f32)> {
 /// A PCM partial: the wave number huge (1–128, shown from 1).
 fn pcm_hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>, base: usize) {
     let painter = ui.painter().clone();
-    caption(ui, Pos2::new(content.left(), content.top() + 8.0), "PCM WAVE");
+    caption(ui, Pos2::new(content.left(), content.top() + 16.0), "PCM WAVE");
     let param = p::P_PCM.at(base);
     let value = i32::from(st.value(&param));
-    let hit = Rect::from_min_size(Pos2::new(content.left(), content.top() + 24.0), Vec2::new(200.0, 92.0));
+    let hit = Rect::from_min_size(Pos2::new(content.left(), content.top() + 48.0), Vec2::new(400.0, 184.0));
     let loaded = st.reference_value(&param).map_or(0, i32::from);
     let d = page_amp::drag_value(ui, "vc1_pcm", hit, value, 0, 127, loaded);
     // The wave is drawn and typed as 1..=128.
     let label = |v: i32| (v + 1).to_string();
-    let numeral = Pos2::new(content.left(), content.top() + 70.0);
-    let at = kit::numeral_rect(&painter, numeral, Align2::LEFT_CENTER, &label(value), 80.0);
+    let numeral = Pos2::new(content.left(), content.top() + 140.0);
+    let at = kit::numeral_rect(&painter, numeral, Align2::LEFT_CENTER, &label(value), 160.0);
     let typed_value = page_amp::numeral_entry(ui, "vc1_pcm", at, value, (0, 127), &label, d.double_clicked);
     let new = typed_value.or(d.value);
     if let Some(v) = new {
@@ -115,9 +115,9 @@ fn pcm_hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
     let shown = new.unwrap_or(value);
     let color = if d.dragging { theme::ACCENT } else { theme::INK };
     if !typed::is_open(ui.ctx(), page_amp::drag_key(ui, "vc1_pcm")) {
-        painter.text(numeral, Align2::LEFT_CENTER, label(shown), font_mono(&painter, 80.0), color);
+        painter.text(numeral, Align2::LEFT_CENTER, label(shown), font_mono(&painter, 160.0), color);
     }
-    let _ = kit::spaced_label(&painter, Pos2::new(content.left() + 220.0, content.top() + 60.0), Align2::LEFT_CENTER, "1 TO 128", 7.5, 1.2, theme::INK_SEC);
+    caption(ui, Pos2::new(content.left() + 440.0, content.top() + 120.0), "1 TO 128");
 }
 
 #[cfg(test)]
@@ -130,11 +130,11 @@ mod tests {
 
     /// The PCM hero's content rect, and the wave's value field's point on the drawn numeral.
     fn content() -> Rect {
-        Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 400.0))
     }
 
     fn numeral_point() -> Pos2 {
-        Pos2::new(content().left() + 40.0, content().top() + 70.0)
+        Pos2::new(content().left() + 40.0, content().top() + 140.0)
     }
 
     /// Typing `1` into the PCM wave's field and pressing Enter writes wave 0: the field reads the wave as

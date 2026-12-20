@@ -81,24 +81,26 @@ fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mu
     let cy = rect.center().y;
     let mut x = rect.left() + super::BODY_MARGIN;
 
-    let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "TONE", 7.5, 1.0, theme::INK_SEC);
+    let cap = super::caption_at(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "TONE", theme::INK_SEC);
     let opts = ["U", "L"];
-    if let Some(i) = kit::segment(ui, "vc1_tone", Pos2::new(x + cap + 8.0, cy), &opts, st.vc1.tone, zerosize_ui::Type::SEGMENT) {
+    let seg_x = x + cap + super::CAPTION_GAP;
+    if let Some(i) = kit::segment(ui, "vc1_tone", Pos2::new(seg_x, cy), &opts, st.vc1.tone, zerosize_ui::Type::SEGMENT) {
         st.vc1.tone = i;
     }
-    x = x + cap + 8.0 + kit::segment_width(&painter, &opts, zerosize_ui::Type::SEGMENT) + super::STATUS_GAP * 2.0;
+    x = seg_x + kit::segment_width(&painter, &opts, zerosize_ui::Type::SEGMENT) + super::STATUS_GAP * 2.0;
 
-    let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "PARTIAL", 7.5, 1.0, theme::INK_SEC);
+    let cap = super::caption_at(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "PARTIAL", theme::INK_SEC);
     let opts = ["1", "2"];
-    if let Some(i) = kit::segment(ui, "vc1_partial", Pos2::new(x + cap + 8.0, cy), &opts, st.vc1.partial, zerosize_ui::Type::SEGMENT) {
+    let seg_x = x + cap + super::CAPTION_GAP;
+    if let Some(i) = kit::segment(ui, "vc1_partial", Pos2::new(seg_x, cy), &opts, st.vc1.partial, zerosize_ui::Type::SEGMENT) {
         st.vc1.partial = i;
     }
-    x = x + cap + 8.0 + kit::segment_width(&painter, &opts, zerosize_ui::Type::SEGMENT) + super::STATUS_GAP * 2.0;
+    x = seg_x + kit::segment_width(&painter, &opts, zerosize_ui::Type::SEGMENT) + super::STATUS_GAP * 2.0;
 
     let key = usize::from(st.value(&params::K_KEY_MODE.at(params::PATCH_BASE)));
-    let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "KEY", 7.5, 1.0, theme::INK_SEC);
+    let cap = super::caption_at(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "KEY", theme::INK_SEC);
     let word = params::KEY_MODE.get(key).copied().unwrap_or("");
-    let _ = kit::spaced_label(&painter, Pos2::new(x + cap + 8.0, cy), Align2::LEFT_CENTER, word, 9.0, 1.0, theme::INK);
+    let _ = zerosize_ui::paint_tracked(&painter, Pos2::new(x + cap + super::CAPTION_GAP, cy), Align2::LEFT_CENTER, word, zerosize_ui::Type::READOUT, theme::INK);
 
     super::system_keys(ui, rect, st, actions);
 }
@@ -109,9 +111,9 @@ pub(crate) fn selected_partial(st: &CardUiState) -> usize {
     params::partial_base(st.vc1.tone, st.vc1.partial)
 }
 
-/// A small caption and its value, in one line.
+/// A caption on a page, left-aligned on `at`.
 pub(crate) fn caption(ui: &egui::Ui, at: Pos2, text: &str) {
-    let _ = kit::spaced_label(ui.painter(), at, Align2::LEFT_CENTER, text, 7.5, 1.2, theme::INK_SEC);
+    let _ = super::caption_at(ui.painter(), at, Align2::LEFT_CENTER, text, theme::INK_SEC);
 }
 
 /// Size of the rings on the pages' bottom rows.

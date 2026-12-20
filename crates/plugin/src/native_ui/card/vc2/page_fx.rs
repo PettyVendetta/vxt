@@ -55,23 +55,23 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
         if i > 0 {
             painter.line_segment([Pos2::new(x0, top), Pos2::new(x0, rect.bottom())], Stroke::new(1.0_f32, theme::HAIRLINE));
         }
-        let inner_x = x0 + 16.0;
-        let inner_w = col_w - 32.0;
+        let inner_x = x0 + 32.0;
+        let inner_w = col_w - 64.0;
 
-        let _ = kit::spaced_label(&painter, Pos2::new(inner_x, top + 4.0), Align2::LEFT_CENTER, col.name, 8.0, 1.6, theme::INK);
-        let _ = kit::spaced_label(&painter, Pos2::new(inner_x, top + 52.0), Align2::LEFT_CENTER, "TYPE", 7.5, 1.2, theme::INK_SEC);
-        type_stepper(ui, col.name, Pos2::new(inner_x, top + 104.0), st, actions, &col.kind);
+        let _ = zerosize_ui::paint_tracked(&painter, Pos2::new(inner_x, top + 16.0), Align2::LEFT_CENTER, col.name, zerosize_ui::Type::READOUT, theme::INK);
+        let _ = card::caption_at(&painter, Pos2::new(inner_x, top + 104.0), Align2::LEFT_CENTER, "TYPE", theme::INK_SEC);
+        type_stepper(ui, col.name, Pos2::new(inner_x, top + 208.0), st, actions, &col.kind);
 
-        let sw = Rect::from_min_size(Pos2::new(inner_x, top + 146.0), Vec2::new(64.0, 16.0));
+        let sw = Rect::from_min_size(Pos2::new(inner_x, top + 292.0), Vec2::new(128.0, zerosize_ui::metrics::BUTTON_H));
         card::switch(ui, &format!("fx_sw_{i}"), sw, "ON", st, actions, &col.switch);
 
         let level = [("LEVEL", col.level)];
-        super::ring_grid(ui, &format!("fx_level_{i}"), Pos2::new(inner_x, top + 192.0), inner_w, 1, RingSize::Large, st, actions, &level);
+        super::ring_grid(ui, &format!("fx_level_{i}"), Pos2::new(inner_x, top + 384.0), inner_w, 1, RingSize::Large, st, actions, &level);
         if !col.sends.is_empty() {
             super::ring_grid(
                 ui,
                 &format!("fx_sends_{i}"),
-                Pos2::new(inner_x, top + 300.0),
+                Pos2::new(inner_x, top + 600.0),
                 inner_w,
                 col.sends.len(),
                 RingSize::Small,
@@ -86,14 +86,14 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
 /// A type number between two chevrons: a click on either steps it, and so does the wheel over it.
 fn type_stepper(ui: &mut egui::Ui, id: &str, pos: Pos2, st: &mut CardUiState, actions: &mut Vec<NativeAction>, p: &Param) {
     let painter = ui.painter().clone();
-    let font = font_mono(&painter, 40.0);
+    let font = font_mono(&painter, 80.0);
     let text = p.show.text(i32::from(st.value(p)));
-    let at = kit::text_rect(&painter, Pos2::new(pos.x + 22.0, pos.y), Align2::LEFT_CENTER, &text, font.clone());
+    let at = kit::text_rect(&painter, Pos2::new(pos.x + 44.0, pos.y), Align2::LEFT_CENTER, &text, font.clone());
     let w = at.width();
-    let num_x = pos.x + 22.0;
-    let dec = Rect::from_center_size(Pos2::new(pos.x + 8.0, pos.y), Vec2::new(20.0, 36.0));
-    let inc = Rect::from_center_size(Pos2::new(num_x + w + 14.0, pos.y), Vec2::new(20.0, 36.0));
-    let num_hit = Rect::from_min_max(Pos2::new(num_x - 4.0, pos.y - 24.0), Pos2::new(num_x + w + 4.0, pos.y + 24.0));
+    let num_x = pos.x + 44.0;
+    let dec = Rect::from_center_size(Pos2::new(pos.x + 16.0, pos.y), Vec2::new(40.0, 72.0));
+    let inc = Rect::from_center_size(Pos2::new(num_x + w + 28.0, pos.y), Vec2::new(40.0, 72.0));
+    let num_hit = Rect::from_min_max(Pos2::new(num_x - 8.0, pos.y - 48.0), Pos2::new(num_x + w + 8.0, pos.y + 48.0));
 
     let dec_resp = ui.interact(dec, ui.id().with(("vc2_fx_dec", id)), egui::Sense::click());
     let inc_resp = ui.interact(inc, ui.id().with(("vc2_fx_inc", id)), egui::Sense::click());
@@ -164,8 +164,8 @@ mod tests {
         let root = stepper_frame(&mut s, &mut st, &mut actions, vec![], Modifiers::NONE);
         let number = root.with(("vc2_fx_num", "mfx"));
         let at = s.ctx.read_response(number).expect("laid out").rect.center();
-        // Below the typing field (30 px high) but inside the number's hit area (48 px): the wheel still reaches the number.
-        let below = Pos2::new(at.x, at.y + 20.0);
+        // Below the typing field (60 px high) but inside the number's hit area (96 px): the wheel still reaches the number.
+        let below = Pos2::new(at.x, at.y + 40.0);
         stepper_frame(&mut s, &mut st, &mut actions, vec![nih_plug_egui::egui::Event::PointerMoved(below)], Modifiers::NONE);
 
         stepper_frame(&mut s, &mut st, &mut actions, click(at, Modifiers::NONE), Modifiers::NONE);
