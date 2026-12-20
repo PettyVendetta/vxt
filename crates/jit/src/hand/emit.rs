@@ -348,6 +348,18 @@ pub(crate) trait Emit {
         self.store_ptr(4, V::S(0));
         self.ptr_add(-off);
     }
+    /// FABS (`abs`) or FNEG of `FRn` (visible bank): bit 31 cleared or flipped, every other bit as
+    /// it was (NaN payloads included), never an FP operation. May use `S(0)` and the FP scratch
+    /// registers.
+    fn fr_sign(&mut self, n: u8, abs: bool) {
+        self.fr_bits(V::S(0), n);
+        if abs {
+            self.alu(Alu::And, V::S(0), V::S(0), V::Imm(0x7FFF_FFFF));
+        } else {
+            self.alu(Alu::Xor, V::S(0), V::S(0), V::Imm(0x8000_0000));
+        }
+        self.set_fr_bits(n, V::S(0));
+    }
     /// `FRd = FRs` (visible bank), bit for bit, as [`Emit::fr_load_ptr`]. May use `S(0)`.
     fn fr_copy(&mut self, d: u8, s: u8) {
         self.fr_bits(V::S(0), s);

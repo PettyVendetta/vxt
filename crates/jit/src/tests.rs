@@ -2009,6 +2009,35 @@ fn fmov_forms_move_nan_payloads_zeros_and_denormals_bit_for_bit() {
     }
 }
 
+/// FABS and FNEG on every FR register of both banks, with FPSCR.DN set and clear, clear or flip
+/// bit 31 and keep every other bit of [`FMOV_BITS`] (NaN payloads, denormals, zeros) as the
+/// interpreter does.
+#[test]
+fn fabs_and_fneg_change_only_the_sign_bit() {
+    use sh4::cpu::fpscr;
+    let mut ops = Vec::new();
+    for n in 0..16u16 {
+        ops.extend([0xF04D | n << 8, 0xF05D | ((n + 5) % 16) << 8, 0xF04D | ((n + 3) % 16) << 8]);
+    }
+    let code = looped(&ops);
+    for dn in [0, fpscr::DN] {
+        for bank in [0, fpscr::FR] {
+            let fpscr = 1 | dn | bank;
+            let setup = |cpu: &mut Cpu, _: &mut TestBus| {
+                cpu.fpscr = fpscr;
+                for b in 0..2 {
+                    for i in 0..16 {
+                        cpu.fr[b][i] = FMOV_BITS[(b * 16 + i * 5) % FMOV_BITS.len()];
+                    }
+                }
+            };
+            for steps in [ops.len() as u64 + 1, 200] {
+                compare(&[(0x0001_0000, code.clone())], setup, steps);
+            }
+        }
+    }
+}
+
 #[test]
 fn fmov_pair_moves_inside_delay_slots_match_interpreter() {
     // The SZ = 1 FMOV forms as the delay slot of BRA and of a taken and a not-taken BT/S.

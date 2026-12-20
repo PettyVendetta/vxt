@@ -1058,6 +1058,21 @@ impl Emit for A64 {
         }
     }
 
+    /// Vector bit operations on bit 31 of the low lanes (`bic` with an immediate, or `eor` with a
+    /// `movi` mask in v0), not `fabs`/`fneg`, whose NaN handling depends on FPCR.AH. Only lane 0 of
+    /// an FR register is ever read.
+    fn fr_sign(&mut self, n: u8, abs: bool) {
+        let v = self.fr(n);
+        if abs {
+            a64!(self.ops ; bic V(v).s2, 0x80, lsl #24);
+        } else {
+            a64!(self.ops
+                ; movi v0.s2, 0x80, lsl #24
+                ; eor V(v).b8, V(v).b8, v0.b8
+            );
+        }
+    }
+
     fn fbin(&mut self, op: FBin, n: u8, m: u8) {
         let (a, b) = (self.fr(n), self.fr(m));
         match op {

@@ -6,12 +6,12 @@
 //! The arithmetic works on the pinned FR registers (`Emit::fbin`, `Emit::fcmp`, `Emit::float`,
 //! `Emit::ftrc`: one host instruction each and an out-of-line fix-up; `Emit::fmac`: f64 multiply,
 //! f64 add and one rounding to f32, never a fused multiply-add), carrying the interpreter's NaN
-//! choice and FTRC's saturation. Everything else moves bits: FABS and FNEG flip the sign in an
-//! integer register; FLDS and FSTS go through one; FMOV and the FMOV loads and stores of the
-//! visible bank use the host's FP moves (`Emit::fr_copy`, `Emit::fr_load_ptr`,
-//! `Emit::fr_store_ptr`: loads, stores and register moves, which no FP control register affects),
-//! and those of the other bank go through an integer register. No FP arithmetic touches them, so
-//! neither the DN flush of the hardware nor a NaN quieting can.
+//! choice and FTRC's saturation. Everything else moves bits: FABS and FNEG clear or flip the sign
+//! with bit operations (`Emit::fr_sign`); FLDS and FSTS go through an integer register; FMOV and
+//! the FMOV loads and stores of the visible bank use the host's FP moves (`Emit::fr_copy`,
+//! `Emit::fr_load_ptr`, `Emit::fr_store_ptr`: loads, stores and register moves, which no FP control
+//! register affects), and those of the other bank go through an integer register. No FP arithmetic
+//! touches them, so neither the DN flush of the hardware nor a NaN quieting can.
 //!
 //! With `FPSCR.SZ` set the FMOV family moves register pairs: an even register number is `DRn` of
 //! the visible bank, an odd one `XD(n - 1)` of the other bank, which lives in `Cpu` (only the
@@ -111,16 +111,8 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
         Op::Fmac => e.fmac(ni, mi),
         Op::FcmpEq => e.fcmp(false, ni, mi),
         Op::FcmpGt => e.fcmp(true, ni, mi),
-        // The sign bit alone, in an integer register: NaN payloads and denormals stay as they are.
-        Op::Fabs | Op::Fneg => {
-            e.fr_bits(V::S(0), ni);
-            if op == Op::Fabs {
-                e.alu(Alu::And, V::S(0), V::S(0), V::Imm(0x7FFF_FFFF));
-            } else {
-                e.alu(Alu::Xor, V::S(0), V::S(0), V::Imm(0x8000_0000));
-            }
-            e.set_fr_bits(ni, V::S(0));
-        }
+        // The sign bit alone, by bit operations: NaN payloads and denormals stay as they are.
+        Op::Fabs | Op::Fneg => e.fr_sign(ni, op == Op::Fabs),
         Op::Fldi0 => e.set_fr_bits(ni, V::Imm(0)),
         Op::Fldi1 => e.set_fr_bits(ni, V::Imm(1.0f32.to_bits())),
         Op::Flds => e.fr_bits(fpul, ni),
