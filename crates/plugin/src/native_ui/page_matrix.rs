@@ -1,6 +1,6 @@
 //! MATRIX page: the eight modulation slots of the patch, and below them the CONTROLLERS strip: three
 //! host-driven rings (C1, C2, BEAM) and the X-Y pad. Rows and strip are laid out on a 1000 × 750
-//! design grid, scaled by 0.64 onto the 640 × 480 canvas.
+//! design grid, scaled by 1.28 onto the 1280 × 960 canvas, so every grid point is a canvas point.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -10,6 +10,7 @@
 )]
 
 use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use zerosize_ui::Type;
 use vxt_engine::synth_state::{
     MATRIX_SLOTS, MatrixField, MatrixSlot, SynthCatalog, addr_patch_common, dt1_biased, dt1_u7, matrix_pid,
 };
@@ -18,21 +19,20 @@ use crate::controller::ControllerEdit;
 
 use super::kit::{self, RingSize, RingSpec};
 use super::matrix_labels::{self, Group};
-use super::theme::{self, font_mono};
+use super::theme;
 use super::typed;
 use super::{ActivePicker, NativeAction, NativeUiState};
 use vxt_engine::controllers::Controller;
 
 /// Height kept free at the bottom of the page for the CONTROLLERS strip.
-pub(super) const STRIP_H: f32 = 80.0;
+pub(super) const STRIP_H: f32 = 160.0;
 
 /// Design-grid units to screen points.
-const K: f32 = 0.64;
-/// Where the page rect starts on the 640 × 480 canvas, in screen points: 24 pt in from the left
-/// (the body's side margin) and 40 pt down (the 24 pt status line plus the 16 pt page top
-/// padding). [`Canvas::at`] subtracts it, so a grid point lands relative to the page rect's
-/// top-left corner rather than the canvas's.
-const ORIGIN: Vec2 = Vec2::new(24.0, 40.0);
+const K: f32 = 1.28;
+/// Where the page rect starts on the 1280 × 960 canvas, in screen points: 40 pt in from the left
+/// (the body's side margin) and 100 pt down (the 60 pt status line plus the 40 pt page top
+/// padding). [`Canvas::at`] subtracts it, so a grid point lands on the canvas where it is drawn.
+const ORIGIN: Vec2 = Vec2::new(40.0, 100.0);
 
 /// Highest source and destination value the firmware stores.
 const SOURCE_MAX: i32 = 108;
@@ -52,6 +52,11 @@ const DEST_LABEL_DX: f32 = 80.0;
 const SOURCE_X: f32 = 90.0;
 const SOURCE_LABEL_W: f32 = 186.0;
 const DEST_LABEL_W: f32 = 236.0;
+/// The kit type of the row labels: the short name over its words, the slot's value and the sense.
+const SHORT: Type = Type::READOUT;
+const WORDS: Type = Type::CAPTION;
+const VALUE: Type = Type::READOUT;
+const HEADING: Type = Type::CAPTION;
 
 /// The strip's controllers: each host parameter, its caption and the grid x of its ring centre.
 /// The ring sits on the strip's middle line, [`RING_Y`]; the caption and value sit to its right.
@@ -99,31 +104,27 @@ impl Canvas {
 
     /// Text on the grid baseline `base`, at grid `x`, in grid font size `size` and letter
     /// spacing `spacing`.
-    fn text(&self, x: f32, base: f32, size: f32, spacing: f32, text: &str, color: Color32) {
-        let pos = self.at(x, base - 0.36 * size);
-        let _ = kit::spaced_label(&self.painter, pos, Align2::LEFT_CENTER, text, size * K, spacing * K, color);
+    fn text(&self, x: f32, base: f32, style: Type, text: &str, color: Color32) {
+        let pos = self.baseline(x, base, style);
+        let _ = zerosize_ui::paint_tracked(&self.painter, pos, Align2::LEFT_CENTER, text, style, color);
     }
 
-    /// The rect that [`Canvas::text`] draws `text` in at the same grid position, size and spacing.
-    fn text_rect(&self, x: f32, base: f32, size: f32, spacing: f32, text: &str) -> Rect {
-        let pos = self.at(x, base - 0.36 * size);
-        kit::spaced_rect(&self.painter, pos, Align2::LEFT_CENTER, text, size * K, spacing * K)
+    /// The point at which [`Canvas::text`] centres the capitals of `style` on the grid baseline `base`.
+    fn baseline(&self, x: f32, base: f32, style: Type) -> Pos2 {
+        let at = self.at(x, base);
+        Pos2::new(at.x, zerosize_ui::text::center_for_baseline(at.y, style))
     }
 
-    /// `text` cut short with an ellipsis so that it, spaced as [`Canvas::text`] spaces it, fits
-    /// `max_w` design-grid units.
-    fn fit(&self, text: &str, size: f32, spacing: f32, max_w: f32) -> String {
-        let font = font_mono(&self.painter, size * K);
-        let (max, sp) = (max_w * K, spacing * K);
-        let width = |s: &str| kit::text_width(&self.painter, &font, s) + sp * s.chars().count().saturating_sub(1) as f32;
-        if width(text) <= max {
-            return text.to_owned();
-        }
-        let mut shown = text.to_owned();
-        while !shown.is_empty() && width(&format!("{shown}…")) > max {
-            shown.pop();
-        }
-        format!("{shown}…")
+    /// The rect that [`Canvas::text`] draws `text` in at the same grid position and style.
+    fn text_rect(&self, x: f32, base: f32, style: Type, text: &str) -> Rect {
+        let pos = self.baseline(x, base, style);
+        let width = zerosize_ui::tracked_width(&self.painter, style, text);
+        Align2::LEFT_CENTER.anchor_size(pos, Vec2::new(width, style.size))
+    }
+
+    /// `text` cut short with an ellipsis so that it, in `style`, fits `max_w` design-grid units.
+    fn fit(&self, text: &str, style: Type, max_w: f32) -> String {
+        zerosize_ui::text::ellipsize(&self.painter, style, text, max_w * K)
     }
 }
 
@@ -144,12 +145,12 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let strip_rect = Rect::from_min_max(Pos2::new(rect.left(), rows_rect.bottom()), rect.max);
     let cv = Canvas { painter: ui.painter().with_clip_rect(rows_rect), rect };
 
-    cv.text(36.0, 98.0, 40.0, 6.0, "MATRIX", theme::INK);
+    cv.text(36.0, 108.0, Type::TITLE, "MATRIX", theme::INK);
     let used = in_use(&state.local.matrix);
-    cv.text(38.0, 125.0, 16.0, 3.0, &format!("{used} OF {MATRIX_SLOTS} IN USE"), theme::INK_SEC);
-    cv.text(SOURCE_X, 162.0, 15.0, 3.0, "SOURCE", theme::INK_MUTED);
-    cv.text(284.0, 162.0, 15.0, 3.0, "DESTINATION 1 · SENS", theme::INK_MUTED);
-    cv.text(624.0, 162.0, 15.0, 3.0, "DESTINATION 2 · SENS", theme::INK_MUTED);
+    cv.text(38.0, 128.0, HEADING, &format!("{used} OF {MATRIX_SLOTS} IN USE"), theme::INK_SEC);
+    cv.text(SOURCE_X, 166.0, HEADING, "SOURCE", theme::INK_MUTED);
+    cv.text(284.0, 166.0, HEADING, "DESTINATION 1 · SENS", theme::INK_MUTED);
+    cv.text(624.0, 166.0, HEADING, "DESTINATION 2 · SENS", theme::INK_MUTED);
     for k in 0..MATRIX_SLOTS {
         let y = 172.0 + ROW_H * k as f32;
         cv.painter.line_segment([cv.at(38.0, y), cv.at(962.0, y)], Stroke::new(1.0_f32, theme::HAIRLINE));
@@ -158,7 +159,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     for (slot, m) in state.local.matrix.into_iter().enumerate() {
         let row = Row { slot, yc: ROW0 + ROW_H * slot as f32, off: is_off(m.source) };
         let number_color = if row.off { theme::INK_MUTED } else { theme::INK };
-        cv.painter.text(cv.at(38.0, row.yc), Align2::LEFT_CENTER, (slot + 1).to_string(), font_mono(&cv.painter, 26.0 * K), number_color);
+        let _ = zerosize_ui::paint_tracked(&cv.painter, cv.baseline(38.0, row.yc + 8.0, Type::VALUE_XL), Align2::LEFT_CENTER, &(slot + 1).to_string(), Type::VALUE_XL, number_color);
 
         source_cell(ui, &cv, state, actions, row, m.source);
         for (d, (dest, sens)) in [(m.dest1, m.sens1), (m.dest2, m.sens2)].into_iter().enumerate() {
@@ -175,8 +176,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
 /// controller values and the Pad Hold switch.
 fn controllers_strip(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, actions: &mut Vec<NativeAction>) {
     cv.painter.line_segment([cv.at(38.0, 562.0), cv.at(962.0, 562.0)], Stroke::new(1.0_f32, theme::HAIRLINE));
-    cv.text(38.0, 610.0, 16.0, 3.0, "CONTROLLERS", theme::INK);
-    cv.text(38.0, 632.0, 14.0, 2.0, "HOST PARAMETERS", theme::INK_MUTED);
+    cv.text(38.0, 610.0, Type::BUTTON, "CONTROLLERS", theme::INK);
+    cv.text(38.0, 632.0, HEADING, "HOST PARAMETERS", theme::INK_MUTED);
     let engine = state.engine.controllers;
     for (c, name, x) in CONTROLLER_RINGS {
         controller_ring(ui, cv, actions, c, name, x, controller_value(engine, c));
@@ -198,8 +199,8 @@ fn controller_ring(ui: &mut egui::Ui, cv: &Canvas, actions: &mut Vec<NativeActio
     let pressed = ui.input(|i| i.pointer.primary_down());
     let ring = Rect::from_center_size(cv.at(x, RING_Y), Vec2::splat(RingSize::Mini.diameter()));
     let before = running.unwrap_or(engine);
-    let value_pos = cv.at(x + CAPTION_DX, 642.0 - 0.36 * 17.0);
-    let entry_at = value_rect(&cv.painter, value_pos, 17.0, &before.to_string());
+    let value_pos = cv.baseline(x + CAPTION_DX, 642.0, VALUE);
+    let entry_at = value_rect(&cv.painter, value_pos, VALUE, &before.to_string());
     let spec = RingSpec { label: "", value: i32::from(before), min: 0, max: 127, default: 0, signed: false, entry_at: Some(entry_at) };
     let salt = format!("mx_ctl_{name}");
     let changed = kit::value_ring(ui, &salt, ring, RingSize::Mini, &spec).map(|v| v.clamp(0, 127) as u8);
@@ -208,17 +209,17 @@ fn controller_ring(ui: &mut egui::Ui, cv: &Canvas, actions: &mut Vec<NativeActio
     actions.extend(edits.into_iter().map(NativeAction::Controller));
 
     let shown = changed.or(running).unwrap_or(engine);
-    cv.text(x + CAPTION_DX, RING_Y - 4.0, 15.0, 2.0, name, theme::INK_SEC);
+    cv.text(x + CAPTION_DX, RING_Y - 4.0, HEADING, name, theme::INK_SEC);
     if !kit::ring_typing(ui, &salt) {
-        cv.text(x + CAPTION_DX, 642.0, 17.0, 0.0, &shown.to_string(), if shown == 0 { theme::INK_MUTED } else { theme::INK });
+        cv.text(x + CAPTION_DX, 642.0, VALUE, &shown.to_string(), if shown == 0 { theme::INK_MUTED } else { theme::INK });
     }
 }
 
-/// The rect a mono value `text` covers at grid font `size`, its left edge at `pos` and centred on
-/// it vertically: the field that types the value centres on this.
-fn value_rect(painter: &Painter, pos: Pos2, size: f32, text: &str) -> Rect {
-    let width = kit::text_width(painter, &font_mono(painter, size * K), text);
-    Rect::from_min_size(pos - Vec2::new(0.0, size * K * 0.5), Vec2::new(width, size * K))
+/// The rect a value `text` covers in `style`, its left edge at `pos` and centred on it vertically:
+/// the field that types the value centres on this.
+fn value_rect(painter: &Painter, pos: Pos2, style: Type, text: &str) -> Rect {
+    let width = zerosize_ui::tracked_width(painter, style, text);
+    Rect::from_min_size(pos - Vec2::new(0.0, style.size * 0.5), Vec2::new(width, style.size))
 }
 
 /// The edits of one frame of a ring gesture, and the value the gesture holds afterwards. A value
@@ -268,9 +269,9 @@ fn xy_pad(ui: &mut egui::Ui, cv: &Canvas, actions: &mut Vec<NativeAction>, hold:
     painter.line_segment([Pos2::new(square.left(), dot.y), Pos2::new(square.right(), dot.y)], cross);
     painter.circle_filled(dot, 6.0 * K, theme::ACCENT);
 
-    cv.text(846.0, 592.0, 15.0, 2.0, "PAD", theme::INK_SEC);
-    cv.text(846.0, 618.0, 17.0, 0.0, &format!("X {x}"), theme::INK);
-    cv.text(846.0, 642.0, 17.0, 0.0, &format!("Y {y}"), theme::INK);
+    cv.text(846.0, 592.0, HEADING, "PAD", theme::INK_SEC);
+    cv.text(846.0, 618.0, VALUE, &format!("X {x}"), theme::INK);
+    cv.text(846.0, 642.0, VALUE, &format!("Y {y}"), theme::INK);
 }
 
 /// The normalized value of the pad's X and Y for a point `p` on `square`: X grows to the right, Y to
@@ -328,7 +329,7 @@ fn source_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, action
     let (short, words) = label_text(matrix_labels::source(source));
     let hit = Rect::from_min_max(cv.at(SOURCE_X - 6.0, row.yc - 22.0), cv.at(SOURCE_X + SOURCE_LABEL_W, row.yc + 22.0));
     let resp = ui.interact(hit, ui.id().with(("mx_source", row.slot)), Sense::click());
-    let at = cv.text_rect(SOURCE_X, row.yc - 3.0, 19.0, 2.0, short);
+    let at = cv.text_rect(SOURCE_X, row.yc - 3.0, SHORT, short);
     let last = i32::try_from(matrix_labels::SOURCES.len() - 1).unwrap_or(0);
     let read = |t: &str| typed::read(t, 0, last, &|v: i32| matrix_labels::SOURCES[v as usize].short.to_owned());
     let entry = typed::name_entry(ui, &resp, at, short, &read, true);
@@ -347,10 +348,10 @@ fn source_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, action
         theme::INK
     };
     if !entry.editing {
-        cv.text(SOURCE_X, row.yc - 3.0, 19.0, 2.0, short, short_color);
+        cv.text(SOURCE_X, row.yc - 3.0, SHORT, short, short_color);
     }
-    let words = cv.fit(words, 14.0, 2.0, SOURCE_LABEL_W);
-    cv.text(SOURCE_X, row.yc + 15.0, 14.0, 2.0, &words, if row.off { theme::INK_MUTED } else { theme::INK_SEC });
+    let words = cv.fit(words, WORDS, SOURCE_LABEL_W);
+    cv.text(SOURCE_X, row.yc + 17.0, WORDS, &words, if row.off { theme::INK_MUTED } else { theme::INK_SEC });
 }
 
 /// The sense of destination `d` as a small signed ring, with its value beside it. A change is
@@ -359,7 +360,7 @@ fn sense_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, actions
     let cx = DEST_RING_X[d];
     let ring = Rect::from_center_size(cv.at(cx, row.yc), Vec2::splat(RingSize::Mini.diameter()));
     let value_pos = cv.at(cx + VALUE_DX, row.yc);
-    let entry_at = value_rect(&cv.painter, value_pos, 17.0, &sens_text(i32::from(sens)));
+    let entry_at = value_rect(&cv.painter, value_pos, VALUE, &sens_text(i32::from(sens)));
     let default = loaded_sense(state, row.slot, d);
     let spec = RingSpec { label: "", value: i32::from(sens), min: -SENS_MAX, max: SENS_MAX, default, signed: true, entry_at: Some(entry_at) };
     let salt = format!("mx_sense{d}_{}", row.slot);
@@ -370,7 +371,7 @@ fn sense_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, actions
     if !kit::ring_typing(ui, &salt) {
         let shown = changed.unwrap_or(i32::from(sens));
         let color = if row.off || shown == 0 { theme::INK_MUTED } else { theme::INK };
-        cv.painter.text(value_pos, Align2::LEFT_CENTER, sens_text(shown), font_mono(&cv.painter, 17.0 * K), color);
+        let _ = zerosize_ui::paint_tracked(&cv.painter, value_pos, Align2::LEFT_CENTER, &sens_text(shown), VALUE, color);
     }
 }
 
@@ -397,7 +398,7 @@ fn dest_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, actions:
     let x = DEST_RING_X[d] + DEST_LABEL_DX;
     let hit = Rect::from_min_max(cv.at(x - 6.0, row.yc - 22.0), cv.at(x + DEST_LABEL_W, row.yc + 22.0));
     let resp = ui.interact(hit, ui.id().with(("mx_dest", row.slot, d)), Sense::click());
-    let at = cv.text_rect(x, row.yc - 3.0, 17.0, 1.0, short);
+    let at = cv.text_rect(x, row.yc - 3.0, SHORT, short);
     let last = i32::try_from(matrix_labels::DESTS.len() - 1).unwrap_or(0);
     let read = |t: &str| typed::read(t, 0, last, &|v: i32| matrix_labels::DESTS[v as usize].short.to_owned());
     let entry = typed::name_entry(ui, &resp, at, short, &read, true);
@@ -418,10 +419,10 @@ fn dest_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, actions:
         theme::INK
     };
     if !entry.editing {
-        cv.text(x, row.yc - 3.0, 17.0, 1.0, short, short_color);
+        cv.text(x, row.yc - 3.0, SHORT, short, short_color);
     }
-    let words = cv.fit(words, 14.0, 2.0, DEST_LABEL_W);
-    cv.text(x, row.yc + 15.0, 14.0, 2.0, &words, if off { theme::INK_MUTED } else { theme::INK_SEC });
+    let words = cv.fit(words, WORDS, DEST_LABEL_W);
+    cv.text(x, row.yc + 17.0, WORDS, &words, if off { theme::INK_MUTED } else { theme::INK_SEC });
 }
 
 /// The short and words text of a matrix label: `?` and nothing for a value the table does not name.
@@ -556,14 +557,14 @@ mod tests {
         let mut st = NativeUiState::default();
         assert_eq!(st.local.matrix[0].source, 0);
         let bytes = write(&mut st, 0, MatrixField::Dest1, 5);
-        assert!(!bytes.is_empty());
+        assert_ne!(bytes, Vec::<u8>::new());
         assert_eq!(st.local.matrix[0].dest1, 5);
     }
 
     #[test]
     fn a_slot_past_the_end_writes_nothing() {
         let mut st = NativeUiState::default();
-        assert!(write(&mut st, MATRIX_SLOTS, MatrixField::Source, 1).is_empty());
+        assert_eq!(write(&mut st, MATRIX_SLOTS, MatrixField::Source, 1), Vec::<u8>::new());
     }
 
     #[test]

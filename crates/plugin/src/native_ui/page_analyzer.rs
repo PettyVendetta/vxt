@@ -3,8 +3,8 @@
 //!
 //! The page never feeds or advances the analyzer; the editor does that. Its clicks only set the
 //! analyzer's input and edge, reset its peaks, and flip the page's live flag. Geometry is in
-//! points, relative to the page rect (592 × 400 on the 640 × 480 screen), with the reference's
-//! positions taken from its 2.5× render.
+//! points, relative to the page rect (1200 × 780 on the 1280 × 960 canvas), laid out on the kit's
+//! type and the kit's button and field heights.
 
 #![allow(
     clippy::cast_precision_loss,
@@ -17,9 +17,10 @@ use nih_plug_egui::egui::{
     self, Align2, Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke,
     StrokeKind, Vec2,
 };
+use zerosize_ui::Type;
 
 use super::kit;
-use super::theme::{self, font_mono, font_ui_bold};
+use super::theme;
 use crate::analyzer::analysis::{Analyzer, Edge, Input, POINTS, SCOPE_POINTS, View};
 use crate::analyzer::bands::CENTRES;
 
@@ -63,30 +64,32 @@ pub(crate) struct Layout {
 }
 
 /// The control row's centre line, and the footer's.
-const ROW_Y: f32 = 12.0;
-const FOOTER_Y: f32 = 382.0;
+const ROW_Y: f32 = 18.0;
+const FOOTER_Y: f32 = 738.0;
 /// Width of the page content, in points.
-const WIDTH: f32 = 592.0;
+const WIDTH: f32 = 1200.0;
+/// The title's and the subtitle's centre lines.
+const TITLE_Y: f32 = 80.0;
+const SUBTITLE_Y: f32 = 124.0;
 /// The spectrum box and the scope box, top and bottom edges.
-const SPEC_TOP: f32 = 67.0;
-const SPEC_BOT: f32 = 169.0;
-const SCOPE_TOP: f32 = 269.0;
-const SCOPE_BOT: f32 = 363.0;
-/// Centre lines of the L and R meters, the x range of their tracks, and the divider above the scope.
-const METER_L_Y: f32 = 199.0;
-const METER_R_Y: f32 = 217.0;
-const TRACK_X0: f32 = 18.0;
-/// The meters' readouts: set at 8 pt with 0.8 pt spacing, right-aligned at the content's edge. The
-/// widest readout the meter can show is `READOUT_WIDEST`; the track ends `TRACK_GAP` left of it.
-const READOUT_SIZE: f32 = 8.0;
-const READOUT_SPACING: f32 = 0.8;
+const SPEC_TOP: f32 = 156.0;
+const SPEC_BOT: f32 = 372.0;
+const SCOPE_TOP: f32 = 542.0;
+const SCOPE_BOT: f32 = 702.0;
+/// Centre lines of the L and R meters, the x of their tracks' left end, and the divider above the scope.
+const METER_L_Y: f32 = 424.0;
+const METER_R_Y: f32 = 452.0;
+const TRACK_X0: f32 = 36.0;
+/// The meters' readouts are set in [`READOUT`] and right-aligned at the content's edge. The widest
+/// readout the meter can show is `READOUT_WIDEST`; the track ends `TRACK_GAP` left of it.
+const READOUT: Type = Type::VALUE_SM;
 const READOUT_WIDEST: &str = "-119.9 DB";
-const TRACK_GAP: f32 = 8.0;
-const DIVIDER_Y: f32 = 247.0;
-const SCOPE_TITLE_Y: f32 = 259.0;
-/// The phase bar's top and bottom edges.
-const PHASE_TOP: f32 = 379.4;
-const PHASE_BOT: f32 = 384.4;
+const TRACK_GAP: f32 = 16.0;
+const DIVIDER_Y: f32 = 504.0;
+const SCOPE_TITLE_Y: f32 = 526.0;
+/// The phase bar's top and bottom edges: ten points, centred on the footer's line.
+const PHASE_TOP: f32 = FOOTER_Y - 5.0;
+const PHASE_BOT: f32 = FOOTER_Y + 5.0;
 
 /// The spectrum's dB range: `-6` at the top of its box, `-84` at the bottom.
 const DB_TOP: f32 = -6.0;
@@ -112,36 +115,50 @@ const FREQ_LABELS: [(f32, &str); 10] = [
     (20000.0, "20K"),
 ];
 
-/// The control row's options, with the x of each caption: tab order, then input order.
-const TABS: [(Tab, &str, f32); 2] = [(Tab::Thirds, "1/3-OCT", 0.0), (Tab::Fft, "FFT", 40.4)];
+/// The control row's options, with the x of each caption: tab order, then input order. Each option's
+/// hit area is `OPTION_HIT` wide around its caption.
+const TABS: [(Tab, &str, f32); 2] = [(Tab::Thirds, "1/3-OCT", 0.0), (Tab::Fft, "FFT", 100.0)];
 const INPUTS: [(Input, &str, f32); 3] = [
-    (Input::Both, "L+R", 134.0),
-    (Input::Left, "L", 158.0),
-    (Input::Right, "R", 172.0),
+    (Input::Both, "L+R", 240.0),
+    (Input::Left, "L", 300.0),
+    (Input::Right, "R", 340.0),
 ];
-const EDGES: [(Edge, &str, f32); 2] = [(Edge::Rise, "RISE", 29.2), (Edge::Fall, "FALL", 55.2)];
-
-/// Size and letter spacing of the captions on the control row and the footer.
-const CAPTION: f32 = 7.0;
-const CAPTION_SPACING: f32 = 0.8;
+const EDGES: [(Edge, &str, f32); 2] = [(Edge::Rise, "RISE", 64.0), (Edge::Fall, "FALL", 124.0)];
+/// The options' kit type: a caption that is clickable, and the captions and labels that are not.
+const OPTION: Type = Type::BUTTON;
+const CAPTION: Type = Type::CAPTION;
+const LABEL: Type = Type::SUBLABEL;
+/// The underline under a selected option sits this far below its caption's centre line.
+const UNDERLINE_DY: f32 = 10.0;
+/// The space an option takes on either side of its caption, for its hit area.
+const OPTION_HIT: f32 = 6.0;
+/// The RESET PEAKS button and the LIVE capsule, on the control row.
+const RESET_X: (f32, f32) = (860.0, 1060.0);
+const LIVE_X: (f32, f32) = (1088.0, WIDTH);
+/// The LIVE capsule's dot and its caption, from the capsule's left edge.
+const LIVE_DOT_DX: f32 = 22.0;
+const LIVE_TEXT_DX: f32 = 36.0;
 
 /// The page's rect → its clickable areas.
 pub(crate) fn layout(rect: Rect) -> Layout {
     let span =
         |x0: f32, x1: f32, y0: f32, y1: f32| Rect::from_min_max(at(rect, x0, y0), at(rect, x1, y1));
-    let row = |x0: f32, x1: f32| span(x0, x1, ROW_Y - 8.0, ROW_Y + 8.0);
-    let footer = |x0: f32, x1: f32| span(x0, x1, FOOTER_Y - 8.0, FOOTER_Y + 8.0);
+    let row = |x: f32, width: f32| span(x - OPTION_HIT, x + width + OPTION_HIT, ROW_Y - BUTTON_HALF, ROW_Y + BUTTON_HALF);
+    let footer = |x: f32, width: f32| span(x - OPTION_HIT, x + width + OPTION_HIT, FOOTER_Y - BUTTON_HALF, FOOTER_Y + BUTTON_HALF);
     Layout {
-        tabs: [row(-3.0, 36.0), row(37.5, 58.0)],
-        inputs: [row(132.0, 151.0), row(156.0, 166.0), row(170.0, 180.0)],
-        edges: [footer(27.0, 50.0), footer(53.0, 76.0)],
-        reset: span(456.0, 530.0, ROW_Y - 8.5, ROW_Y + 8.5),
-        live: span(538.0, WIDTH, ROW_Y - 8.5, ROW_Y + 8.5),
+        tabs: [row(TABS[0].2, 72.0), row(TABS[1].2, 30.0)],
+        inputs: [row(INPUTS[0].2, 30.0), row(INPUTS[1].2, 8.0), row(INPUTS[2].2, 8.0)],
+        edges: [footer(EDGES[0].2, 40.0), footer(EDGES[1].2, 40.0)],
+        reset: span(RESET_X.0, RESET_X.1, ROW_Y - BUTTON_HALF, ROW_Y + BUTTON_HALF),
+        live: span(LIVE_X.0, LIVE_X.1, ROW_Y - BUTTON_HALF, ROW_Y + BUTTON_HALF),
         spectrum: span(0.0, WIDTH, SPEC_TOP, SPEC_BOT),
         scope: span(0.0, WIDTH, SCOPE_TOP, SCOPE_BOT),
-        phase: span(186.0, 275.6, PHASE_TOP, PHASE_BOT),
+        phase: span(372.0, 551.0, PHASE_TOP, PHASE_BOT),
     }
 }
+
+/// Half the kit's button height: the clickable rows are as tall as a button.
+const BUTTON_HALF: f32 = zerosize_ui::metrics::BUTTON_H / 2.0;
 
 /// Draws the HD ANALYZER page inside `rect`, and applies the clicks on its controls.
 pub(crate) fn draw(ui: &mut egui::Ui, rect: Rect, analyzer: &mut Analyzer, page: &mut PageState) {
@@ -178,6 +195,11 @@ fn at(rect: Rect, x: f32, y: f32) -> Pos2 {
     rect.min + Vec2::new(x, y)
 }
 
+/// Draws `text` in `style` with its `align` anchor at `pos`, and returns the width it takes.
+fn draw_label(painter: &Painter, pos: Pos2, align: Align2, text: &str, style: Type, color: Color32) -> f32 {
+    zerosize_ui::paint_tracked(painter, pos, align, text, style, color).width()
+}
+
 /// The control row: the spectrum tab, the input, the sample rate, RESET PEAKS and LIVE.
 fn control_row(
     ui: &mut egui::Ui,
@@ -187,57 +209,19 @@ fn control_row(
     page: &mut PageState,
 ) {
     for (i, (tab, label, x)) in TABS.into_iter().enumerate() {
-        if option(
-            ui,
-            at(rect, x, ROW_Y),
-            lay.tabs[i],
-            label,
-            label,
-            page.tab == tab,
-        ) {
+        if option(ui, at(rect, x, ROW_Y), lay.tabs[i], label, label, page.tab == tab) {
             page.tab = tab;
         }
     }
-    let painter = ui.painter();
-    let _ = kit::spaced_label(
-        painter,
-        at(rect, 116.0, ROW_Y),
-        Align2::LEFT_CENTER,
-        "IN",
-        CAPTION,
-        CAPTION_SPACING,
-        theme::INK_SEC,
-    );
+    let painter = ui.painter().clone();
+    draw_label(&painter, at(rect, 200.0, ROW_Y), Align2::LEFT_CENTER, "IN", CAPTION, theme::INK_SEC);
     for (i, (input, label, x)) in INPUTS.into_iter().enumerate() {
-        if option(
-            ui,
-            at(rect, x, ROW_Y),
-            lay.inputs[i],
-            label,
-            label,
-            analyzer.input() == input,
-        ) {
+        if option(ui, at(rect, x, ROW_Y), lay.inputs[i], label, label, analyzer.input() == input) {
             analyzer.set_input(input);
         }
     }
-    let _ = kit::spaced_label(
-        painter,
-        at(rect, 234.0, ROW_Y),
-        Align2::LEFT_CENTER,
-        "SR",
-        CAPTION,
-        CAPTION_SPACING,
-        theme::INK_SEC,
-    );
-    let _ = kit::spaced_label(
-        painter,
-        at(rect, 252.0, ROW_Y),
-        Align2::LEFT_CENTER,
-        &rate_label(analyzer.view().rate),
-        8.0,
-        CAPTION_SPACING,
-        theme::INK,
-    );
+    draw_label(&painter, at(rect, 400.0, ROW_Y), Align2::LEFT_CENTER, "SR", CAPTION, theme::INK_SEC);
+    draw_label(&painter, at(rect, 440.0, ROW_Y), Align2::LEFT_CENTER, &rate_label(analyzer.view().rate), READOUT, theme::INK);
     if kit::outline_button(ui, "reset_peaks", lay.reset, "RESET PEAKS", true) {
         analyzer.reset_peaks();
     }
@@ -262,43 +246,27 @@ fn live_pill(ui: &egui::Ui, rect: Rect, page: &mut PageState) {
         Stroke::new(1.0_f32, stroke),
         StrokeKind::Inside,
     );
-    let dot = Pos2::new(rect.left() + 16.0, rect.center().y);
+    let dot = Pos2::new(rect.left() + LIVE_DOT_DX, rect.center().y);
     if page.live {
-        painter.circle_filled(dot, 2.6, theme::ACCENT);
+        painter.circle_filled(dot, 4.0, theme::ACCENT);
     } else {
-        painter.circle_stroke(dot, 2.6, Stroke::new(1.0_f32, theme::INK_SEC));
+        painter.circle_stroke(dot, 4.0, Stroke::new(1.0_f32, theme::INK_SEC));
     }
-    let _ = kit::spaced_label(
+    draw_label(
         painter,
-        Pos2::new(rect.left() + 23.0, rect.center().y),
+        Pos2::new(rect.left() + LIVE_TEXT_DX, rect.center().y),
         Align2::LEFT_CENTER,
         "LIVE",
-        7.5,
-        1.0,
+        CAPTION,
         theme::INK,
     );
 }
 
 /// The edge row of the footer: TRIG, then RISE and FALL.
 fn edge_row(ui: &egui::Ui, rect: Rect, lay: &Layout, analyzer: &mut Analyzer) {
-    let _ = kit::spaced_label(
-        ui.painter(),
-        at(rect, 0.0, FOOTER_Y),
-        Align2::LEFT_CENTER,
-        "TRIG",
-        CAPTION,
-        CAPTION_SPACING,
-        theme::INK_SEC,
-    );
+    draw_label(ui.painter(), at(rect, 0.0, FOOTER_Y), Align2::LEFT_CENTER, "TRIG", CAPTION, theme::INK_SEC);
     for (i, (edge, label, x)) in EDGES.into_iter().enumerate() {
-        if option(
-            ui,
-            at(rect, x, FOOTER_Y),
-            lay.edges[i],
-            label,
-            label,
-            analyzer.edge() == edge,
-        ) {
+        if option(ui, at(rect, x, FOOTER_Y), lay.edges[i], label, label, analyzer.edge() == edge) {
             analyzer.set_edge(edge);
         }
     }
@@ -306,14 +274,7 @@ fn edge_row(ui: &egui::Ui, rect: Rect, lay: &Layout, analyzer: &mut Analyzer) {
 
 /// A caption on a control row: INK with an ACCENT underline when `on`, otherwise muted (brighter
 /// under the pointer). Returns `true` when it is clicked.
-fn option(
-    ui: &egui::Ui,
-    origin: Pos2,
-    hit: Rect,
-    key: &'static str,
-    label: &str,
-    on: bool,
-) -> bool {
+fn option(ui: &egui::Ui, origin: Pos2, hit: Rect, key: &'static str, text: &str, on: bool) -> bool {
     let resp = ui.interact(hit, ui.id().with(key), Sense::click());
     let color = if on || resp.hovered() {
         theme::INK
@@ -321,17 +282,9 @@ fn option(
         theme::INK_SEC
     };
     let painter = ui.painter();
-    let width = kit::spaced_label(
-        painter,
-        origin,
-        Align2::LEFT_CENTER,
-        label,
-        CAPTION,
-        CAPTION_SPACING,
-        color,
-    );
+    let width = draw_label(painter, origin, Align2::LEFT_CENTER, text, OPTION, color);
     if on {
-        let y = origin.y + 6.0;
+        let y = origin.y + UNDERLINE_DY;
         painter.line_segment(
             [Pos2::new(origin.x, y), Pos2::new(origin.x + width, y)],
             Stroke::new(1.0_f32, theme::ACCENT),
@@ -346,13 +299,7 @@ fn option(
 
 /// The title, the subtitle with the FFT size or the band mode, and the RMS and peak levels.
 fn header(painter: &Painter, rect: Rect, view: &View, tab: Tab) {
-    painter.text(
-        at(rect, 0.0, 34.8),
-        Align2::LEFT_CENTER,
-        "SPECTRUM",
-        font_ui_bold(painter, 20.0),
-        theme::INK,
-    );
+    draw_label(painter, at(rect, 0.0, TITLE_Y), Align2::LEFT_CENTER, "SPECTRUM", Type::TITLE, theme::INK);
     let subtitle = match tab {
         Tab::Fft => format!(
             "FFT {} · HANN · RMS {:.1} DB · PEAK {:.1}",
@@ -363,15 +310,7 @@ fn header(painter: &Painter, rect: Rect, view: &View, tab: Tab) {
             view.rms_db, view.peak_db
         ),
     };
-    let _ = kit::spaced_label(
-        painter,
-        at(rect, 0.0, 50.8),
-        Align2::LEFT_CENTER,
-        &subtitle,
-        8.0,
-        1.0,
-        theme::INK_SEC,
-    );
+    draw_label(painter, at(rect, 0.0, SUBTITLE_Y), Align2::LEFT_CENTER, &subtitle, Type::STATUS, theme::INK_SEC);
 }
 
 /// Maps a frequency to x on the spectrum box's log axis, 20 Hz at the left and 20 kHz at the right.
@@ -391,11 +330,9 @@ fn index_x(area: Rect, i: usize, n: usize) -> f32 {
     area.left() + i as f32 / (n - 1) as f32 * area.width()
 }
 
-/// Width of a meter readout in its font, with the spacing between its characters.
+/// Width of a meter readout in its style.
 fn readout_width(painter: &Painter, text: &str) -> f32 {
-    let font = font_mono(painter, READOUT_SIZE);
-    let gaps = text.chars().count().saturating_sub(1) as f32;
-    kit::text_width(painter, &font, text) + READOUT_SPACING * gaps
+    zerosize_ui::tracked_width(painter, READOUT, text)
 }
 
 /// The meter tracks' right end: `TRACK_GAP` left of the widest readout's left edge, so no readout
@@ -417,7 +354,7 @@ fn grid(painter: &Painter, area: Rect) {
         for row in 1..GRID_ROWS {
             let x = area.left() + area.width() * col as f32 / GRID_COLS as f32;
             let y = area.top() + area.height() * row as f32 / GRID_ROWS as f32;
-            painter.circle_filled(Pos2::new(x, y), 0.7, theme::GRID);
+            painter.circle_filled(Pos2::new(x, y), 1.0, theme::GRID);
         }
     }
 }
@@ -448,26 +385,18 @@ fn fft_curve(painter: &Painter, area: Rect, view: &View) {
     painter.line(curve, Stroke::new(2.0_f32, theme::INK));
     if let Some((_, hz)) = view.marker {
         let x = freq_x(area, hz);
-        let label = if hz >= 1000.0 {
+        let text = if hz >= 1000.0 {
             format!("{:.1}K", hz / 1000.0)
         } else {
             format!("{hz:.0} HZ")
         };
         // The label sits just right of the line, or left of it near the box's right edge.
-        let (anchor, label_x) = if x < area.right() - 70.0 {
+        let (anchor, label_x) = if x < area.right() - 90.0 {
             (Align2::LEFT_CENTER, x + 6.0)
         } else {
             (Align2::RIGHT_CENTER, x - 6.0)
         };
-        let _ = kit::spaced_label(
-            painter,
-            Pos2::new(label_x, area.top() - 7.0),
-            anchor,
-            &label,
-            7.5,
-            1.0,
-            theme::ACCENT,
-        );
+        draw_label(painter, Pos2::new(label_x, area.top() - 12.0), anchor, &text, LABEL, theme::ACCENT);
         let dashes = Shape::dashed_line(
             &[Pos2::new(x, area.top()), Pos2::new(x, area.bottom())],
             Stroke::new(1.0_f32, theme::INK_MUTED),
@@ -515,31 +444,17 @@ fn spectrum_frame(painter: &Painter, area: Rect) {
     );
     grid(painter, area);
     for db in DB_LABELS {
-        painter.text(
-            Pos2::new(area.left() + 5.0, spec_y(area, db) + 3.0),
-            Align2::LEFT_TOP,
-            format!("{db:.0}"),
-            font_mono(painter, 6.5),
-            theme::INK_MUTED,
-        );
+        draw_label(painter, Pos2::new(area.left() + 8.0, spec_y(area, db)), Align2::LEFT_CENTER, &format!("{db:.0}"), LABEL, theme::INK_MUTED);
     }
-    let y = area.bottom() + 7.0;
+    let y = area.bottom() + 14.0;
     let last = FREQ_LABELS.len() - 1;
-    for (i, &(hz, label)) in FREQ_LABELS.iter().enumerate() {
+    for (i, &(hz, text)) in FREQ_LABELS.iter().enumerate() {
         let (anchor, x) = match i {
             0 => (Align2::LEFT_CENTER, area.left()),
             _ if i == last => (Align2::RIGHT_CENTER, area.right()),
             _ => (Align2::CENTER_CENTER, freq_x(area, hz)),
         };
-        let _ = kit::spaced_label(
-            painter,
-            Pos2::new(x, y),
-            anchor,
-            label,
-            7.0,
-            0.6,
-            theme::INK_SEC,
-        );
+        draw_label(painter, Pos2::new(x, y), anchor, text, LABEL, theme::INK_SEC);
     }
 }
 
@@ -563,19 +478,11 @@ fn fill_below(painter: &Painter, curve: &[Pos2], bottom: f32, color: Color32) {
 /// scale ticks under the R track.
 fn meters(painter: &Painter, rect: Rect, view: &View) {
     let x1 = track_x1(painter);
-    for (y, label, meter) in [
+    for (y, text, meter) in [
         (METER_L_Y, "L", view.meters[0]),
         (METER_R_Y, "R", view.meters[1]),
     ] {
-        let _ = kit::spaced_label(
-            painter,
-            at(rect, 0.0, y),
-            Align2::LEFT_CENTER,
-            label,
-            8.0,
-            0.5,
-            theme::INK_SEC,
-        );
+        draw_label(painter, at(rect, 0.0, y), Align2::LEFT_CENTER, text, CAPTION, theme::INK_SEC);
         painter.line_segment(
             [at(rect, TRACK_X0, y), at(rect, x1, y)],
             Stroke::new(1.0_f32, theme::HAIRLINE_HI),
@@ -583,45 +490,29 @@ fn meters(painter: &Painter, rect: Rect, view: &View) {
         let rms_x = meter_x(meter.rms_db, x1);
         painter.line_segment(
             [at(rect, TRACK_X0, y), at(rect, rms_x, y)],
-            Stroke::new(3.5_f32, theme::INK),
+            Stroke::new(4.0_f32, theme::INK),
         );
         let peak_color = if meter.peak_db > -6.0 {
             theme::ACCENT
         } else {
             theme::INK
         };
-        painter.circle_filled(at(rect, meter_x(meter.peak_db, x1), y), 2.6, peak_color);
+        painter.circle_filled(at(rect, meter_x(meter.peak_db, x1), y), 3.5, peak_color);
         // At the floor the readout is "-INF DB", which keeps clear of the track's end.
         let value = if meter.rms_db <= -119.5 {
             "-INF DB".to_owned()
         } else {
             format!("{:.1} DB", meter.rms_db)
         };
-        let _ = kit::spaced_label(
-            painter,
-            at(rect, WIDTH, y),
-            Align2::RIGHT_CENTER,
-            &value,
-            8.0,
-            0.8,
-            theme::INK,
-        );
+        draw_label(painter, at(rect, WIDTH, y), Align2::RIGHT_CENTER, &value, READOUT, theme::INK);
     }
     for db in METER_TICKS {
         let x = meter_x(db, x1);
         painter.line_segment(
-            [at(rect, x, METER_R_Y + 8.0), at(rect, x, METER_R_Y + 12.0)],
+            [at(rect, x, METER_R_Y + 12.0), at(rect, x, METER_R_Y + 20.0)],
             Stroke::new(1.0_f32, theme::INK_MUTED),
         );
-        let _ = kit::spaced_label(
-            painter,
-            at(rect, x, METER_R_Y + 18.0),
-            Align2::CENTER_CENTER,
-            &format!("{db:.0}"),
-            6.5,
-            0.4,
-            theme::INK_MUTED,
-        );
+        draw_label(painter, at(rect, x, METER_R_Y + 32.0), Align2::CENTER_CENTER, &format!("{db:.0}"), LABEL, theme::INK_MUTED);
     }
     painter.line_segment(
         [at(rect, 0.0, DIVIDER_Y), at(rect, WIDTH, DIVIDER_Y)],
@@ -632,25 +523,9 @@ fn meters(painter: &Painter, rect: Rect, view: &View) {
 /// The oscilloscope: its title and span, the framed box with its grid and centre line, the trace and
 /// the trigger dot.
 fn scope(painter: &Painter, rect: Rect, lay: &Layout, view: &View) {
-    let _ = kit::spaced_label(
-        painter,
-        at(rect, 0.0, SCOPE_TITLE_Y),
-        Align2::LEFT_CENTER,
-        "OSCILLOSCOPE",
-        8.5,
-        1.6,
-        theme::INK,
-    );
+    draw_label(painter, at(rect, 0.0, SCOPE_TITLE_Y), Align2::LEFT_CENTER, "OSCILLOSCOPE", CAPTION, theme::INK);
     let span = format!("{:.1} MS", view.scope_ms);
-    let _ = kit::spaced_label(
-        painter,
-        at(rect, WIDTH, SCOPE_TITLE_Y),
-        Align2::RIGHT_CENTER,
-        &span,
-        8.0,
-        0.8,
-        theme::INK_SEC,
-    );
+    draw_label(painter, at(rect, WIDTH, SCOPE_TITLE_Y), Align2::RIGHT_CENTER, &span, LABEL, theme::INK_SEC);
     let area = lay.scope;
     painter.rect_stroke(
         area,
@@ -667,7 +542,7 @@ fn scope(painter: &Painter, rect: Rect, lay: &Layout, view: &View) {
         ],
         Stroke::new(1.0_f32, theme::HAIRLINE),
     );
-    let swing = area.height() * 0.5 - 6.0;
+    let swing = area.height() * 0.5 - 12.0;
     let trace: Vec<Pos2> = view
         .scope
         .iter()
@@ -676,22 +551,14 @@ fn scope(painter: &Painter, rect: Rect, lay: &Layout, view: &View) {
         .collect();
     let trigger = (view.trigger.clamp(0.0, 1.0) * (SCOPE_POINTS - 1) as f32).round() as usize;
     if let Some(&dot) = trace.get(trigger) {
-        painter.circle_filled(dot, 2.5, theme::ACCENT);
+        painter.circle_filled(dot, 4.0, theme::ACCENT);
     }
-    painter.line(trace, Stroke::new(1.2_f32, theme::INK));
+    painter.line(trace, Stroke::new(1.6_f32, theme::INK));
 }
 
 /// The footer after the edge row: the phase bar, then L, R and the correlation.
 fn footer(painter: &Painter, rect: Rect, lay: &Layout, view: &View) {
-    let _ = kit::spaced_label(
-        painter,
-        at(rect, 158.0, FOOTER_Y),
-        Align2::LEFT_CENTER,
-        "PHASE",
-        CAPTION,
-        CAPTION_SPACING,
-        theme::INK_SEC,
-    );
+    draw_label(painter, at(rect, 316.0, FOOTER_Y), Align2::LEFT_CENTER, "PHASE", CAPTION, theme::INK_SEC);
     let bar = lay.phase;
     painter.rect_stroke(
         bar,
@@ -707,29 +574,13 @@ fn footer(painter: &Painter, rect: Rect, lay: &Layout, view: &View) {
     );
     painter.rect_filled(fill, CornerRadius::ZERO, theme::INK);
     let readings = [
-        ("L", format!("{:.1}", view.meters[0].rms_db), 362.0),
-        ("R", format!("{:.1}", view.meters[1].rms_db), 423.6),
-        ("CORR", format!("{:+.2}", view.corr), 485.2),
+        ("L", format!("{:.1}", view.meters[0].rms_db), 724.0),
+        ("R", format!("{:.1}", view.meters[1].rms_db), 847.0),
+        ("CORR", format!("{:+.2}", view.corr), 970.0),
     ];
-    for (label, value, label_x) in readings {
-        let width = kit::spaced_label(
-            painter,
-            at(rect, label_x, FOOTER_Y),
-            Align2::LEFT_CENTER,
-            label,
-            CAPTION,
-            CAPTION_SPACING,
-            theme::INK_SEC,
-        );
-        let _ = kit::spaced_label(
-            painter,
-            at(rect, label_x + width + 7.0, FOOTER_Y),
-            Align2::LEFT_CENTER,
-            &value,
-            8.5,
-            0.5,
-            theme::INK,
-        );
+    for (text, value, label_x) in readings {
+        let width = draw_label(painter, at(rect, label_x, FOOTER_Y), Align2::LEFT_CENTER, text, CAPTION, theme::INK_SEC);
+        draw_label(painter, at(rect, label_x + width + 14.0, FOOTER_Y), Align2::LEFT_CENTER, &value, READOUT, theme::INK);
     }
 }
 
@@ -743,9 +594,9 @@ mod tests {
 
     const SCREEN: Vec2 = crate::native_ui::CANVAS;
 
-    /// The page's content rect on the 640 × 480 screen: 592 × 400 points.
+    /// The page's content rect on the 1280 × 960 canvas: 1200 × 780 points, from (40, 100) to (1240, 880).
     fn page_rect() -> Rect {
-        Rect::from_min_max(Pos2::new(24.0, 40.0), Pos2::new(616.0, 440.0))
+        Rect::from_min_max(Pos2::new(40.0, 100.0), Pos2::new(1240.0, 880.0))
     }
 
     /// Runs the page through headless egui frames, one per event batch, 1/60 s apart.

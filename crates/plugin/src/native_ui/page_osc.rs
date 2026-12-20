@@ -17,34 +17,36 @@
 
 use std::f32::consts::TAU;
 
-use nih_plug_egui::egui::{self, Align2, Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
 use vxt_engine::synth_state::{
     ANALOG_WAVES, EnvState, LFO_WAVES, MOD_TYPES, OscState, SynthCatalog, SynthState, addr_env, addr_lfo, addr_zone, dt1_biased, dt1_nib2,
     dt1_nib4_u16, dt1_u7,
 };
 
 use super::kit::{self, RingSize, RingSpec};
-use super::theme::{self, font_ui_bold, with_alpha};
+use super::page_amp::{caption, name_fit, text_box};
+use super::theme::{self, with_alpha};
 use super::typed;
 use super::{ActivePicker, NativeAction, NativeUiState, OscSel};
 
-/// Vertical layout of the page, relative to its top edge (the selector row takes the first 24 px).
-/// Rhythm: name and caption (50, 74), hero (92–168), the main rings (184), the depth rings (256) and
-/// the pitch envelope band (328–384), with 16 px between the groups.
-const NAME_Y: f32 = 50.0;
-const CAPTION_Y: f32 = 74.0;
-const HERO_Y: f32 = 92.0;
-const HERO_H: f32 = 76.0;
-const MAIN_Y: f32 = 184.0;
-const DEPTH_Y: f32 = 256.0;
-const SLOT_H: f32 = 60.0;
-const ENV_Y: f32 = 328.0;
+/// Vertical layout of the page, relative to its top edge (the selector row takes the first 48 px).
+/// Rhythm: name (96) and caption (136), hero (156–306), the main rings (324), the depth rings (468),
+/// and the pitch envelope band (612–724), with 24 px between the groups.
+const NAME_Y: f32 = 96.0;
+const CAPTION_Y: f32 = 136.0;
+const HERO_Y: f32 = 156.0;
+const HERO_H: f32 = 150.0;
+const MAIN_Y: f32 = 324.0;
+const DEPTH_Y: f32 = 468.0;
+/// A ring slot: the small ring and its caption.
+const SLOT_H: f32 = RingSize::Small.slot_height();
+const ENV_Y: f32 = 612.0;
 /// Height of the pitch envelope line graph in the bottom band.
-const GRAPH_H: f32 = 44.0;
+const GRAPH_H: f32 = 110.0;
 /// Waveform cycles shown across the hero.
 const CYCLES: f32 = 2.0;
 /// Left edge of the wave name (after the two chevrons).
-const NAME_X: f32 = 44.0;
+const NAME_X: f32 = 64.0;
 
 /// Oscillator value rings. Labels and ranges follow the old `draw_osc` knobs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -531,7 +533,7 @@ pub(crate) fn mod_write(state: &mut NativeUiState, p: ModParam, v: i32) -> Vec<u
 // Drawing
 // ============================================================================
 
-/// Draw the OSC page inside `rect` (the 592 × 416 body with the selector row on top).
+/// Draw the OSC page inside `rect` (the 1200 × 780 content area with the selector row on top).
 pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: Option<&SynthCatalog>, actions: &mut Vec<NativeAction>) {
     let (row, _) = super::selector_row(rect);
     let order = [OscSel::One, OscSel::Two, OscSel::Mod];
@@ -553,23 +555,23 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
     let (left, top, right) = (rect.left(), rect.top(), rect.right());
     let width = rect.width();
 
-    // Row 0: source type (segment), then the on/off toggle and the PCM VariPhrase flags at the right
-    let row_c = top + 12.0;
+    // Row 0: source type (segment) beside the page's selector, then the on/off toggle and the PCM VariPhrase flags at the right
+    let row_c = top + 24.0;
     let type_idx = usize::from(o.osc_type).min(2);
-    if let Some(t) = kit::segment(ui, if osc2 { "osc2_type" } else { "osc1_type" }, Pos2::new(left + 84.0, row_c), &["ANALOG", "PCM", "EXT IN"], type_idx, zerosize_ui::Type::SEGMENT) {
+    if let Some(t) = kit::segment(ui, if osc2 { "osc2_type" } else { "osc1_type" }, Pos2::new(left + 200.0, row_c), &["ANALOG", "PCM", "EXT IN"], type_idx, zerosize_ui::Type::SEGMENT) {
         let bytes = type_write(state, osc2, t as u8);
         state.emit(actions, bytes);
     }
-    let sw_r = Rect::from_min_size(Pos2::new(right - 64.0, top + 2.0), Vec2::new(64.0, 20.0));
+    let sw_r = Rect::from_min_size(Pos2::new(right - 120.0, top + 6.0), Vec2::new(120.0, 36.0));
     if kit::toggle(ui, &format!("osc{n}_sw"), sw_r, &format!("OSC {n}"), o.sw) {
         let bytes = switch_write(state, osc2, !o.sw);
         state.emit(actions, bytes);
     }
     if o.osc_type == 1 {
-        let mut x = sw_r.left() - 8.0;
-        for (label, w, flag) in [("ROBOT VOICE", 92.0, Flag::Robot), ("TEMPO SYNC", 84.0, Flag::Tempo), ("VARIPHRASE", 84.0, Flag::Vari)] {
+        let mut x = sw_r.left() - 12.0;
+        for (label, w, flag) in [("ROBOT VOICE", 190.0, Flag::Robot), ("TEMPO SYNC", 170.0, Flag::Tempo), ("VARIPHRASE", 170.0, Flag::Vari)] {
             x -= w;
-            let r = Rect::from_min_size(Pos2::new(x, top + 2.0), Vec2::new(w, 20.0));
+            let r = Rect::from_min_size(Pos2::new(x, top + 6.0), Vec2::new(w, 36.0));
             let on = match flag {
                 Flag::Vari => o.vari_sw,
                 Flag::Tempo => o.tempo_sync,
@@ -579,13 +581,12 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
                 let bytes = flag_write(state, osc2, flag, !on);
                 state.emit(actions, bytes);
             }
-            x -= 8.0;
+            x -= 12.0;
         }
     }
 
     // Name row: the wave, big, with chevrons (analog and PCM) and scroll. PCM's name also opens the
     // picker. The name and the caption's number take a typed value (not EXT IN).
-    let name_r = Rect::from_min_max(Pos2::new(left + NAME_X, top + 34.0), Pos2::new(right, top + 66.0));
     let (name, number) = match o.osc_type {
         0 => {
             let idx = usize::from(o.ana_wave);
@@ -594,12 +595,12 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
         1 => (pcm_name(o.wave_num, catalog), format!("WAVE {:03}", o.wave_num)),
         _ => ("EXTERNAL INPUT".to_owned(), String::new()),
     };
-    let caption = wave_caption(o.osc_type, o.ana_wave, o.wave_num);
+    let caption_text = wave_caption(o.osc_type, o.ana_wave, o.wave_num);
     let pickable = o.osc_type == 1;
     let mut step = 0;
     if o.osc_type != 2 {
-        let prev = Rect::from_min_size(Pos2::new(left, top + 42.0), Vec2::new(16.0, 16.0));
-        let next = Rect::from_min_size(Pos2::new(left + 22.0, top + 42.0), Vec2::new(16.0, 16.0));
+        let prev = Rect::from_center_size(Pos2::new(left + 12.0, top + NAME_Y), Vec2::new(24.0, 32.0));
+        let next = Rect::from_center_size(Pos2::new(left + 40.0, top + NAME_Y), Vec2::new(24.0, 32.0));
         if chevron_button(ui, &format!("osc{n}_prev"), prev, -1) {
             step = -1;
         }
@@ -607,13 +608,13 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
             step = 1;
         }
     }
-    let name_resp = ui.interact(name_r, ui.id().with(("osc_name", osc2)), Sense::click());
     let painter = ui.painter().clone();
-    let (shown, size) = kit::fit_name(&painter, &name, name_r.width(), 30.0, 18.0);
-    // The name is measured in the bold UI font it is drawn in; the caption's number is measured with its
+    let (shown, style) = name_fit(&painter, &name, width - NAME_X);
+    // The name is measured in the kit's title type it is drawn in; the caption's number is measured with its
     // letter spacing, and the caption's field centres on that number alone, not on the hint after it.
-    let name_at = kit::text_rect(&painter, Pos2::new(name_r.left(), top + NAME_Y), Align2::LEFT_CENTER, &shown, font_ui_bold(&painter, size));
-    let number_at = kit::spaced_rect(&painter, Pos2::new(name_r.left(), top + CAPTION_Y), Align2::LEFT_CENTER, &number, 7.5, 1.2);
+    let name_at = text_box(&painter, Pos2::new(left + NAME_X, top + NAME_Y), Align2::LEFT_CENTER, &shown, style);
+    let name_resp = ui.interact(name_at, ui.id().with(("osc_name", osc2)), Sense::click());
+    let number_at = text_box(&painter, Pos2::new(left + NAME_X, top + CAPTION_Y), Align2::LEFT_CENTER, &number, zerosize_ui::Type::CAPTION);
     let caption_resp = ui.interact(number_at, ui.id().with(("osc_caption", osc2)), Sense::click());
 
     // Typed values: the analog wave by name (`SAW`) or number (`WAVE 05`), the PCM wave by name or
@@ -656,10 +657,10 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
     }
     let color = if pickable && name_resp.hovered() { theme::INK_SEC } else { theme::INK };
     if !name_editing {
-        painter.text(Pos2::new(name_r.left(), top + NAME_Y), Align2::LEFT_CENTER, shown, font_ui_bold(&painter, size), color);
+        zerosize_ui::paint_tracked(&painter, Pos2::new(left + NAME_X, top + NAME_Y), Align2::LEFT_CENTER, &shown, style, color);
     }
     if !number_editing {
-        let _ = kit::spaced_label(&painter, Pos2::new(name_r.left(), top + CAPTION_Y), Align2::LEFT_CENTER, &caption, 7.5, 1.2, theme::INK_SEC);
+        let _ = caption(&painter, Pos2::new(left + NAME_X, top + CAPTION_Y), Align2::LEFT_CENTER, &caption_text, theme::INK_SEC);
     }
 
     // Hero: the wave as line art on a dotted grid
@@ -687,8 +688,8 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
 
     // Bottom band: the pitch envelope as a line graph (the shared envelope layout), with A D S R rings
     let band_top = top + ENV_Y;
-    let _ = kit::spaced_label(ui.painter(), Pos2::new(left, band_top), Align2::LEFT_CENTER, "PITCH ENVELOPE", 7.5, 1.2, theme::INK_SEC);
-    let graph = Rect::from_min_size(Pos2::new(left, band_top + 12.0), Vec2::new(300.0, GRAPH_H));
+    let _ = caption(ui.painter(), Pos2::new(left, band_top), Align2::LEFT_CENTER, "PITCH ENVELOPE", theme::INK_SEC);
+    let graph = Rect::from_min_size(Pos2::new(left, band_top + 24.0), Vec2::new(600.0, GRAPH_H));
     let env = env_of(state, osc2);
     if let Some(new) = kit::env_graph(ui, &format!("osc{n}_env"), graph, env) {
         for f in [EnvField::Attack, EnvField::Decay, EnvField::Sustain, EnvField::Release] {
@@ -700,7 +701,7 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
         }
     }
     let env = env_of(state, osc2);
-    let env_x = left + 316.0;
+    let env_x = left + 640.0;
     let env_w = (right - env_x) / 4.0;
     let fields = [
         (EnvField::Attack, "ATTACK"),
@@ -756,9 +757,9 @@ fn ring(ui: &mut egui::Ui, state: &mut NativeUiState, actions: &mut Vec<NativeAc
 fn lfo_cluster(ui: &mut egui::Ui, slot: Rect, state: &mut NativeUiState, actions: &mut Vec<NativeAction>, osc2: bool) {
     let lfo = osc_of(state, osc2).lfo;
     let n = if osc2 { "2" } else { "1" };
-    let row = Rect::from_min_size(slot.min, Vec2::new(slot.width(), 18.0));
-    let prev = Rect::from_min_size(row.min, Vec2::new(14.0, 18.0));
-    let next = Rect::from_min_max(Pos2::new(row.right() - 14.0, row.top()), row.max);
+    let row = Rect::from_min_size(slot.min, Vec2::new(slot.width(), 36.0));
+    let prev = Rect::from_min_size(row.min, Vec2::new(24.0, 36.0));
+    let next = Rect::from_min_max(Pos2::new(row.right() - 24.0, row.top()), row.max);
     let mid = Rect::from_min_max(Pos2::new(prev.right(), row.top()), Pos2::new(next.left(), row.bottom()));
     let mut step = 0i32;
     if chevron_button(ui, &format!("osc{n}_lfo_prev"), prev, -1) {
@@ -770,9 +771,10 @@ fn lfo_cluster(ui: &mut egui::Ui, slot: Rect, state: &mut NativeUiState, actions
     let wave_name = LFO_WAVES.get(usize::from(lfo.wave)).copied().unwrap_or("TRI");
     // `LFO` then the wave name, drawn as one label centred in `mid`; the name is the typed part.
     let painter = ui.painter().clone();
-    let label = kit::spaced_rect(&painter, mid.center(), Align2::CENTER_CENTER, &format!("LFO {wave_name}"), 7.5, 1.0);
-    let name_x = label.left() + kit::spaced_rect(&painter, label.left_center(), Align2::LEFT_CENTER, "LFO ", 7.5, 1.0).width() + 1.0;
-    let name_at = kit::spaced_rect(&painter, Pos2::new(name_x, mid.center().y), Align2::LEFT_CENTER, wave_name, 7.5, 1.0);
+    let label_text = format!("LFO {wave_name}");
+    let label = text_box(&painter, mid.center(), Align2::CENTER_CENTER, &label_text, zerosize_ui::Type::CAPTION);
+    let name_x = label.left() + text_box(&painter, label.left_center(), Align2::LEFT_CENTER, "LFO ", zerosize_ui::Type::CAPTION).width();
+    let name_at = text_box(&painter, Pos2::new(name_x, mid.center().y), Align2::LEFT_CENTER, wave_name, zerosize_ui::Type::CAPTION);
     let name_resp = ui.interact(name_at, ui.id().with(("osc_lfo_name", osc2)), Sense::click());
     let read = |t: &str| typed::read(t, 0, LFO_WAVES.len() as i32 - 1, &|v: i32| LFO_WAVES[v as usize].to_owned());
     let entry = typed::name_entry(ui, &name_resp, name_at, wave_name, &read, false);
@@ -792,10 +794,10 @@ fn lfo_cluster(ui: &mut egui::Ui, slot: Rect, state: &mut NativeUiState, actions
         state.emit(actions, bytes);
     }
     if !entry.editing {
-        let _ = kit::spaced_label(&painter, Pos2::new(label.left(), mid.center().y), Align2::LEFT_CENTER, &format!("LFO {wave_name}"), 7.5, 1.0, theme::INK_SEC);
+        let _ = caption(&painter, Pos2::new(label.left(), mid.center().y), Align2::LEFT_CENTER, &label_text, theme::INK_SEC);
     }
 
-    let sync_r = Rect::from_min_size(Pos2::new(slot.left(), slot.top() + 26.0), Vec2::new(slot.width() - 6.0, 18.0));
+    let sync_r = Rect::from_min_size(Pos2::new(slot.left(), slot.top() + 48.0), Vec2::new(slot.width() - 8.0, 36.0));
     if kit::toggle(ui, &format!("osc{n}_sync"), sync_r, "KEY SYNC", lfo.key_sync) {
         let bytes = lfo_sync_write(state, osc2, !lfo.key_sync);
         state.emit(actions, bytes);
@@ -808,28 +810,27 @@ fn draw_mod(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, actions: &
     let (left, top, right) = (rect.left(), rect.top(), rect.right());
 
     // Mode name, big, and the MOD ON toggle at the right
-    let on_r = Rect::from_min_size(Pos2::new(right - 84.0, top + 36.0), Vec2::new(84.0, 22.0));
+    let on_r = Rect::from_min_size(Pos2::new(right - 150.0, top + 80.0), Vec2::new(150.0, 36.0));
     if kit::toggle(ui, "mod_sw", on_r, "MOD ON", zs.mod_sw) {
         let bytes = mod_switch_write(state, !zs.mod_sw);
         state.emit(actions, bytes);
     }
     let mode_idx = usize::from(zs.mod_type).min(MOD_TYPES.len() - 1);
     let name = MOD_TYPES[mode_idx].to_uppercase();
-    let name_r = Rect::from_min_max(Pos2::new(left, top + 30.0), Pos2::new(on_r.left() - 12.0, top + 70.0));
-    let painter = ui.painter();
-    let (shown, size) = kit::fit_name(painter, &name, name_r.width(), 34.0, 18.0);
-    painter.text(Pos2::new(left, top + NAME_Y), Align2::LEFT_CENTER, shown, font_ui_bold(painter, size), theme::INK);
-    let _ = kit::spaced_label(painter, Pos2::new(left, top + CAPTION_Y), Align2::LEFT_CENTER, "MODULATOR", 7.5, 1.2, theme::INK_SEC);
+    let painter = ui.painter().clone();
+    let (shown, style) = name_fit(&painter, &name, on_r.left() - left - 24.0);
+    zerosize_ui::paint_tracked(&painter, Pos2::new(left, top + NAME_Y), Align2::LEFT_CENTER, &shown, style, theme::INK);
+    let _ = caption(&painter, Pos2::new(left, top + CAPTION_Y), Align2::LEFT_CENTER, "MODULATOR", theme::INK_SEC);
 
     // Mode choice (the five modes of the old pill selector) and the structure choice
     let labels: Vec<String> = MOD_TYPES.iter().map(|m| m.to_uppercase()).collect();
     let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    if let Some(i) = kit::segment(ui, "mod_mode", Pos2::new(left, top + 104.0), &label_refs, mode_idx, zerosize_ui::Type::SEGMENT) {
+    if let Some(i) = kit::segment(ui, "mod_mode", Pos2::new(left, top + 176.0), &label_refs, mode_idx, zerosize_ui::Type::SEGMENT) {
         let bytes = mod_type_write(state, i as u8);
         state.emit(actions, bytes);
     }
-    let _ = kit::spaced_label(ui.painter(), Pos2::new(left, top + 128.0), Align2::LEFT_CENTER, "STRUCTURE", 7.5, 1.2, theme::INK_SEC);
-    if let Some(i) = kit::segment(ui, "mod_struct", Pos2::new(left + 92.0, top + 128.0), &["1 SERIES", "2 DUAL", "3 PARALLEL"], usize::from(zs.structure).min(2), zerosize_ui::Type::SEGMENT) {
+    let _ = caption(ui.painter(), Pos2::new(left, top + 216.0), Align2::LEFT_CENTER, "STRUCTURE", theme::INK_SEC);
+    if let Some(i) = kit::segment(ui, "mod_struct", Pos2::new(left + 150.0, top + 216.0), &["1 SERIES", "2 DUAL", "3 PARALLEL"], usize::from(zs.structure).min(2), zerosize_ui::Type::SEGMENT) {
         let bytes = structure_write(state, i as u8);
         state.emit(actions, bytes);
     }
@@ -837,15 +838,15 @@ fn draw_mod(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, actions: &
     // Modulator rings
     let big = Vec2::new(rect.width() / 3.0, RingSize::Large.slot_height());
     for (i, p) in [ModParam::OrigLevel, ModParam::EnvAttack, ModParam::EnvRelease].into_iter().enumerate() {
-        let slot = Rect::from_min_size(Pos2::new(left + big.x * i as f32, top + 150.0), big);
+        let slot = Rect::from_min_size(Pos2::new(left + big.x * i as f32, top + 264.0), big);
         mod_ring(ui, state, actions, p, slot, RingSize::Large);
     }
 
     // Patch common: mono/poly, legato, portamento, arp hold, then the tuning and bend rings
-    let divider_y = top + 246.0;
+    let divider_y = top + 424.0;
     ui.painter().line_segment([Pos2::new(left, divider_y), Pos2::new(right, divider_y)], Stroke::new(1.0_f32, theme::HAIRLINE));
-    let _ = kit::spaced_label(ui.painter(), Pos2::new(left, top + 258.0), Align2::LEFT_CENTER, "PATCH COMMON", 7.5, 1.2, theme::INK_SEC);
-    if let Some(i) = kit::segment(ui, "mod_poly", Pos2::new(left, top + 284.0), &["MONO", "POLY"], usize::from(state.local.mono_poly).min(1), zerosize_ui::Type::SEGMENT) {
+    let _ = caption(ui.painter(), Pos2::new(left, top + 448.0), Align2::LEFT_CENTER, "PATCH COMMON", theme::INK_SEC);
+    if let Some(i) = kit::segment(ui, "mod_poly", Pos2::new(left, top + 496.0), &["MONO", "POLY"], usize::from(state.local.mono_poly).min(1), zerosize_ui::Type::SEGMENT) {
         let bytes = mono_poly_write(state, i as u8);
         state.emit(actions, bytes);
     }
@@ -855,7 +856,7 @@ fn draw_mod(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, actions: &
         ("ARP HOLD", "com_arph", state.local.arp_hold, [0x10, 0x00, 0x08, 0x04]),
     ];
     for (i, (label, id, on, addr)) in flags.into_iter().enumerate() {
-        let r = Rect::from_min_size(Pos2::new(left + 124.0 + i as f32 * 118.0, top + 274.0), Vec2::new(110.0, 20.0));
+        let r = Rect::from_min_size(Pos2::new(left + 240.0 + i as f32 * 210.0, top + 478.0), Vec2::new(190.0, 36.0));
         if kit::toggle(ui, id, r, label, on) {
             let bytes = {
                 match i {
@@ -872,7 +873,7 @@ fn draw_mod(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, actions: &
     let common = [ModParam::Octave, ModParam::Coarse, ModParam::Fine, ModParam::PortaTime, ModParam::BendUp, ModParam::BendDown];
     let cw = rect.width() / common.len() as f32;
     for (i, p) in common.into_iter().enumerate() {
-        let slot = Rect::from_min_size(Pos2::new(left + cw * i as f32, top + 306.0), Vec2::new(cw, SLOT_H));
+        let slot = Rect::from_min_size(Pos2::new(left + cw * i as f32, top + 536.0), Vec2::new(cw, SLOT_H));
         mod_ring(ui, state, actions, p, slot, RingSize::Small);
     }
 }
@@ -1023,16 +1024,8 @@ fn hash01(mut x: u32) -> f32 {
 fn chevron_button(ui: &mut egui::Ui, id: &str, rect: Rect, dir: i8) -> bool {
     let resp = ui.interact(rect, ui.id().with(("osc_chev", id)), Sense::click());
     let color = if resp.hovered() { theme::INK } else { theme::INK_SEC };
-    draw_chevron(ui.painter(), rect.center(), dir, color);
+    kit::draw_chevron(ui.painter(), rect.center(), dir, color);
     resp.clicked()
-}
-
-/// Thin two-stroke chevron (`dir`: `-1` left, `1` right) centred at `c`.
-fn draw_chevron(painter: &egui::Painter, c: Pos2, dir: i8, color: Color32) {
-    let s = 5.0_f32;
-    let d = if dir < 0 { 1.0 } else { -1.0 };
-    let pts = vec![Pos2::new(c.x + d * s * 0.5, c.y - s), Pos2::new(c.x - d * s * 0.5, c.y), Pos2::new(c.x + d * s * 0.5, c.y + s)];
-    painter.add(egui::Shape::line(pts, Stroke::new(1.2_f32, color)));
 }
 
 #[cfg(test)]
@@ -1058,15 +1051,15 @@ mod tests {
     #[test]
     fn the_pcm_caption_with_its_hints_fits_the_name_row() {
         use crate::native_ui::typed::harness::Screen;
-        use nih_plug_egui::egui::{Align2, Modifiers, Pos2};
-        let caption = wave_caption(1, 0, 511);
+        use nih_plug_egui::egui::Modifiers;
+        let caption_text = wave_caption(1, 0, 511);
         let mut s = Screen::new();
         let mut width = 0.0;
         s.frame(vec![], Modifiers::NONE, |ui| {
-            width = kit::spaced_label(ui.painter(), Pos2::ZERO, Align2::LEFT_CENTER, &caption, 7.5, 1.2, theme::INK);
+            width = zerosize_ui::tracked_width(ui.painter(), zerosize_ui::Type::CAPTION, &caption_text);
         });
-        let room = 592.0 - NAME_X;
-        assert!(width <= room, "{caption:?} is {width} pt, the row has {room} pt");
+        let room = 1200.0 - NAME_X;
+        assert!(width <= room, "{caption_text:?} is {width} pt, the row has {room} pt");
     }
 
     /// The OSC parameters send the same `SysEx` as the old `draw_osc` edits (same address, encoding).

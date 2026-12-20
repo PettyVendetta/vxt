@@ -4,15 +4,16 @@
 //! line; over the loading view and the firmware's LCD the same keys float in the top-right corner.
 
 use nih_plug_egui::egui::{self, CornerRadius, Rect, Sense, Vec2};
+use zerosize_ui::metrics::BUTTON_H;
 
 use crate::editor::{self, State};
 use crate::hub::Snapshot;
 use crate::native_ui::{self, theme};
 
-/// Height of the strip the floating keys sit in, as in the editors' status line.
-const KEYS_H: f32 = 24.0;
-/// Width of the floating keys' backing: the key group and its margins, and the level rings.
-const KEYS_W: f32 = 116.0 + native_ui::LEVEL_RINGS_SPAN;
+/// Height of the strip the floating keys sit in: a kit button, as the editors' keys are.
+const KEYS_H: f32 = BUTTON_H;
+/// Width of the floating keys' backing: the key group, its right margin and the level rings.
+const KEYS_W: f32 = native_ui::SYSTEM_KEYS_W + native_ui::BODY_MARGIN + native_ui::LEVEL_RINGS_SPAN;
 
 /// Lay out, handle and paint the HD panel.
 pub(crate) fn panel(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
@@ -58,8 +59,9 @@ mod tests {
         let window = Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS);
         let strip = strip_of(window);
         assert!((strip.right() - crate::native_ui::CANVAS.x).abs() < 1e-3 && strip.top().abs() < 1e-3);
-        // The key group is 84 pt wide and sits 24 pt from the strip's right end.
-        assert!(strip.width() >= 84.0 + 24.0, "the key group fits in the strip");
+        // The key group sits a body margin from the strip's right end, with the level rings beside it.
+        assert!(strip.width() >= native_ui::SYSTEM_KEYS_W + native_ui::BODY_MARGIN, "the key group fits in the strip");
+        assert!(strip.height() >= BUTTON_H, "the keys' strip is a kit button high");
     }
 
     /// The SETUP page over the loading view sits below the floating keys, inside the editors' margins.

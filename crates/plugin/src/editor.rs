@@ -41,6 +41,8 @@ use crate::hub::{Hub, Snapshot};
 use crate::native_ui::bg3d::{Bg3d, BgParams, BgView};
 use crate::native_ui::card::CardUiState;
 use crate::native_ui::{self, kit, theme, NativeAction, NativeUiState};
+use zerosize_ui::metrics::{SPACE_2, SPACE_3, SPACE_4, SPACE_6};
+use zerosize_ui::{settings_row, Icon, Mark, Readout, Segment, Type};
 use crate::settings::Change;
 use crate::skin::layout::{self, Area, Backlight, SkinMode};
 use crate::skin::{self, Readouts};
@@ -461,17 +463,21 @@ fn sample_rates(state: &mut State) {
     }
 }
 
-/// Width of the SETUP popover's content, and of the BANK popover's five key columns.
-const POPOVER_WIDTH: f32 = 420.0;
-/// Where the SETUP popover's top edge sits below the top of the window, and the space its frame
-/// margins, header and rule take above the body.
+/// Outer widths of the SETUP popover (the kit's default) and the BANK popover.
+const SETUP_WIDTH: f32 = zerosize_ui::Popover::WIDTH;
+const BANK_WIDTH: f32 = 480.0;
+/// Where SETUP's top edge sits below the top of the window, and the height its frame, header and
+/// divider take above and below the scrolling body: the kit's popover padding of 32 pt top and
+/// bottom, its 44 pt header, the 16 pt under it, the divider, and a margin to the window's bottom.
 const SETUP_TOP: f32 = 48.0;
-const SETUP_CHROME: f32 = 36.0 + 22.0 + 24.0;
-const BANK_WIDTH: f32 = 5.0 * 56.0 + 4.0 * 8.0;
-/// The label column of a SETUP row, the gap after it, and the control column that is left.
-const LABEL_WIDTH: f32 = 96.0;
-const ROW_GAP: f32 = 14.0;
-const CONTROL_WIDTH: f32 = POPOVER_WIDTH - LABEL_WIDTH - ROW_GAP;
+const SETUP_CHROME: f32 = 2.0 * 32.0 + 44.0 + 16.0 + 25.0 + 16.0;
+/// BANK's keys: two wide keys, then the number keys five to a row. BANK's height, to seat the
+/// popover at the window's bottom right.
+const BANK_KEY_W: f32 = 200.0;
+const NUM_KEY_W: f32 = 72.0;
+const BANK_HEIGHT: f32 = 280.0;
+/// The label column of a settings row.
+const LABEL_WIDTH: f32 = 200.0;
 /// Status dot colours: ready, busy and error. With no package the dot is muted.
 const DOT_READY: Color32 = Color32::from_rgb(0x5A, 0xA4, 0x2F);
 const DOT_BUSY: Color32 = Color32::from_rgb(0xE0, 0x9A, 0x2A);
@@ -616,24 +622,23 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
     }
 }
 
-/// SETUP's sections as the HD screen's page: a scrolling column in `body`, as wide as the popover.
+/// SETUP's sections as the HD screen's page: a scrolling column in `body`, the width of the page.
 /// `titled` puts the window's SETUP header and close key above them, for a page no navigation line
 /// names (over the loading view or the firmware's LCD).
 fn setup_page(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot, body: Rect, titled: bool) {
     let mut page = ui.new_child(egui::UiBuilder::new().max_rect(body));
     page.set_clip_rect(body);
-    popover_style(&mut page);
     egui::ScrollArea::vertical()
         .id_salt("setup_page")
         .auto_shrink([false, false])
         .max_height(body.height())
         .show(&mut page, |ui| {
-            ui.set_width(POPOVER_WIDTH);
+            ui.set_width(body.width());
             if titled {
-                if popover_header(ui, "SETUP") {
+                if page_header(ui, "SETUP") {
                     set_setup_open(state, false);
                 }
-                rule(ui);
+                divider(ui);
             }
             setup_sections(ui, state, snap);
         });
@@ -1013,160 +1018,77 @@ fn knob_after(value: u8, steps: i32) -> u8 {
     (i32::from(value) + steps).clamp(0, i32::from(KNOB_MAX)) as u8
 }
 
-/// The frame of the SETUP and BANK popovers: an elevated panel with a hairline edge and a shadow.
-fn popover_frame() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(theme::ELEVATED)
-        .stroke(egui::Stroke::new(1.0_f32, theme::HAIRLINE_HI))
-        .corner_radius(6)
-        .inner_margin(18)
-        .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(160) })
-}
-
-/// The popovers' look, set on their own Ui so the rest of the editor keeps its style.
-fn popover_style(ui: &mut egui::Ui) {
-    let body = theme::font_ui(ui.painter(), 12.0);
-    let button = theme::font_ui(ui.painter(), 11.0);
-    let small = theme::font_ui(ui.painter(), 10.0);
-    let style = ui.style_mut();
-    style.text_styles.insert(egui::TextStyle::Body, body);
-    style.text_styles.insert(egui::TextStyle::Button, button);
-    style.text_styles.insert(egui::TextStyle::Small, small);
-    let visuals = &mut style.visuals;
-    visuals.extreme_bg_color = theme::VOID;
-    visuals.selection.bg_fill = theme::ACCENT;
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, theme::INK);
-    visuals.text_cursor.stroke = egui::Stroke::new(1.5_f32, theme::ACCENT);
-    visuals.slider_trailing_fill = true;
-    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, theme::INK);
-    let rest = &mut visuals.widgets.inactive;
-    rest.bg_fill = theme::TRACK;
-    rest.weak_bg_fill = theme::TRACK;
-    rest.bg_stroke = egui::Stroke::new(1.0_f32, theme::HAIRLINE_HI);
-    rest.fg_stroke = egui::Stroke::new(1.0_f32, theme::INK_SEC);
-    rest.corner_radius = egui::CornerRadius::same(4);
-    let hot = &mut visuals.widgets.hovered;
-    hot.bg_fill = theme::HOVER;
-    hot.weak_bg_fill = theme::HOVER;
-    hot.bg_stroke = egui::Stroke::new(1.0_f32, theme::INK_SEC);
-    hot.fg_stroke = egui::Stroke::new(1.0_f32, theme::INK);
-    hot.corner_radius = egui::CornerRadius::same(4);
-    let pressed = &mut visuals.widgets.active;
-    pressed.bg_fill = theme::HOVER;
-    pressed.weak_bg_fill = theme::HOVER;
-    pressed.bg_stroke = egui::Stroke::new(1.0_f32, theme::INK_SEC);
-    pressed.fg_stroke = egui::Stroke::new(1.0_f32, theme::INK);
-    pressed.corner_radius = egui::CornerRadius::same(4);
-}
-
-/// A popover header: the title in spaced caps at the left and a close cross at the right. Returns
-/// `true` when the cross is clicked.
-fn popover_header(ui: &mut egui::Ui, title: &str) -> bool {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
-    let close = Rect::from_center_size(Pos2::new(rect.right() - 8.0, rect.center().y), Vec2::splat(20.0));
-    let response = ui.interact(close, ui.id().with(("popover_close", title)), Sense::click());
+/// The HD page's own header, for the page no navigation line names: SETUP in tracked caps and the
+/// close cross, as a popover's header. Returns `true` when the cross is clicked.
+fn page_header(ui: &mut egui::Ui, title: &str) -> bool {
+    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+    let hit = Rect::from_center_size(Pos2::new(row.right() - 16.0, row.center().y), Vec2::splat(40.0));
+    let response = ui.interact(hit, ui.id().with("page-close"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let painter = ui.painter();
-    let _ = kit::spaced_label(painter, Pos2::new(rect.left(), rect.center().y), Align2::LEFT_CENTER, title, 11.0, 1.5, theme::INK);
+    zerosize_ui::paint_tracked(painter, row.left_center(), Align2::LEFT_CENTER, title, Type::CAPTION.sized(14.0), theme::INK);
     let color = if response.hovered() { theme::INK } else { theme::INK_SEC };
-    let c = close.center();
-    let r = 4.5;
-    painter.line_segment([c + Vec2::new(-r, -r), c + Vec2::new(r, r)], egui::Stroke::new(1.2_f32, color));
-    painter.line_segment([c + Vec2::new(r, -r), c + Vec2::new(-r, r)], egui::Stroke::new(1.2_f32, color));
+    Icon::Close.paint(painter, hit.center(), color);
     response.clicked()
 }
 
-/// A 1 px hairline across the popover, with 12 pt above and below.
-fn rule(ui: &mut egui::Ui) {
-    ui.add_space(12.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, theme::HAIRLINE);
-    ui.add_space(12.0);
+/// A divider between settings sections: the kit's hairline, 12 pt above and below.
+fn divider(ui: &mut egui::Ui) {
+    ui.add_space(SPACE_3);
+    zerosize_ui::rule(ui);
+    ui.add_space(SPACE_3);
 }
 
-/// A SETUP row: the section name in spaced caps in the label column, the controls to its right.
-fn row(ui: &mut egui::Ui, name: &str, controls: impl FnOnce(&mut egui::Ui)) {
-    let top = ui.cursor().top();
-    let left = ui.cursor().left();
-    ui.horizontal_top(|ui| {
-        ui.add_space(LABEL_WIDTH + ROW_GAP - ui.spacing().item_spacing.x);
-        ui.vertical(|ui| {
-            ui.set_width(CONTROL_WIDTH);
-            controls(ui);
-        });
-    });
-    let _ = kit::spaced_label(ui.painter(), Pos2::new(left, top + 5.0), Align2::LEFT_TOP, name, 9.0, 1.2, theme::INK_MUTED);
+/// A section's heading: the kit's section caption, with room above and below.
+fn section_heading(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(SPACE_4);
+    ui.add(zerosize_ui::Label::section(title));
+    ui.add_space(SPACE_3);
 }
 
-/// Width of an outline button for `label`: its spaced caps caption and the padding round it.
-#[allow(clippy::cast_precision_loss, reason = "a caption is a few dozen characters at most")]
-fn outline_width(painter: &egui::Painter, label: &str) -> f32 {
-    let font = skin::geist_mono(painter, 9.0);
-    kit::text_width(painter, &font, label) + label.chars().count().saturating_sub(1) as f32 + 24.0
+/// A line of prose in `colour`: the kit's body face, wrapped to the room it has.
+fn prose(ui: &mut egui::Ui, text: &str, colour: Color32) {
+    let font = zerosize_ui::text::resolve_in(ui.ctx(), Type::BODY.font());
+    ui.add(egui::Label::new(RichText::new(text).font(font).color(colour)));
 }
 
-/// An outline capsule button with a spaced caps caption. Returns `true` when clicked.
-fn outline_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
-    let size = Vec2::new(outline_width(ui.painter(), label), 20.0);
-    let (rect, response) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
-    let hot = enabled && response.hovered();
-    let painter = ui.painter();
-    let stroke = if hot { theme::INK_SEC } else { theme::HAIRLINE_HI };
-    painter.rect_stroke(rect, egui::CornerRadius::same(10), egui::Stroke::new(1.0_f32, stroke), egui::StrokeKind::Inside);
-    let color = if !enabled {
-        theme::INK_MUTED
-    } else if hot {
-        theme::INK
-    } else {
-        theme::INK_SEC
-    };
-    let _ = kit::spaced_label(painter, rect.center(), Align2::CENTER_CENTER, label, 9.0, 1.0, color);
-    enabled && response.clicked()
-}
-
-/// A segment selector in the control column. Returns the index of an option newly picked.
-fn segment_row(ui: &mut egui::Ui, id_salt: &str, labels: &[String], selected: usize) -> Option<usize> {
-    let options: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let size = if kit::segment_width(ui.painter(), &options, zerosize_ui::Type::SEGMENT) <= CONTROL_WIDTH {
-        zerosize_ui::Type::SEGMENT
-    } else {
-        zerosize_ui::Type::SUBLABEL
-    };
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(CONTROL_WIDTH, 20.0), Sense::hover());
-    kit::segment(ui, id_salt, rect.left_center(), &options, selected, size)
-}
-
-/// One engine readout: a spaced caption above the value. The hover text, if any, shows on the value.
-fn readout(ui: &mut egui::Ui, caption: &str, value: &str, hover: Option<String>) {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
-    let painter = ui.painter();
-    let _ = kit::spaced_label(painter, rect.left_top(), Align2::LEFT_TOP, caption, 8.0, 1.2, theme::INK_MUTED);
-    painter.text(rect.left_top() + Vec2::new(0.0, 13.0), Align2::LEFT_TOP, value, skin::geist_mono(painter, 13.0), theme::INK);
-    if let Some(hover) = hover {
-        response.on_hover_text(hover);
-    }
+/// A segment selector in a settings row, the chosen option in accent. Returns the option newly
+/// picked.
+fn segment(ui: &mut egui::Ui, labels: &[String], selected: usize) -> Option<usize> {
+    let mut picked = selected;
+    let response = ui.add(Segment::new(&mut picked, labels).mark(Mark::Accent));
+    response.changed().then_some(picked)
 }
 
 /// The SETUP popover: a status header over the four sections (GENERAL, SOUNDS, DISPLAY, ENGINE).
+/// Its body scrolls when the window is shorter than the list.
 fn setup_window(ctx: &egui::Context, state: &mut State, snap: &Snapshot) {
-    let mut open = state.setup_open;
-    egui::Window::new("Setup")
-        .title_bar(false)
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .frame(popover_frame())
-        .constrain_to(ctx.screen_rect())
-        .default_height(ctx.screen_rect().height() - SETUP_TOP)
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, SETUP_TOP))
-        .show(ctx, |ui| {
-            popover_style(ui);
-            ui.set_width(POPOVER_WIDTH);
-            setup_contents(ui, state, snap);
-        });
-    // Closed by its window (or already closed): the menus inside it do not come back with it.
-    if !open {
+    // Closed: no window, and the menus inside it do not come back with it.
+    if !state.setup_open {
+        set_setup_open(state, false);
+        return;
+    }
+    let screen = ctx.screen_rect();
+    let at = Pos2::new(screen.center().x - SETUP_WIDTH / 2.0, screen.top() + SETUP_TOP);
+    let body_max = (screen.height() - SETUP_TOP - SETUP_CHROME).max(120.0);
+    let popover = zerosize_ui::Popover::new("SETUP").width(SETUP_WIDTH).id_salt("setup").show(ctx, at, |ui| {
+        divider(ui);
+        fit_scroll(ui, "setup_scroll", body_max, |ui| setup_sections(ui, state, snap));
+    });
+    if popover.close {
         set_setup_open(state, false);
     }
+}
+
+/// A scrolling body at most `max` tall that shrinks to its content. A popover's area offers its
+/// contents the size it had last frame, and a scroll area's own size is what the area keeps, so
+/// the body could never grow back from a short first frame. It therefore asks for at least the
+/// content height it measured last frame (the whole `max` on the first frame).
+fn fit_scroll<R>(ui: &mut egui::Ui, id: &str, max: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let memory = egui::Id::new(("setup-body-height", id));
+    let known = ui.ctx().data(|d| d.get_temp::<f32>(memory)).unwrap_or(max);
+    let shown = egui::ScrollArea::vertical().id_salt(id).max_height(max).min_scrolled_height(known.min(max)).show(ui, add);
+    ui.ctx().data_mut(|d| d.insert_temp(memory, shown.content_size.y.min(max)));
+    shown.inner
 }
 
 /// Open or close SETUP. Opening it closes every other overlay (the screen's pickers, BANK), and
@@ -1189,25 +1111,26 @@ pub(crate) fn toggle_setup(state: &mut State) {
 
 /// The PACKAGE row: the file name and CHOOSE.
 fn package_section(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
-    row(ui, "PACKAGE", |ui| {
-        ui.allocate_ui_with_layout(Vec2::new(CONTROL_WIDTH, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            let picking = lock_pick(state).is_some();
-            let label = if picking { "CHOOSING\u{2026}" } else { "CHOOSE\u{2026}" };
-            let name = snap.package.as_deref().and_then(Path::file_name).map_or_else(
-                || "No package chosen".to_owned(),
-                |n| n.to_string_lossy().into_owned(),
-            );
-            let font = theme::font_ui(ui.painter(), 12.0);
-            let room = CONTROL_WIDTH - outline_width(ui.painter(), label) - 10.0;
-            let shown = kit::ellipsize(ui.painter(), &font, &name, room);
-            let width = kit::text_width(ui.painter(), &font, &shown);
-            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
+    settings_row(ui, "PACKAGE", LABEL_WIDTH, |ui| {
+        let picking = lock_pick(state).is_some();
+        let label = if picking { "CHOOSING\u{2026}" } else { "CHOOSE\u{2026}" };
+        let name = snap.package.as_deref().and_then(Path::file_name).map_or_else(
+            || "No package chosen".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let font = zerosize_ui::text::resolve_in(ui.ctx(), Type::BODY.font());
+        let button_w = zerosize_ui::tracked_width(ui.painter(), Type::BUTTON, label) + 36.0;
+        let room = ui.available_width() - button_w - SPACE_4;
+        let shown = kit::ellipsize(ui.painter(), &font, &name, room);
+        let width = kit::text_width(ui.painter(), &font, &shown);
+        ui.horizontal(|ui| {
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, zerosize_ui::metrics::BUTTON_H), Sense::hover());
             ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, &shown, font, theme::INK);
             if let Some(path) = &snap.package {
                 response.on_hover_text(path.display().to_string());
             }
-            ui.add_space(10.0);
-            if outline_button(ui, label, !picking) {
+            ui.add_space(SPACE_4);
+            if ui.add_enabled(!picking, zerosize_ui::Button::new(label)).clicked() {
                 start_choose_package(state);
             }
         });
@@ -1227,141 +1150,122 @@ fn engine_section(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     };
     let (dropouts, frames) = snap.stats.map_or((0, 0), |s| (s.underrun_calls, s.underrun_frames));
     let (latency, latency_note) = latency_readout(state.hub.latency_ms(), snap.stats.as_ref());
-    row(ui, "ENGINE", |ui| {
-        ui.columns(4, |cols| {
-            readout(&mut cols[0], "SPEED", &speed, None);
-            readout(&mut cols[1], "CPU", &load, None);
-            readout(&mut cols[2], "DROPOUTS", &dropouts.to_string(), Some(format!("{frames} frames")));
-            readout(&mut cols[3], "LATENCY", &latency, latency_note);
+    settings_row(ui, "ENGINE", LABEL_WIDTH, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = SPACE_6;
+            ui.add(Readout::new("SPEED", &speed));
+            ui.add(Readout::new("CPU", &load));
+            ui.add(Readout::new("DROPOUTS", &dropouts.to_string())).on_hover_text(format!("{frames} frames"));
+            let shown = ui.add(Readout::new("LATENCY", &latency));
+            if let Some(note) = latency_note {
+                shown.on_hover_text(note);
+            }
         });
     });
 }
 
-fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
-    if popover_header(ui, "SETUP") {
-        set_setup_open(state, false);
-    }
-    rule(ui);
-    // The body fills the window below its header and scrolls when it is taller (the analog
-    // channels open): the window's top edge sits at `SETUP_TOP`, and the frame, header and rule take
-    // `SETUP_CHROME` more.
-    let body_max = (ui.ctx().screen_rect().height() - SETUP_TOP - SETUP_CHROME).max(120.0);
-    egui::ScrollArea::vertical().id_salt("setup_scroll").max_height(body_max).show(ui, |ui| {
-        ui.set_width(POPOVER_WIDTH);
-        setup_sections(ui, state, snap);
-    });
-}
-
 /// The SETUP settings as one list: the status line, then GENERAL, SOUNDS, DISPLAY and ENGINE, each
-/// under its heading, with a rule between sections.
+/// under its heading, with a divider between sections.
 pub(crate) fn setup_sections(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     let (text, dot) = status_pill(snap, state.compiling);
     status_line(ui, &text, dot);
-    if let Some(note) = state.hub.restore_note() {
-        ui.add_space(6.0);
-        ui.label(RichText::new(note).font(theme::font_ui(ui.painter(), 11.0)).color(theme::INK_SEC));
+    if let Some(restored) = state.hub.restore_note() {
+        ui.add_space(SPACE_2);
+        prose(ui, &restored, theme::INK_SEC);
     }
-    rule(ui);
+    divider(ui);
 
     section_heading(ui, "GENERAL");
     general_tab(ui, state, snap);
-    rule(ui);
+    divider(ui);
 
     section_heading(ui, "SOUNDS");
     sounds_tab(ui, state, snap);
-    rule(ui);
+    divider(ui);
 
     section_heading(ui, "DISPLAY");
     display_tab(ui, state);
-    rule(ui);
+    divider(ui);
 
     section_heading(ui, "ENGINE");
     engine_tab(ui, state, snap);
 }
 
-/// A section's title: spaced caps in the ink colour, 14 pt above and 6 pt below.
-fn section_heading(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(14.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 14.0), Sense::hover());
-    let _ = kit::spaced_label(ui.painter(), rect.left_top(), Align2::LEFT_TOP, title, 11.0, 1.5, theme::INK);
-    ui.add_space(6.0);
-}
-
 /// GENERAL: the package, the V-Card, DAW sync.
 fn general_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     package_section(ui, state, snap);
-    rule(ui);
+    divider(ui);
 
-    row(ui, "V-CARD", |ui| {
+    settings_row(ui, "V-CARD", LABEL_WIDTH, |ui| {
         let labels: Vec<String> = CardMode::ALL.iter().map(|card| card.label().to_uppercase()).collect();
         let selected = CardMode::ALL.iter().position(|&card| card == state.card).unwrap_or(0);
-        if let Some(i) = segment_row(ui, "card", &labels, selected) {
+        if let Some(i) = segment(ui, &labels, selected) {
             choose_card(state, CardMode::ALL[i]);
         }
     });
-    ui.add_space(10.0);
+    ui.add_space(SPACE_3);
 
-    row(ui, "DAW SYNC", |ui| {
+    settings_row(ui, "DAW SYNC", LABEL_WIDTH, |ui| {
         let on = daw_sync_on(&state.params);
         let labels = ["ON".to_owned(), "OFF".to_owned()];
-        if let Some(i) = segment_row(ui, "daw_sync", &labels, usize::from(!on)) {
+        if let Some(i) = segment(ui, &labels, usize::from(!on)) {
             choose_daw_sync(&state.params, i == 0);
         }
     });
 }
 
-/// SOUNDS: the samples, presets, projects, PC card, memory and reset.
-fn sounds_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
-    sounds::rows(ui, state, snap);
-}
-
 /// DISPLAY: the skin and the backlight.
 fn display_tab(ui: &mut egui::Ui, state: &mut State) {
-    row(ui, "SKIN", |ui| {
+    settings_row(ui, "SKIN", LABEL_WIDTH, |ui| {
         let labels: Vec<String> = SkinMode::ALL.iter().map(|mode| mode.label().to_uppercase()).collect();
         let selected = SkinMode::ALL.iter().position(|&mode| mode == state.skin).unwrap_or(0);
-        if let Some(i) = segment_row(ui, "skin", &labels, selected) {
+        if let Some(i) = segment(ui, &labels, selected) {
             set_skin_mode(state, SkinMode::ALL[i]);
         }
     });
-    ui.add_space(10.0);
+    ui.add_space(SPACE_3);
 
-    row(ui, "BACKLIGHT", |ui| {
+    settings_row(ui, "BACKLIGHT", LABEL_WIDTH, |ui| {
         const COLOURS: [Backlight; 3] = [Backlight::Red, Backlight::Amber, Backlight::Green];
         let labels: Vec<String> = COLOURS.iter().map(|colour| colour.name().to_uppercase()).collect();
         let selected = COLOURS.iter().position(|&colour| colour == state.backlight).unwrap_or(0);
-        if let Some(i) = segment_row(ui, "backlight", &labels, selected) {
+        if let Some(i) = segment(ui, &labels, selected) {
             choose_backlight(state, COLOURS[i]);
         }
     });
-    ui.add_space(10.0);
+    ui.add_space(SPACE_3);
 
     if state.skin == SkinMode::Hd {
-        row(ui, "3D BACKGROUND", |ui| {
+        settings_row(ui, "3D BACKGROUND", LABEL_WIDTH, |ui| {
             let labels = ["OFF".to_owned(), "ON".to_owned()];
             let on = state.params.bg3d.load(Ordering::Relaxed);
-            if let Some(i) = segment_row(ui, "bg3d", &labels, usize::from(on)) {
+            if let Some(i) = segment(ui, &labels, usize::from(on)) {
                 choose_bg3d(state, i == 1);
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(SPACE_3);
     }
 }
 
 /// ENGINE: the buffer, the engine's numbers and the analog channels.
 fn engine_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
-    row(ui, "BUFFER", |ui| {
+    settings_row(ui, "BUFFER", LABEL_WIDTH, |ui| {
         let labels: Vec<String> = Buffer::ALL.iter().map(|b| b.name().to_uppercase()).collect();
         let selected = Buffer::ALL.iter().position(|&b| b == state.params.buffer.get()).unwrap_or(0);
-        if let Some(i) = segment_row(ui, "buffer", &labels, selected) {
+        if let Some(i) = segment(ui, &labels, selected) {
             choose_buffer(&state.params, Buffer::ALL[i]);
         }
     });
-    ui.add_space(10.0);
+    ui.add_space(SPACE_3);
 
     engine_section(ui, state, snap);
-    rule(ui);
+    divider(ui);
     adc_section(ui, state);
+}
+
+/// SOUNDS: the samples, presets, projects, PC card, memory and reset.
+fn sounds_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
+    sounds::rows(ui, state, snap);
 }
 
 /// The user's V-CARD: the editor of that card shows at once, and its name is saved with the project.
@@ -1420,43 +1324,44 @@ fn daw_sync_on(params: &VxtParams) -> bool {
 
 /// The BANK popover: BANK down and up, and NUM 1 to 10 (the palette keys).
 fn bank_window(ctx: &egui::Context, state: &mut State) {
-    let mut open = state.bank_open;
-    egui::Window::new("Bank")
-        .title_bar(false)
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .frame(popover_frame())
-        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -20.0))
-        .show(ctx, |ui| {
-            popover_style(ui);
-            ui.set_width(BANK_WIDTH);
-            if popover_header(ui, "BANK") {
-                state.bank_open = false;
-            }
-            ui.add_space(10.0);
+    if !state.bank_open {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    let at = Pos2::new(screen.right() - 20.0 - BANK_WIDTH, screen.bottom() - 20.0 - BANK_HEIGHT);
+    let popover = zerosize_ui::Popover::new("BANK").width(BANK_WIDTH).id_salt("bank").show(ctx, at, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = SPACE_4;
+            let down = zerosize_ui::Button::new("BANK").icon(Icon::Down).width(BANK_KEY_W);
+            popover_switch(ui, state, down, Switch::BankDown, "BANK down: bank down by 10 patches.");
+            let up = zerosize_ui::Button::new("BANK").icon(Icon::Up).width(BANK_KEY_W);
+            popover_switch(ui, state, up, Switch::BankUp, "BANK up: bank up by 10 patches.");
+        });
+        ui.add_space(SPACE_3);
+        ui.add(zerosize_ui::Label::caption("NUM 1 TO 10 (PALETTE PAGE)"));
+        ui.add_space(SPACE_2);
+        for (row, switches) in NUM_SWITCHES.chunks(5).enumerate() {
             ui.horizontal(|ui| {
-                popover_switch(ui, state, "BANK \u{25BC}", Switch::BankDown, "BANK down: bank down by 10 patches.");
-                popover_switch(ui, state, "BANK \u{25B2}", Switch::BankUp, "BANK up: bank up by 10 patches.");
-            });
-            ui.add_space(8.0);
-            let caption = RichText::new("NUM 1 TO 10 (PALETTE PAGE)").font(theme::font_ui(ui.painter(), 10.0)).color(theme::INK_SEC);
-            ui.label(caption);
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                for (i, switch) in NUM_SWITCHES.into_iter().enumerate() {
-                    let label = if i == 9 { "0".to_owned() } else { (i + 1).to_string() };
-                    popover_switch(ui, state, &label, switch, "Loads the patch shown on this tile of the PALETTE page.");
+                ui.spacing_mut().item_spacing.x = SPACE_3;
+                for (i, switch) in switches.iter().enumerate() {
+                    let number = row * 5 + i;
+                    let label = if number == 9 { "0".to_owned() } else { (number + 1).to_string() };
+                    let key = zerosize_ui::Button::new(&label).width(NUM_KEY_W);
+                    popover_switch(ui, state, key, *switch, "Loads the patch shown on this tile of the PALETTE page.");
                 }
             });
-        });
+        }
+    });
+    if popover.close {
+        state.bank_open = false;
+    }
     // BANK never shows over SETUP: SETUP closes it when it opens, and it stays closed meanwhile.
-    state.bank_open = state.bank_open && open && !state.setup_open;
+    state.bank_open = state.bank_open && !state.setup_open;
 }
 
 /// A popover key that sends a switch while it is held.
-fn popover_switch(ui: &mut egui::Ui, state: &mut State, label: &str, switch: Switch, hint: &str) {
-    let response = ui.add(egui::Button::new(label).min_size(Vec2::new(56.0, 30.0)));
+fn popover_switch(ui: &mut egui::Ui, state: &mut State, key: zerosize_ui::Button<'_>, switch: Switch, hint: &str) {
+    let response = ui.add(key);
     sync_switch(state, switch, response.is_pointer_button_down_on());
     response.on_hover_text(hint);
 }
@@ -1470,7 +1375,7 @@ const ADC_OPEN_ID: &str = "setup_adc_open";
 fn adc_section(ui: &mut egui::Ui, state: &mut State) {
     let open_id = egui::Id::new(ADC_OPEN_ID);
     let was_open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(POPOVER_WIDTH, 22.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
     let open = was_open != response.clicked();
     ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
     if open && !was_open {
@@ -1480,38 +1385,37 @@ fn adc_section(ui: &mut egui::Ui, state: &mut State) {
 
     let painter = ui.painter().clone();
     let color = if response.hovered() { theme::INK } else { theme::INK_SEC };
-    let _ = kit::spaced_label(
+    zerosize_ui::paint_tracked(
         &painter,
         Pos2::new(rect.left(), rect.center().y),
         Align2::LEFT_CENTER,
         "ANALOG CHANNELS (RAW 10-BIT ADC)",
-        9.0,
-        1.2,
+        Type::CAPTION,
         color,
     );
     let dir = i8::from(!open);
-    kit::draw_chevron(&painter, Pos2::new(rect.right() - 8.0, rect.center().y), dir, color);
+    kit::draw_chevron(&painter, Pos2::new(rect.right() - 12.0, rect.center().y), dir, color);
     if !open {
         return;
     }
 
-    ui.add_space(8.0);
-    let note = "Values the panel model reports to the system OS. The function of each channel is not mapped yet.";
-    ui.label(RichText::new(note).font(theme::font_ui(ui.painter(), 10.0)).color(theme::INK_SEC));
-    ui.add_space(8.0);
-    egui::Grid::new("adc-grid").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
+    ui.add_space(SPACE_2);
+    prose(ui, "Values the panel model reports to the system OS. The function of each channel is not mapped yet.", theme::INK_SEC);
+    ui.add_space(SPACE_2);
+    let caption_font = zerosize_ui::text::resolve_in(ui.ctx(), Type::SUBLABEL.font());
+    egui::Grid::new("adc-grid").num_columns(4).spacing([24.0, 12.0]).show(ui, |ui| {
         for ch in 0..ADC_CHANNELS {
             let boot = ch == ADC_BOOT_CHANNEL;
             let caption = format!("ch {ch:02} {:>4}", state.adc[ch]);
-            let caption = RichText::new(caption).font(skin::geist_mono(ui.painter(), 9.0)).color(theme::INK_SEC);
+            let caption = RichText::new(caption).font(caption_font.clone()).color(theme::INK_SEC);
             let slider = egui::Slider::new(&mut state.adc[ch], 0..=ADC_MAX).text(caption).show_value(false);
             let response = ui.scope(|ui| {
                 // The handle's radius is a fraction of the slider's height, and the height is at least
                 // the Body text row, so the Body style shrinks too. Nothing else in this scope uses Body.
-                let body = theme::font_ui(ui.painter(), 8.0);
-                ui.spacing_mut().slider_width = 32.0;
-                ui.spacing_mut().slider_rail_height = 3.0;
-                ui.spacing_mut().interact_size.y = 12.0;
+                let body = zerosize_ui::text::resolve_in(ui.ctx(), Type::CAPTION.font());
+                ui.spacing_mut().slider_width = 64.0;
+                ui.spacing_mut().slider_rail_height = 4.0;
+                ui.spacing_mut().interact_size.y = 18.0;
                 let style = ui.style_mut();
                 style.text_styles.insert(egui::TextStyle::Body, body);
                 let visuals = &mut style.visuals;
@@ -2136,7 +2040,7 @@ mod tests {
         text
     }
 
-    /// The text of one headless frame over a 640 × 480 window, drawn by `paint`. Two passes run, as
+    /// The text of one headless frame over the 1280 × 960 canvas, drawn by `paint`. Two passes run, as
     /// the window does: a window is sized on its first pass and shows on the second.
     fn frame_text(s: &mut State, mut paint: impl FnMut(&egui::Context, &mut State, &Snapshot)) -> String {
         let snap = s.hub.snapshot();
@@ -2491,7 +2395,7 @@ mod tests {
         bytes
     }
 
-    /// Renders the SETUP window over the HD screen size, closed analog section and open, to
+    /// Renders the SETUP popover over the HD canvas (1280 × 960 at 1x), closed analog section and open, to
     /// `$NATIVE_UI_OUT/setup.png` and `$NATIVE_UI_OUT/setup_adc.png` for visual inspection.
     #[test]
     #[ignore = "writes PNG previews to $NATIVE_UI_OUT for visual inspection"]
@@ -2515,22 +2419,35 @@ mod tests {
         state.speed = Some(1.0);
         state.cpu_load = Some(0.42);
 
-        // The analog channels open on a taller canvas, so the section shows whole (in the plugin's
-        // 480 pt window it scrolls).
-        for (name, adc_open, canvas) in [("setup.png", false, size), ("setup_adc.png", true, Vec2::new(size.x, 760.0))] {
+        // The analog channels open on a taller canvas, so the section shows whole (on the canvas the
+        // body scrolls to it).
+        let tall = Vec2::new(size.x, 1600.0);
+        for (name, adc_open, canvas) in [("setup.png", false, size), ("setup_adc.png", true, tall)] {
             let ctx = egui::Context::default();
             ctx.set_fonts(crate::skin::fonts());
             ctx.data_mut(|d| d.insert_temp(egui::Id::new(ADC_OPEN_ID), adc_open));
             let mut atlas = crate::native_ui::tests::Atlas::default();
-            let (rgba, w, h) = crate::native_ui::tests::render_view(&ctx, &mut atlas, canvas, 2.0, &mut |ui, screen| {
+            let (rgba, w, h) = crate::native_ui::tests::render_view(&ctx, &mut atlas, canvas, 1.0, &mut |ui, screen| {
                 ui.painter().rect_filled(screen, 0.0, theme::VOID);
                 setup_window(ui.ctx(), &mut state, &snap);
             });
             crate::native_ui::tests::write_png(&out_dir.join(name), w as u32, h as u32, &rgba);
         }
+
+        // The LCD skin's window (its design size, 1560 × 572 pt) with SETUP as its window, shown at the
+        // width of the other previews: the popover must fit its height, scrolling if it has to.
+        let lcd = Vec2::new(crate::panels::xt::XT_SIZE.0 as f32, crate::panels::xt::XT_SIZE.1 as f32);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::skin::fonts());
+        let ppp = size.x / lcd.x;
+        let (rgba, w, h) = crate::native_ui::tests::render_view(&ctx, &mut crate::native_ui::tests::Atlas::default(), lcd, ppp, &mut |ui, screen| {
+            ui.painter().rect_filled(screen, 0.0, theme::VOID);
+            setup_window(ui.ctx(), &mut state, &snap);
+        });
+        crate::native_ui::tests::write_png(&out_dir.join("setup_lcd.png"), w as u32, h as u32, &rgba);
     }
 
-    /// Render the SETUP page at 2x to `$NATIVE_UI_OUT`: over the V-Synth editor, over the VC-2
+    /// Render the SETUP page at 1x to `$NATIVE_UI_OUT`: over the V-Synth editor, over the VC-2
     /// editor and over the loading view (no package), each without the 3D background.
     #[test]
     #[ignore = "writes PNG previews to $NATIVE_UI_OUT for visual inspection"]
@@ -2574,10 +2491,33 @@ mod tests {
         // The whole list at once, in a screen tall enough not to scroll.
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
-        let (rgba, w, h) = crate::native_ui::tests::render_view(&ctx, &mut Atlas::default(), Vec2::new(640.0, 1200.0), 2.0, &mut |ui, screen| {
+        let full = Vec2::new(crate::EDITOR_SIZE.0 as f32, 1600.0);
+        let (rgba, w, h) = crate::native_ui::tests::render_view(&ctx, &mut Atlas::default(), full, 1.0, &mut |ui, screen| {
             ui.painter().rect_filled(screen, 0.0, theme::VOID);
-            setup_page(ui, &mut s, &snap, screen.shrink(24.0), false);
+            setup_page(ui, &mut s, &snap, screen.shrink(40.0), false);
         });
         write_png(&dir.join("setup_full.png"), w as u32, h as u32, &rgba);
+    }
+
+    /// Renders the BANK popover over the HD canvas at 1x to `$NATIVE_UI_OUT/bank.png`.
+    #[test]
+    #[ignore = "writes PNG previews to $NATIVE_UI_OUT for visual inspection"]
+    fn render_bank_preview() {
+        let Some(out) = std::env::var_os("NATIVE_UI_OUT") else {
+            eprintln!("NATIVE_UI_OUT is not set: no BANK preview written");
+            return;
+        };
+        let out_dir = std::path::PathBuf::from(out);
+        std::fs::create_dir_all(&out_dir).expect("create preview directory");
+        let size = Vec2::new(crate::EDITOR_SIZE.0 as f32, crate::EDITOR_SIZE.1 as f32);
+        let mut s = state();
+        s.bank_open = true;
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::skin::fonts());
+        let (rgba, w, h) = crate::native_ui::tests::render_view(&ctx, &mut crate::native_ui::tests::Atlas::default(), size, 1.0, &mut |ui, screen| {
+            ui.painter().rect_filled(screen, 0.0, theme::VOID);
+            bank_window(ui.ctx(), &mut s);
+        });
+        crate::native_ui::tests::write_png(&out_dir.join("bank.png"), w as u32, h as u32, &rgba);
     }
 }

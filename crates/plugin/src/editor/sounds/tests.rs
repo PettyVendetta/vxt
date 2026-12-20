@@ -119,7 +119,7 @@ fn sounds_text(s: &mut State) -> String {
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::skin::fonts());
     let input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(640.0, 2000.0))),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(zerosize_ui::metrics::CANVAS_W, 2000.0))),
         ..Default::default()
     };
     let mut text = String::new();
@@ -552,7 +552,8 @@ fn render_sounds_preview() {
         current: Some(DiskTarget::internal()),
         sample_free: Some(21_000_000),
     };
-    let canvas = Vec2::new(crate::EDITOR_SIZE.0 as f32, 900.0);
+    // The whole list on the canvas width: the SOUNDS rows are tall, so the page is taller than the canvas.
+    let canvas = Vec2::new(crate::EDITOR_SIZE.0 as f32, 1600.0);
     for (name, busy) in [("setup_sounds.png", false), ("setup_sounds_busy.png", true)] {
         let mut s = state();
         s.setup_open = true;
@@ -571,7 +572,7 @@ fn render_sounds_preview() {
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
         let mut atlas = crate::native_ui::tests::Atlas::default();
-        let (rgba, w, h) = crate::native_ui::tests::render_view(&ctx, &mut atlas, canvas, 2.0, &mut |ui, screen| {
+        let (rgba, w, h) = crate::native_ui::tests::render_view(&ctx, &mut atlas, canvas, 1.0, &mut |ui, screen| {
             ui.painter().rect_filled(screen, 0.0, theme::VOID);
             crate::editor::setup_window(ui.ctx(), &mut s, &snap);
         });
