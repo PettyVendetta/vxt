@@ -10,6 +10,9 @@ on:
       seconds:
         description: Seconds measured per case
         default: "60"
+      backend:
+        description: JIT code generator (hand or cranelift)
+        default: hand
   # The Run workflow button only appears once this file is on the default branch.
   push:
     branches: [windows-cpu-profile]
@@ -28,6 +31,8 @@ env:
   OS_SHA256: e994487fb12c5f96bce1eede9a545c9ff1702727d7eb70c0db94aa845baba32c
   # Line tables give the profile function names and lines without changing the optimised code.
   CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+  # The JIT's code generator for every step (a push run has no inputs and uses the default).
+  SH4_JIT_BACKEND: ${{ inputs.backend || 'hand' }}
 
 jobs:
   profile:

@@ -3155,6 +3155,8 @@ fn backend_parse_selects() {
     assert_eq!(Backend::parse(Some("hand")), Backend::Hand);
     assert_eq!(Backend::parse(Some("cranelift")), Backend::Cranelift);
     assert_eq!(Backend::parse(Some("nonsense")), Backend::parse(None));
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    assert_eq!(Backend::parse(None), Backend::Hand);
 }
 
 /// A cache written by the Cranelift backend is not read by the hand-written one: under its own key

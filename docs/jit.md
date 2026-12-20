@@ -15,15 +15,21 @@ exact but lets device events land up to one compiled unit late (see *Timing mode
 
 ## Crate layout
 
-* `crates/jit` (package `sh4-jit`): block discovery, block cache, Cranelift code generation,
-  dispatcher helpers. Depends on `sh4` and the Cranelift crates. This is the only crate allowed
-  to use `unsafe`; every `unsafe` block carries a `// SAFETY:` comment.
+* `crates/jit` (package `sh4-jit`): block discovery, block cache, code generation (the
+  hand-written backend by default, Cranelift as the alternative; see *Hand-written backend*),
+  dispatcher helpers. Depends on `sh4`, `dynasmrt` and the Cranelift crates. This is the only crate
+  allowed to use `unsafe`; every `unsafe` block carries a `// SAFETY:` comment.
   * `discover.rs`: which steps a block holds (and where a block continues past a branch).
   * `inline.rs`: inline code per instruction (`plan`, `Vars`, the effects), and the helper calls.
   * `footprint.rs`: per-opcode footprint of a helper step (which cacheable registers it reads and
     writes), and its test.
   * `regcache.rs`: the register cache (`RegCache`), the per-function invariants (`Consts`).
-  * `codegen.rs`: block functions, side exits, chaining, native loops, the two-pass emission.
+  * `codegen.rs`: block functions, side exits, chaining, native loops, the two-pass emission
+    (Cranelift).
+  * `hand/`: the hand-written backend: the register map (`regmap.rs`), the emitter interface
+    (`emit.rs`) and its arm64 and x86-64 emitters (`a64.rs`, `x64.rs`), the entry stub
+    (`stubs.rs`), the lowering (`lower.rs`, `lower_fp.rs`, `lower_mem.rs`), region code generation
+    (`region.rs`) and the executable-memory arena (`arena.rs`).
   * `runtime.rs`: the step thunk, the wrapping bus with the exit rule, the chain trampoline.
   * `worker.rs`: the compile threads of the asynchronous mode (see *Asynchronous compilation*).
   * `code_cache.rs`: the code cache file, its key, format, writer thread and compaction (see
@@ -335,6 +341,77 @@ code and a list of dirty pages. Every RAM write path checks the bit; on a hit it
 and records the page. The JIT drains the list after every run and discards all blocks on those
 pages. Any flash write discards all flash blocks.
 
+## Hand-written backend
+
+The JIT has two code generators (`Backend`), and both run every step exactly as the interpreter
+does. The hand-written backend (`crates/jit/src/hand`, assembled with `dynasm`) is the default on
+arm64 and x86-64; Cranelift is the default only on other architectures, where the hand-written
+backend has no code generation. `SH4_JIT_BACKEND=cranelift` selects Cranelift and
+`SH4_JIT_BACKEND=hand` the hand-written backend, in every build (the engine, the plugin, `poc`,
+`jit_bench` and the tests), so the two can be compared in one binary. Any other value, or none,
+gives the default. The variable is read when the `Jit` is made (`Jit::new`, `Backend::from_env`).
+
+Both backends compile the same regions (a block is a region of one unit) and follow the same
+rules: the same inline plans (`inline::plan`; a step whose plan holds anything else runs on the
+helper, `jit_step`), the same helper footprints (`footprint.rs`), the same RAM checks and address
+tracking, the same control flow (native loops, region edges, chains through the link table, side
+exits) and the same budgets for block and exact timing. The differences are where values live and
+how a run is entered and left.
+
+**Run model.** A run is one native call. `Jit::run` passes the entry stub (`hand::stubs`) to
+`runtime::execute` as its `BlockFn` and the unit head's code as `ctx.entry`. The stub saves the
+host's callee-saved registers, sets up an aligned frame, loads the run's infrastructure (context,
+CPU, RAM map, cycle and step counters) and every guest register that has a host home from `Cpu`
+(T as `sr & 1`, FR from the bank `FPSCR.FR` selects), and calls the fragment. Fragments are not
+functions: they share the stub's frame and register assignment, jump to each other for region
+edges and chains, and call the helper for steps that are not inline. When the run ends a fragment
+returns into the stub, which stores every guest register back (T into bit 0 of `sr`, FR into the
+bank `fpscr` then selects), stores the counters into the context and returns 0, which ends
+`execute`'s loop. So the chain trampoline of the Cranelift path is not used: a chain is an indirect
+jump inside the run.
+
+Inside a run the cycle and step counters are in host registers. The CPU's `pc`, `cur_pc`,
+`in_slot` and the context's `last_pc` stay in memory but inline steps defer them (as
+`inline::MetaState` does for Cranelift): they are stored at exits and before helper calls, a chain
+stores `pc` and `last_pc`, and a region edge into a unit head stores none of them unless the head's
+first step may run on the helper (then it stores `last_pc`, because the helper's device sync reads
+it). A helper call stores and reloads only the pinned registers the step's footprint reads or
+writes and the ones the call clobbers, and the FR registers of the key's bank (`Emit::call_helper`).
+Generated code never writes FPCR or MXCSR, emits no fused multiply-add, and on x86-64 uses SSE2
+only.
+
+**Register map** (`hand/regmap.rs`; the code-cache key carries its version):
+
+| | arm64 | x86-64 |
+|---|---|---|
+| context, CPU, RAM map | x19, x20, x21 | rbp, rbx, r12 |
+| cycles, steps | x22, x23 | r13, r14 |
+| R15, R14, R0, R4, T | x24, x25, x26, x27, x28 (callee-saved) | r15, r10, rsi, rdi, r11 |
+| R5, R6 | x7, x8 | r8, r9 |
+| R1–R3, R7–R13, PR, FPUL | R1–R3 in x4–x6, R7–R13 in x9–x15, PR x16, FPUL x17 | in `Cpu`, used as memory operands |
+| FR0–FR15 of the visible bank | v16–v31 | FR0–FR11 in xmm4–xmm15, FR12–FR15 in `Cpu` |
+| scratch | x0–x3, and x30 as the emitter's temporary | rax, rcx, rdx, and a frame slot |
+| FP scratch | v0–v7 | xmm0–xmm3 |
+
+On arm64 x18 is never used and x29 holds the frame. The entry stub keeps the return point of its
+call in a frame slot, and a fragment leaves with `ldr x30, [sp, #slot]; ret`, so x30 is free for
+the emitter inside fragments and every `ret` still pairs with the stub's call. On x86-64 a fragment
+keeps rsp where the stub's call left it (16-byte aligned), so helper calls need no adjustment;
+where an instruction cannot take its operands as they are, the emitter pushes and pops rax (and
+rcx). Fragments and helper calls use the System V convention on every OS, Windows included, like
+`BlockFn` and `jit_step`.
+
+**Memory.** Code lives in `hand::arena`: on arm64 macOS one `MAP_JIT` mapping with a per-thread
+write window, on x86-64 macOS an RWX `MAP_JIT` mapping, on Linux and Windows two views of the same
+pages (writable and executable). Publishing never changes the protection of memory another thread
+runs. The compile workers own an arena each; the stubs live in their own arena for the life of the
+`Jit`.
+
+**Tools.** `SH4_JIT_PROFILE=1` (debug and profiling builds) works with both backends.
+`SH4_JIT_DISASM` prints Cranelift code only. `cargo test -p sh4-jit --lib` runs the differential
+tests on the default backend; set `SH4_JIT_BACKEND=cranelift` to run them on Cranelift. Tests that
+apply to one backend only select it themselves, never through a filter on the command line.
+
 ## Asynchronous compilation
 
 Code generation (about 0.9 ms per block) can run on a worker thread, so the emulation thread never
@@ -483,8 +560,12 @@ file once at start, after the JIT is set up for play (`engine::worker::attach_co
   (`engine::cache::code_cache_path`). Beside it: `.lock` (the writer's lock), `.new` (a compacted
   copy waiting to replace the file) and `.new.tmp` (a compacted copy being written). A writable
   start removes the code files of the same hash and card under other keys, with their leftovers.
-* **Key.** `code_key(block_timing)` hashes the code format, `SH4_JIT_SOURCE_HASH`, the Cranelift
-  version, target and flags, the optimisation level, the layout fingerprint and the timing mode.
+* **Key.** `code_key(backend, block_timing)` hashes the code format, `SH4_JIT_SOURCE_HASH`, the
+  code generator's part, the layout fingerprint and the timing mode. For Cranelift the generator's
+  part is its version, target and flags and the optimisation level; for the hand-written backend it
+  is its name, the register map's version (`regmap::REGMAP_VERSION`, now 2), the target
+  architecture and, on x86-64, `sse2`. So the two backends never load each other's code, and a
+  change of the register map or of the fragments' calling convention must change the version.
   A compiled block is a function of its steps (the guest instructions, and the key bits they were
   compiled under) and of the generator that compiled them. The source hash covers the generator
   (`crates/jit/build.rs` adds the output of `rustc -vV`). The layout fingerprint covers the size and
@@ -640,8 +721,8 @@ entry), the compile time, the opcode mix, the helper-step share with its opcode 
 hottest blocks and their disassembly. Native loop passes are not counted as runs, so the per-block
 counts under-count loops (the step mix is not affected).
 
-`SH4_JIT_DISASM=<hex pc>` prints, for every compiled function that holds that guest PC, the Cranelift
-IR and the ARM64 host code (`codegen::compile_region`, on stderr). The functions are separated by
+`SH4_JIT_DISASM=<hex pc>` (Cranelift backend only) prints, for every compiled function that holds
+that guest PC, the Cranelift IR and the ARM64 host code (`codegen::compile_region`, on stderr). The functions are separated by
 their `jit disasm: IR` and `jit disasm: host code` lines, so the host instructions of one function
 can be counted from the section between them. It changes nothing else, and it is off by default.
 
