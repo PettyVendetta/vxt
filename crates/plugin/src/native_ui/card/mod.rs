@@ -42,19 +42,12 @@ use random_run::CardRandom;
 use crate::native_ui::random_run::RunKind;
 
 use super::kit::{self, RingSize, RingSpec};
+use super::{BODY_MARGIN, NAV_H, PAGE_TOP, STATUS_H};
 use super::theme;
 use super::NativeAction;
 
-/// Height of the status line at the top of a card editor.
-pub(crate) const STATUS_H: f32 = 24.0;
-/// Height of the navigation line at the bottom.
-pub(crate) const NAV_H: f32 = 40.0;
-/// Side margin of the page body.
-pub(crate) const BODY_MARGIN: f32 = 24.0;
-/// Space between the status line's hairline and a page's first row.
-pub(crate) const PAGE_TOP: f32 = 16.0;
 /// Gap between status line items.
-pub(crate) const STATUS_GAP: f32 = 12.0;
+pub(crate) const STATUS_GAP: f32 = zerosize_ui::metrics::SPACE_6;
 
 /// How a parameter's raw byte is shown to the player.
 #[derive(Clone, Copy)]

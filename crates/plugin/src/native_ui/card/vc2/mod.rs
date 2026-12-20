@@ -391,35 +391,32 @@ mod tests {
         assert_eq!(params::tempo_x10(&st), 1285);
     }
 
+    /// One frame of the VC-2 editor on the canvas, with `events`.
+    fn canvas_frame(s: &mut crate::native_ui::typed::harness::Screen, st: &mut CardUiState, events: Vec<egui::Event>) {
+        s.frame(events, egui::Modifiers::NONE, |ui| {
+            let _ = draw(ui, screen(), st, true, false);
+        });
+    }
+
     /// A click on the eighth navigation item selects the ANALYZER page (index 7), and that page draws.
-    /// The spot is found by trying the strip's points.
+    /// The label sits 44 px under the navigation line's top hairline, so the strip is tried at that
+    /// height, point by point, until one click selects the page.
     #[test]
     fn the_eighth_nav_item_selects_the_analyzer_page() {
-        let hit = (0..crate::native_ui::CANVAS.x as i32).step_by(4).map(|x| Pos2::new(x as f32, crate::native_ui::CANVAS.y - crate::native_ui::NAV_H / 2.0)).find(|&at| {
-            let ctx = egui::Context::default();
-            ctx.set_fonts(crate::skin::fonts());
+        use crate::native_ui::typed::harness::Screen;
+        let nav_top = crate::native_ui::CANVAS.y - crate::native_ui::NAV_H;
+        let label_y = nav_top + 44.0;
+        let hit = (0..crate::native_ui::CANVAS.x as i32).step_by(4).map(|x| Pos2::new(x as f32, label_y)).find(|&at| {
+            let mut s = Screen::new();
             let mut st = sample_card();
-            let events = vec![egui::Event::PointerMoved(at)];
-            let raw = egui::RawInput { screen_rect: Some(screen()), events, predicted_dt: 1.0 / 60.0, ..Default::default() };
-            let _ = ctx.run(raw, |ctx| {
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    let _ = draw(ui, screen(), &mut st, true, false);
-                });
-            });
-            let press = |pressed| egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            for events in [vec![press(true)], vec![press(false)]] {
-                let raw = egui::RawInput { screen_rect: Some(screen()), events, predicted_dt: 1.0 / 60.0, ..Default::default() };
-                let _ = ctx.run(raw, |ctx| {
-                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                        let _ = draw(ui, screen(), &mut st, true, false);
-                    });
-                });
+            canvas_frame(&mut s, &mut st, vec![]);
+            // The pointer rests on the label first: a click registers on a widget the pointer hovered.
+            for _ in 0..3 {
+                canvas_frame(&mut s, &mut st, vec![egui::Event::PointerMoved(at)]);
             }
+            let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            canvas_frame(&mut s, &mut st, vec![press(true)]);
+            canvas_frame(&mut s, &mut st, vec![press(false)]);
             st.vc2.page == ANALYZER_PAGE
         });
         assert!(hit.is_some(), "some point of the navigation line selects the ANALYZER page");
