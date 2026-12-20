@@ -47,6 +47,9 @@ pub const MAX_FILE_BYTES: u64 = 256 << 20;
 const CAP_MARGIN: u64 = 1 << 20;
 /// The Cranelift version the saved code was generated with.
 pub const CRANELIFT_VERSION: &str = "0.138.0";
+/// The version of `dynasm` and `dynasmrt`, the hand-written backend's assembler, that the saved code
+/// was generated with.
+pub const DYNASM_VERSION: &str = "5.1.0";
 
 const MAGIC: &[u8; 8] = b"VXTJITC1";
 const HEADER_LEN: usize = 32;
@@ -78,8 +81,9 @@ impl fmt::Debug for MacKey {
 
 /// The [`CodeKey`] of this build on this host for the code of `backend`, with block timing on or
 /// off. The code generator's part is Cranelift's version, target and ISA flags for Cranelift, and
-/// for the hand-written backend its name, the register map's version (`REGMAP_VERSION`), the target
-/// architecture and, on x86-64, the instruction set it emits (SSE2).
+/// for the hand-written backend its name, the assembler's version ([`DYNASM_VERSION`]), the register
+/// map's version (`REGMAP_VERSION`), the target architecture and, on x86-64, the instruction set it
+/// emits (SSE2).
 ///
 /// # Errors
 /// Fails if the host's code generator cannot be set up.
@@ -109,6 +113,7 @@ pub fn code_key(backend: Backend, block_timing: bool) -> Result<CodeKey, String>
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn hand_isa(regmap_version: u32) -> Vec<u8> {
     let mut isa = b"hand".to_vec();
+    isa.extend_from_slice(DYNASM_VERSION.as_bytes());
     isa.extend_from_slice(&regmap_version.to_le_bytes());
     isa.extend_from_slice(std::env::consts::ARCH.as_bytes());
     if cfg!(target_arch = "x86_64") {
@@ -1637,15 +1642,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cranelift_version_matches_the_lock_file() {
+    /// The version Cargo.lock gives package `name`.
+    fn locked_version(name: &str) -> Option<String> {
         // A Windows checkout may turn the lock file's line endings into CRLF.
         let lock = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
             .expect("Cargo.lock")
             .replace("\r\n", "\n");
-        let after = lock.split("name = \"cranelift-codegen\"\n").nth(1).expect("cranelift-codegen in Cargo.lock");
-        let version =
-            after.lines().next().and_then(|l| l.strip_prefix("version = \"")).and_then(|v| v.split('"').next());
-        assert_eq!(version, Some(CRANELIFT_VERSION));
+        let after = lock.split(&format!("name = \"{name}\"\n")).nth(1)?;
+        let version = after.lines().next()?.strip_prefix("version = \"")?.split('"').next()?;
+        Some(version.to_owned())
+    }
+
+    #[test]
+    fn cranelift_version_matches_the_lock_file() {
+        assert_eq!(locked_version("cranelift-codegen").as_deref(), Some(CRANELIFT_VERSION));
+    }
+
+    #[test]
+    fn dynasm_version_matches_the_lock_file() {
+        assert_eq!(locked_version("dynasm").as_deref(), Some(DYNASM_VERSION));
+        assert_eq!(locked_version("dynasmrt").as_deref(), Some(DYNASM_VERSION));
     }
 }

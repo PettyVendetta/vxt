@@ -569,9 +569,11 @@ file once at start, after the JIT is set up for play (`engine::worker::attach_co
 * **Key.** `code_key(backend, block_timing)` hashes the code format, `SH4_JIT_SOURCE_HASH`, the
   code generator's part, the layout fingerprint and the timing mode. For Cranelift the generator's
   part is its version, target and flags and the optimisation level; for the hand-written backend it
-  is its name, the register map's version (`regmap::REGMAP_VERSION`, now 2), the target
-  architecture and, on x86-64, `sse2`. So the two backends never load each other's code, and a
-  change of the register map or of the fragments' calling convention must change the version.
+  is its name, the assembler's version (`DYNASM_VERSION`, the `dynasm` and `dynasmrt` version), the
+  register map's version (`regmap::REGMAP_VERSION`, now 2), the target architecture and, on x86-64,
+  `sse2`. So the two backends never load each other's code, and a change of the register map or of
+  the fragments' calling convention must change the version. Tests check `CRANELIFT_VERSION` and
+  `DYNASM_VERSION` against Cargo.lock, so an upgrade of either generator changes the key.
   A compiled block is a function of its steps (the guest instructions, and the key bits they were
   compiled under) and of the generator that compiled them. The source hash covers the generator
   (`crates/jit/build.rs` adds the output of `rustc -vV`). The layout fingerprint covers the size and
