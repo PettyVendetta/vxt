@@ -11,7 +11,9 @@ on:
         description: Seconds measured per case
         default: "60"
       backend:
-        description: JIT code generator (hand or cranelift)
+        description: JIT code generator
+        type: choice
+        options: [hand, cranelift]
         default: hand
   # The Run workflow button only appears once this file is on the default branch.
   push:
@@ -109,7 +111,7 @@ jobs:
           set -euo pipefail
           cargo build --release -p vxt-engine --example jit_bench
           for mode in block regions block regions exact; do
-            echo "== mode: $mode"
+            echo "== mode: $mode, backend: $SH4_JIT_BACKEND"
             if [ "$mode" = exact ]; then export JIT_BENCH_EXACT=1; else unset JIT_BENCH_EXACT; fi
             if [ "$mode" = regions ]; then export SH4_JIT_REGION_HOT=262144; else unset SH4_JIT_REGION_HOT; fi
             target/release/examples/jit_bench "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 8 4
