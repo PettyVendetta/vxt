@@ -174,7 +174,9 @@ fn second_start_installs_from_the_cache() {
     let dir = scratch.path();
 
     let t = Instant::now();
-    let backend = sh4_jit::Backend::from_env();
+    // The backend the engine runs on: its JIT comes from `Jit::new` (`Machine::enable_jit`), which
+    // falls back to Cranelift when the hand-written backend cannot be set up.
+    let backend = sh4_jit::Jit::new().expect("JIT").backend();
     let key = code_key(backend, false).expect("code key");
     eprintln!("code_key: {:.3} ms (key {:016x})", t.elapsed().as_secs_f64() * 1e3, key.0);
 
