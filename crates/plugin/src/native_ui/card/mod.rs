@@ -27,7 +27,7 @@ pub(crate) mod random;
 
 use std::time::{Duration, Instant};
 
-use nih_plug_egui::egui::{self, CornerRadius, Pos2, Rect, Vec2};
+use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Vec2};
 use vxt_engine::card_sysex::{self, Model};
 use vxt_engine::{CardImage, PatchNames};
 
@@ -48,6 +48,13 @@ use super::NativeAction;
 
 /// Gap between status line items.
 pub(crate) const STATUS_GAP: f32 = zerosize_ui::metrics::SPACE_6;
+/// Gap between a status line caption and the item after it.
+pub(crate) const CAPTION_GAP: f32 = zerosize_ui::metrics::SPACE_4;
+
+/// A caption in the kit's caption style, anchored at `at`; returns its width.
+pub(crate) fn caption_at(painter: &egui::Painter, at: Pos2, align: Align2, text: &str, color: Color32) -> f32 {
+    zerosize_ui::paint_tracked(painter, at, align, text, zerosize_ui::Type::CAPTION, color).width()
+}
 
 /// How a parameter's raw byte is shown to the player.
 #[derive(Clone, Copy)]

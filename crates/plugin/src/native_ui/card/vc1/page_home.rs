@@ -22,10 +22,10 @@ pub(super) const RING_MOD: [bool; 7] = [false, true, false, true, true, false, t
 /// Draw HOME inside `content`.
 pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>) {
     hero(ui, content, st, actions);
-    random_row(ui, "vc1_home", content.left() + 200.0, content.right(), content.top() + 104.0, st);
-    lane(ui, content, st, actions, 0, "UPPER", 144.0);
-    lane(ui, content, st, actions, 1, "LOWER", 188.0);
-    crossfader(ui, content, st, actions, 244.0);
+    random_row(ui, "vc1_home", content.left() + 352.0, content.right(), content.top() + 216.0, st);
+    lane(ui, content, st, actions, 0, "UPPER", 296.0);
+    lane(ui, content, st, actions, 1, "LOWER", 376.0);
+    crossfader(ui, content, st, actions, 488.0);
     let items = [
         ("U CUTOFF", p::P_CUTOFF.at(p::partial_base(0, 0))),
         ("U RESO", p::P_RESO.at(p::partial_base(0, 0))),
@@ -36,7 +36,7 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
         ("BALANCE", p::K_TONE_BAL.at(PATCH_BASE)),
         ("VOLUME", p::K_TOTAL_VOL.at(PATCH_BASE)),
     ];
-    ring_row(ui, "vc1_home", band(content, 292.0, ROW_RING.slot_height()), ROW_RING, st, actions, &items);
+    ring_row(ui, "vc1_home", band(content, 584.0, ROW_RING.slot_height()), ROW_RING, st, actions, &items);
 }
 
 /// The program number (chevrons send program changes) and the patch name with its key mode and
@@ -45,11 +45,12 @@ fn hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Ve
     let painter = ui.painter().clone();
     let left = content.left();
     let top = content.top();
-    let mid = top + 48.0;
+    let mid = top + 104.0;
+    let num_x = left + 168.0;
 
     // The program number types in by double-click, and Enter sends that program as a program change.
     let number = program_label(st.vc1.program);
-    let number_at = kit::numeral_rect(&painter, Pos2::new(left + 84.0, mid), Align2::CENTER_CENTER, &number, 72.0);
+    let number_at = kit::numeral_rect(&painter, Pos2::new(num_x, mid), Align2::CENTER_CENTER, &number, 128.0);
     let number_resp = ui.interact(number_at, ui.id().with("vc1_program_num"), Sense::click());
     let read = |t: &str| typed::read(t, 0, 63, &|v: i32| program_label(v as u8));
     let entry = typed::name_entry(ui, &number_resp, number_at, &number, &read, false);
@@ -60,11 +61,11 @@ fn hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Ve
         }
     }
     if !entry.editing {
-        let _ = kit::big_numeral(&painter, Pos2::new(left + 84.0, mid), Align2::CENTER_CENTER, &number, 72.0, theme::INK);
+        let _ = kit::big_numeral(&painter, Pos2::new(num_x, mid), Align2::CENTER_CENTER, &number, 128.0, theme::INK);
     }
 
-    for (dir, cx, step) in [(-1_i8, left + 6.0, 63_u8), (1, left + 166.0, 1)] {
-        let rect = Rect::from_center_size(Pos2::new(cx, mid), Vec2::splat(26.0));
+    for (dir, cx, step) in [(-1_i8, left + 12.0, 63_u8), (1, num_x + 120.0, 1)] {
+        let rect = Rect::from_center_size(Pos2::new(cx, mid), Vec2::new(40.0, 72.0));
         let resp = ui.interact(rect, ui.id().with(("vc1_program", dir)), Sense::click());
         let color = if resp.hovered() { theme::INK } else { theme::INK_SEC };
         kit::draw_chevron(&painter, rect.center(), dir, color);
@@ -77,19 +78,20 @@ fn hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Ve
     }
 
     let name = d50_name(st.bytes(PATCH_BASE, 18));
-    let avail = content.width() - 200.0;
-    let (shown, size) = kit::fit_name(&painter, &name, avail, 26.0, 18.0);
-    painter.text(Pos2::new(left + 200.0, top + 36.0), Align2::LEFT_CENTER, shown, font_ui_bold(&painter, size), theme::INK);
+    let avail = content.width() - 352.0;
+    let (shown, size) = kit::fit_name(&painter, &name, avail, 52.0, 36.0);
+    painter.text(Pos2::new(left + 352.0, top + 72.0), Align2::LEFT_CENTER, shown, font_ui_bold(&painter, size), theme::INK);
 
-    caption(ui, Pos2::new(left + 200.0, top + 74.0), "KEY MODE");
+    let at_row = top + 150.0;
+    caption(ui, Pos2::new(left + 352.0, at_row), "KEY MODE");
     let key = usize::from(st.value(&p::K_KEY_MODE.at(PATCH_BASE)));
     let word = p::KEY_MODE.get(key).copied().unwrap_or("");
-    painter.text(Pos2::new(left + 272.0, top + 74.0), Align2::LEFT_CENTER, word, font_mono(&painter, 11.0), theme::INK);
+    painter.text(Pos2::new(left + 480.0, at_row), Align2::LEFT_CENTER, word, font_mono(&painter, 18.0), theme::INK);
 
-    caption(ui, Pos2::new(left + 380.0, top + 74.0), "REVERB");
+    caption(ui, Pos2::new(left + 680.0, at_row), "REVERB");
     let rev = i32::from(st.value(&p::K_REVERB_TYPE.at(PATCH_BASE)));
     let rev_text = p::K_REVERB_TYPE.show.text(rev);
-    painter.text(Pos2::new(left + 440.0, top + 74.0), Align2::LEFT_CENTER, rev_text, font_mono(&painter, 11.0), theme::INK);
+    painter.text(Pos2::new(left + 800.0, at_row), Align2::LEFT_CENTER, rev_text, font_mono(&painter, 18.0), theme::INK);
 }
 
 /// Structure glyph and mute toggles for one tone. Partial circles: click toggles the partial's
@@ -102,15 +104,15 @@ fn lane(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Ve
 
     let common = p::common_base(tone);
     let name = d50_name(st.bytes(common, 10));
-    painter.text(Pos2::new(left + 96.0, cy), Align2::LEFT_CENTER, name, font_mono(&painter, 13.0), theme::INK);
+    painter.text(Pos2::new(left + 192.0, cy), Align2::LEFT_CENTER, name, font_mono(&painter, 26.0), theme::INK);
 
     let s = usize::from(st.value(&p::C_STRUCTURE.at(common)).min(6));
-    let x0 = left + 240.0;
+    let x0 = left + 480.0;
     let mute = st.get(common + 0x2E);
     for (k, pcm) in [P1_PCM[s], P2_PCM[s]].into_iter().enumerate() {
-        let c = Pos2::new(x0 + 56.0 * k as f32, cy);
+        let c = Pos2::new(x0 + 112.0 * k as f32, cy);
         let sounds = mute & (1 << k) != 0;
-        let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(26.0)), ui.id().with(("vc1_mute", tone, k)), Sense::click());
+        let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(44.0)), ui.id().with(("vc1_mute", tone, k)), Sense::click());
         if resp.clicked() {
             st.set(actions, common + 0x2E, mute ^ (1 << k));
         }
@@ -121,30 +123,30 @@ fn lane(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Ve
         } else {
             theme::HAIRLINE_HI
         };
-        painter.circle_stroke(c, 11.0, Stroke::new(1.0_f32, ring));
+        painter.circle_stroke(c, 22.0, Stroke::new(1.0_f32, ring));
         let letter = if pcm { "P" } else { "S" };
-        painter.text(c, Align2::CENTER_CENTER, letter, font_mono(&painter, 9.0), if sounds { theme::INK } else { theme::INK_MUTED });
+        painter.text(c, Align2::CENTER_CENTER, letter, font_mono(&painter, 18.0), if sounds { theme::INK } else { theme::INK_MUTED });
     }
     let joiner = if RING_MOD[s] { "×" } else { "+" };
-    painter.text(Pos2::new(x0 + 28.0, cy), Align2::CENTER_CENTER, joiner, font_mono(&painter, 13.0), theme::INK_SEC);
+    painter.text(Pos2::new(x0 + 56.0, cy), Align2::CENTER_CENTER, joiner, font_mono(&painter, 24.0), theme::INK_SEC);
 
     let chorus = i32::from(st.value(&p::C_CHORUS_TYPE.at(common)));
-    caption(ui, Pos2::new(x0 + 150.0, cy), "CHORUS");
-    painter.text(Pos2::new(x0 + 210.0, cy), Align2::LEFT_CENTER, p::C_CHORUS_TYPE.show.text(chorus), font_mono(&painter, 11.0), theme::INK);
+    caption(ui, Pos2::new(x0 + 300.0, cy), "CHORUS");
+    painter.text(Pos2::new(x0 + 420.0, cy), Align2::LEFT_CENTER, p::C_CHORUS_TYPE.show.text(chorus), font_mono(&painter, 18.0), theme::INK);
 }
 
 /// Tone balance as a horizontal crossfader: left is the upper tone, right the lower.
 fn crossfader(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>, top: f32) {
     let painter = ui.painter().clone();
     let cy = content.top() + top;
-    let x_lo = content.left() + 96.0;
-    let x_hi = content.right() - 96.0;
+    let x_lo = content.left() + 192.0;
+    let x_hi = content.right() - 192.0;
     caption(ui, Pos2::new(content.left(), cy), "UPPER");
-    let _ = kit::spaced_label(&painter, Pos2::new(content.right(), cy), Align2::RIGHT_CENTER, "LOWER", 7.5, 1.2, theme::INK_SEC);
+    let _ = zerosize_ui::paint_tracked(&painter, Pos2::new(content.right(), cy), Align2::RIGHT_CENTER, "LOWER", zerosize_ui::Type::CAPTION, theme::INK_SEC);
 
     let param: Param = p::K_TONE_BAL.at(PATCH_BASE);
     let v = i32::from(st.value(&param));
-    let hit = Rect::from_min_max(Pos2::new(x_lo, cy - 10.0), Pos2::new(x_hi, cy + 10.0));
+    let hit = Rect::from_min_max(Pos2::new(x_lo, cy - 20.0), Pos2::new(x_hi, cy + 20.0));
     let loaded = st.reference_value(&param).map_or(50, i32::from);
     let d = page_amp::drag_value(ui, "vc1_crossfader", hit, v, 0, 100, loaded);
     // The balance has no drawn number: its field opens over the handle, with the plain 0..=100.
@@ -157,7 +159,7 @@ fn crossfader(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &
     }
     let shown = new.unwrap_or(v);
     painter.line_segment([Pos2::new(x_lo, cy), Pos2::new(x_hi, cy)], Stroke::new(1.0_f32, theme::HAIRLINE_HI));
-    painter.circle_filled(Pos2::new(handle(shown), cy), 4.0, if d.dragging { theme::ACCENT } else { theme::INK });
+    painter.circle_filled(Pos2::new(handle(shown), cy), 8.0, if d.dragging { theme::ACCENT } else { theme::INK });
 }
 
 #[cfg(test)]
@@ -169,13 +171,13 @@ mod tests {
     use nih_plug_egui::egui::Modifiers;
     use vxt_engine::card_sysex::Model;
 
-    /// The crossfader's content rect (400 wide, its row at 244) and the handle's point at balance 50.
+    /// The page's content rect (1200 × 780) and the crossfader's handle at balance 50.
     fn content() -> Rect {
-        Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 780.0))
     }
 
     fn handle_point() -> Pos2 {
-        Pos2::new(200.0, 244.0)
+        Pos2::new(600.0, 488.0)
     }
 
     /// Double-clicking the crossfader's handle, typing 80 and pressing Enter writes balance 80.
@@ -186,7 +188,7 @@ mod tests {
         let mut actions = Vec::new();
         let param = p::K_TONE_BAL.at(PATCH_BASE);
         let draw = |s: &mut Screen, st: &mut CardUiState, actions: &mut Vec<NativeAction>, events| {
-            s.frame(events, Modifiers::NONE, |ui| crossfader(ui, content(), st, actions, 244.0));
+            s.frame(events, Modifiers::NONE, |ui| crossfader(ui, content(), st, actions, 488.0));
         };
         draw(&mut s, &mut st, &mut actions, vec![]);
         draw(&mut s, &mut st, &mut actions, click(handle_point(), Modifiers::NONE));

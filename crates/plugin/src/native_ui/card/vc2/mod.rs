@@ -20,12 +20,13 @@ mod page_vocoder;
 pub(crate) mod params;
 
 use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
+use zerosize_ui::Type;
 
-use super::{ANALYZER_PAGE, BODY_MARGIN, CardUiState, Param, STATUS_GAP};
+use super::{ANALYZER_PAGE, BODY_MARGIN, CAPTION_GAP, CardUiState, Param, STATUS_GAP, caption_at};
 use crate::native_ui::kit::{self, RingSize};
 use crate::native_ui::page_analyzer;
 use crate::native_ui::theme::{self, font_mono};
-use crate::native_ui::{NativeAction, stepper_entry, stepper_item, status_typing_key, tenths_text, typed};
+use crate::native_ui::{NativeAction, status_typing_key, tenths_text, typed};
 
 /// The navigation words, in order: the page index is the position here.
 const PAGES: [&str; 8] = ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX", "ANALYZER"];
@@ -94,15 +95,14 @@ fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mu
     }
     x = algo_item.end + STATUS_GAP;
 
-    x += super::words(ui, "vc2_status_mono_poly", Pos2::new(x, cy), zerosize_ui::Type::SEGMENT, st, actions, &params::MONO_POLY) + STATUS_GAP;
+    x += super::words(ui, "vc2_status_mono_poly", Pos2::new(x, cy), Type::SEGMENT, st, actions, &params::MONO_POLY) + STATUS_GAP;
 
     let bpm = params::tempo_x10(st);
-    let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "BPM", 7.5, 1.0, theme::INK_SEC);
-    let font = font_mono(&painter, 9.5);
+    let cap = caption_at(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "BPM", theme::INK_SEC);
     let txt = tenths_text(bpm);
-    let val_x = x + cap + 6.0;
-    let val_w = kit::text_width(&painter, &font, &txt);
-    let tempo_r = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(val_x + val_w + 2.0, rect.bottom()));
+    let val_x = x + cap + CAPTION_GAP;
+    let val_w = zerosize_ui::tracked_width(&painter, Type::READOUT, &txt);
+    let tempo_r = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(val_x + val_w + 4.0, rect.bottom()));
     let resp = ui.interact(tempo_r, ui.id().with("vc2_status_tempo"), Sense::click_and_drag());
     let key = status_typing_key(ui, "vc2_status_tempo");
     if typed::alt_clicked(ui, &resp) {
@@ -121,17 +121,77 @@ fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mu
             }
         }
     }
-    let value_r = kit::numeral_rect(&painter, Pos2::new(val_x, cy), Align2::LEFT_CENTER, &txt, 9.5);
+    let value_r = Rect::from_min_size(Pos2::new(val_x, cy - 14.0), Vec2::new(val_w + 4.0, 28.0));
     let open = (resp.double_clicked() && !ui.input(|i| i.modifiers.alt)).then(|| txt.clone());
     if let Some(v) = typed::entry(ui, key, open, value_r, &|t: &str| typed::read(t, params::TEMPO_RANGE.0, params::TEMPO_RANGE.1, &tenths_text)) {
         params::set_tempo(st, actions, v);
     }
     let hot = resp.hovered() || resp.dragged();
     if !typed::is_open(ui.ctx(), key) {
-        painter.text(Pos2::new(val_x, cy), Align2::LEFT_CENTER, txt, font, if hot { theme::ACCENT } else { theme::INK });
+        zerosize_ui::paint_tracked(&painter, Pos2::new(val_x, cy), Align2::LEFT_CENTER, &txt, Type::READOUT, if hot { theme::ACCENT } else { theme::INK });
     }
 
     super::system_keys(ui, rect, st, actions);
+}
+
+/// What a status-line stepper reports for one frame.
+struct Stepper {
+    /// `-1` or `1` when a chevron is clicked or the wheel steps it, otherwise `0`.
+    step: i32,
+    /// The x after the item.
+    end: f32,
+    /// The value's rect, where its typed field opens.
+    value: Rect,
+    /// Whether the value was double-clicked this frame (opens its typed field).
+    double_clicked: bool,
+}
+
+/// A status-line stepper `CAPTION ‹ value ›` at `x`, the value in the kit's readout type. The chevrons
+/// and the wheel step it, and nothing steps while its typed field is open.
+fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, caption: &str, value: &str, accent: bool) -> Stepper {
+    let painter = ui.painter().clone();
+    let cy = rect.center().y;
+    let cap_w = caption_at(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, caption, theme::INK_SEC);
+    let val_w = zerosize_ui::tracked_width(&painter, Type::READOUT, value);
+    let dec_c = Pos2::new(x + cap_w + CAPTION_GAP + 8.0, cy);
+    let val_x = dec_c.x + 16.0;
+    let inc_c = Pos2::new(val_x + val_w + 16.0, cy);
+    let dec = ui.interact(Rect::from_center_size(dec_c, Vec2::new(24.0, rect.height())), ui.id().with((id, "dec")), Sense::click());
+    let inc = ui.interact(Rect::from_center_size(inc_c, Vec2::new(24.0, rect.height())), ui.id().with((id, "inc")), Sense::click());
+    let value_r = Rect::from_min_size(Pos2::new(val_x, cy - 14.0), Vec2::new(val_w + 4.0, 28.0));
+    let area = ui.interact(Rect::from_min_max(Pos2::new(dec_c.x - 12.0, rect.top()), Pos2::new(inc_c.x + 12.0, rect.bottom())), ui.id().with((id, "area")), Sense::hover());
+    let value_resp = ui.interact(value_r, ui.id().with((id, "value")), Sense::click());
+    let alt_clicked = typed::alt_clicked(ui, &value_resp);
+    let double_clicked = value_resp.double_clicked() && !alt_clicked;
+    let open = typed::is_open(ui.ctx(), status_typing_key(ui, id));
+
+    kit::draw_chevron(&painter, dec_c, -1, if dec.hovered() { theme::INK } else { theme::INK_SEC });
+    kit::draw_chevron(&painter, inc_c, 1, if inc.hovered() { theme::INK } else { theme::INK_SEC });
+    if !open {
+        zerosize_ui::paint_tracked(&painter, Pos2::new(val_x, cy), Align2::LEFT_CENTER, value, Type::READOUT, if accent { theme::ACCENT } else { theme::INK });
+    }
+
+    let mut step = 0;
+    if !open && dec.clicked() {
+        step = -1;
+    } else if !open && inc.clicked() {
+        step = 1;
+    } else if !open && area.hovered() {
+        let s = scroll_step(ui);
+        if s != 0 {
+            step = s;
+        }
+    }
+    Stepper { step, end: inc_c.x + 12.0, value: value_r, double_clicked }
+}
+
+/// Runs the typed-value field of the stepper `id` over its value (`shown` as drawn). It opens on the
+/// double-click frame, and returns the value Enter read.
+fn stepper_entry(ui: &mut egui::Ui, id: &str, s: &Stepper, shown: &str, range: (i32, i32), label: &dyn Fn(i32) -> String) -> Option<i32> {
+    let key = status_typing_key(ui, id);
+    let open = s.double_clicked.then(|| shown.to_owned());
+    let read = |t: &str| typed::read(t, range.0, range.1, label);
+    typed::entry(ui, key, open, s.value, &read)
 }
 
 /// One step of the mouse wheel over the hovered control: `1`, `-1` or `0`. The wheel's delta is

@@ -10,14 +10,14 @@
 use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
 
 use super::params;
-use crate::native_ui::card::{random_row, CardUiState};
+use crate::native_ui::card::{caption_at, random_row, CardUiState};
 use crate::native_ui::typed;
 use crate::native_ui::kit::{self, RingSize};
 use crate::native_ui::theme::{self, font_mono, font_ui_bold};
 use crate::native_ui::NativeAction;
 
 /// Radius of a signal-path node.
-const NODE_R: f32 = 14.0;
+const NODE_R: f32 = 28.0;
 
 /// Where a signal-path node leads: a page and, for CARRIER, the oscillator selection.
 #[derive(Clone, Copy)]
@@ -47,9 +47,9 @@ fn node(
         painter.circle_filled(c, 2.2, theme::INK);
     }
     let name_color = if on || hot { theme::INK } else { theme::INK_SEC };
-    let _ = kit::spaced_label(&painter, name.1, name.2, name.0, 7.5, 1.2, name_color);
+    let _ = caption_at(&painter, name.1, name.2, name.0, name_color);
     let setting_color = if on { theme::INK_SEC } else { theme::INK_MUTED };
-    painter.text(setting.1, setting.2, setting.0, font_mono(&painter, 7.5), setting_color);
+    painter.text(setting.1, setting.2, setting.0, font_mono(&painter, 13.0), setting_color);
     resp.clicked()
 }
 
@@ -79,17 +79,17 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
     let (left, top) = (rect.left(), rect.top());
 
     // 1. The program number, huge, between chevrons. The chevrons and the wheel step it.
-    let num_cy = top + 56.0;
+    let num_cy = top + 112.0;
     let num_text = format!("{:03}", st.vc2.program + 1);
-    let num_font = font_mono(&painter, 80.0);
-    let num_x = left + 36.0;
+    let num_font = font_mono(&painter, 160.0);
+    let num_x = left + 88.0;
     let num_at = kit::text_rect(&painter, Pos2::new(num_x, num_cy), Align2::LEFT_CENTER, &num_text, num_font.clone());
     let num_w = num_at.width();
-    let num_hit = Rect::from_min_max(Pos2::new(num_x, num_cy - 40.0), Pos2::new(num_x + num_w, num_cy + 40.0));
-    let prev_c = Pos2::new(left + 12.0, num_cy);
-    let next_c = Pos2::new(num_x + num_w + 20.0, num_cy);
+    let num_hit = Rect::from_min_max(Pos2::new(num_x, num_cy - 80.0), Pos2::new(num_x + num_w, num_cy + 80.0));
+    let prev_c = Pos2::new(left + 24.0, num_cy);
+    let next_c = Pos2::new(num_x + num_w + 40.0, num_cy);
     for (c, dir, delta, id) in [(prev_c, -1_i8, -1_i32, "home_prev"), (next_c, 1_i8, 1_i32, "home_next")] {
-        let hit = Rect::from_center_size(c, Vec2::new(24.0, 40.0));
+        let hit = Rect::from_center_size(c, Vec2::new(48.0, 80.0));
         let resp = ui.interact(hit, ui.id().with(id), Sense::click());
         let col = if resp.hovered() { theme::INK } else { theme::INK_SEC };
         kit::draw_chevron(&painter, c, dir, col);
@@ -115,7 +115,7 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
     }
 
     // 2. The name and the algorithm, beside the number.
-    let name_x = left + 232.0;
+    let name_x = left + 448.0;
     let avail = rect.right() - name_x;
     let mut title = if st.has_state {
         let n = params::name(st);
@@ -124,9 +124,9 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
         "NO CARD DATA".to_owned()
     };
     let width_at = |t: &str, s: f32| kit::text_width(&painter, &font_ui_bold(&painter, s), t);
-    let mut size = 28.0;
+    let mut size = 56.0;
     if width_at(&title, size) > avail {
-        size = (28.0 * avail / width_at(&title, 28.0)).clamp(18.0, 28.0);
+        size = (56.0 * avail / width_at(&title, 56.0)).clamp(36.0, 56.0);
     }
     if width_at(&title, size) > avail {
         while !title.is_empty() && width_at(&format!("{title}…"), size) > avail {
@@ -134,22 +134,22 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
         }
         title.push('…');
     }
-    painter.text(Pos2::new(name_x, top + 36.0), Align2::LEFT_CENTER, &title, font_ui_bold(&painter, size), theme::INK);
+    painter.text(Pos2::new(name_x, top + 72.0), Align2::LEFT_CENTER, &title, font_ui_bold(&painter, size), theme::INK);
     let algo = format!("ALGORITHM {:02}", st.value(&params::ALGORITHM) + 1);
-    let _ = kit::spaced_label(&painter, Pos2::new(name_x, top + 68.0), Align2::LEFT_CENTER, &algo, 8.0, 1.6, theme::INK_SEC);
-    random_row(ui, "vc2_home", name_x, rect.right(), top + 96.0, st);
+    let _ = caption_at(&painter, Pos2::new(name_x, top + 136.0), Align2::LEFT_CENTER, &algo, theme::INK_SEC);
+    random_row(ui, "vc2_home", name_x, rect.right(), top + 192.0, st);
 
     // 3. The signal path: carriers (OSC 1, OSC 2, GROWL) feed the vocoder, the modulator (MIC)
     // feeds it too, and the output runs through MFX, CHORUS and REVERB.
-    let y_c = top + 200.0;
-    let x_car = left + 24.0;
-    let x_voc = left + 200.0;
-    let xs_fx = [left + 310.0, left + 420.0, left + 530.0];
-    let car_y = [y_c - 64.0, y_c, y_c + 64.0];
+    let y_c = top + 400.0;
+    let x_car = left + 48.0;
+    let x_voc = left + 400.0;
+    let xs_fx = [left + 620.0, left + 840.0, left + 1060.0];
+    let car_y = [y_c - 128.0, y_c, y_c + 128.0];
     let osc2_on = params::OSC2.switch.is_some_and(|p| st.value(&p) != 0);
     let growl_on = st.value(&params::GROWL_SW) != 0;
     let voc_c = Pos2::new(x_voc, y_c);
-    let mic_c = Pos2::new(x_voc, y_c + 84.0);
+    let mic_c = Pos2::new(x_voc, y_c + 168.0);
 
     // The links first, so the circles sit over them.
     for (i, cy) in car_y.iter().enumerate() {
@@ -174,14 +174,14 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
             }
             _ => format!("INT {}", st.value(&params::GROWL_INTENSITY)),
         };
-        let hit = Rect::from_min_max(Pos2::new(c.x - 30.0, c.y - 30.0), Pos2::new(c.x + 34.0, c.y + 30.0));
+        let hit = Rect::from_min_max(Pos2::new(c.x - 60.0, c.y - 60.0), Pos2::new(c.x + 68.0, c.y + 60.0));
         let clicked = node(
             ui,
             label,
             c,
             on,
-            (label, Pos2::new(c.x, c.y - 22.0), Align2::CENTER_CENTER),
-            (&setting, Pos2::new(c.x, c.y + 24.0), Align2::CENTER_CENTER),
+            (label, Pos2::new(c.x, c.y - 44.0), Align2::CENTER_CENTER),
+            (&setting, Pos2::new(c.x, c.y + 48.0), Align2::CENTER_CENTER),
             hit,
         );
         if clicked {
@@ -190,28 +190,28 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
     }
 
     let voc_name = params::FORMANT_TYPES.get(usize::from(st.value(&params::VOC_FORMANT_TYPE))).copied().unwrap_or("");
-    let voc_hit = Rect::from_center_size(voc_c, Vec2::new(60.0, 60.0));
+    let voc_hit = Rect::from_center_size(voc_c, Vec2::new(120.0, 120.0));
     if node(
         ui,
         "vocoder",
         voc_c,
         true,
-        ("VOCODER", Pos2::new(voc_c.x, voc_c.y - 22.0), Align2::CENTER_CENTER),
-        (voc_name, Pos2::new(voc_c.x, voc_c.y + 24.0), Align2::CENTER_CENTER),
+        ("VOCODER", Pos2::new(voc_c.x, voc_c.y - 44.0), Align2::CENTER_CENTER),
+        (voc_name, Pos2::new(voc_c.x, voc_c.y + 48.0), Align2::CENTER_CENTER),
         voc_hit,
     ) {
         hop = Some(Hop { page: 4, carrier: None });
     }
 
     let mic_mode = params::MOD_KEY_MODE.show.text(i32::from(st.value(&params::MOD_KEY_MODE)));
-    let mic_hit = Rect::from_min_max(Pos2::new(mic_c.x - 16.0, mic_c.y - 16.0), Pos2::new(mic_c.x + 90.0, mic_c.y + 20.0));
+    let mic_hit = Rect::from_min_max(Pos2::new(mic_c.x - 32.0, mic_c.y - 32.0), Pos2::new(mic_c.x + 180.0, mic_c.y + 40.0));
     if node(
         ui,
         "mic",
         mic_c,
         true,
-        ("MIC", Pos2::new(mic_c.x + NODE_R + 8.0, mic_c.y - 6.0), Align2::LEFT_CENTER),
-        (&mic_mode, Pos2::new(mic_c.x + NODE_R + 8.0, mic_c.y + 7.0), Align2::LEFT_CENTER),
+        ("MIC", Pos2::new(mic_c.x + NODE_R + 16.0, mic_c.y - 12.0), Align2::LEFT_CENTER),
+        (&mic_mode, Pos2::new(mic_c.x + NODE_R + 16.0, mic_c.y + 14.0), Align2::LEFT_CENTER),
         mic_hit,
     ) {
         hop = Some(Hop { page: 3, carrier: None });
@@ -227,14 +227,14 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
         let on = st.value(&sw) != 0;
         let c = Pos2::new(x, y_c);
         let setting = format!("TYPE {}", st.value(&ty) + 1);
-        let hit = Rect::from_center_size(c, Vec2::new(64.0, 60.0));
+        let hit = Rect::from_center_size(c, Vec2::new(128.0, 120.0));
         if node(
             ui,
             label,
             c,
             on,
-            (label, Pos2::new(c.x, c.y - 22.0), Align2::CENTER_CENTER),
-            (&setting, Pos2::new(c.x, c.y + 24.0), Align2::CENTER_CENTER),
+            (label, Pos2::new(c.x, c.y - 44.0), Align2::CENTER_CENTER),
+            (&setting, Pos2::new(c.x, c.y + 48.0), Align2::CENTER_CENTER),
             hit,
         ) {
             hop = Some(Hop { page: 6, carrier: None });
@@ -259,7 +259,7 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
         ("MFX", params::MFX_LEVEL),
         ("REVERB", params::REV_LEVEL),
     ];
-    let ring_y = rect.bottom() - RingSize::Large.slot_height() - 8.0;
+    let ring_y = rect.bottom() - RingSize::Large.slot_height() - 24.0;
     super::ring_grid(ui, "home_ring", Pos2::new(left, ring_y), rect.width(), 8, RingSize::Large, st, actions, &items);
 }
 
@@ -272,9 +272,9 @@ mod tests {
     use nih_plug_egui::egui::Modifiers;
     use vxt_engine::card_sysex::Model;
 
-    /// One frame of HOME on `s` in a 592 × 416 area; returns the frame's root id.
+    /// One frame of HOME on `s` in the 1200 × 780 content area; returns the frame's root id.
     fn home_frame(s: &mut Screen, st: &mut CardUiState, actions: &mut Vec<NativeAction>, events: Vec<nih_plug_egui::egui::Event>) -> egui::Id {
-        let rect = Rect::from_min_size(Pos2::new(24.0, 24.0), Vec2::new(592.0, 416.0));
+        let rect = Rect::from_min_size(Pos2::new(40.0, 100.0), Vec2::new(1200.0, 780.0));
         let mut root = None;
         s.frame(events, Modifiers::NONE, |ui| {
             root = Some(ui.id());
