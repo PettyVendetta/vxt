@@ -59,7 +59,7 @@ use crate::skin::layout::SkinMode;
 /// The HD skin's design size in logical points: the screen, which is the whole window, at 100 %
 /// (a 320 x 240 LCD at 2x). The window is a multiple of it chosen with the resize grip, and opens
 /// at [`window_scale::default_scale`] (see [`default_editor_size`]).
-pub const EDITOR_SIZE: (u32, u32) = (zerosize_ui::metrics::CANVAS_W as u32, zerosize_ui::metrics::CANVAS_H as u32);
+pub const EDITOR_SIZE: (u32, u32) = (1280, 960);
 
 /// The editor window in logical points for `skin`: [`EDITOR_SIZE`] for HD, the hardware-copy panel
 /// for LCD.
@@ -973,6 +973,12 @@ mod tests {
     }
 
     /// The HD window opens at 125 %, 800 x 600; the LCD skin at two thirds of its panel's width.
+    #[test]
+    fn the_hd_editor_is_the_ui_kits_canvas() {
+        let canvas = (zerosize_ui::metrics::CANVAS_W, zerosize_ui::metrics::CANVAS_H);
+        assert_eq!((EDITOR_SIZE.0 as f32, EDITOR_SIZE.1 as f32), canvas);
+    }
+
     #[test]
     fn the_default_editor_size_is_the_screen_at_its_default_scale() {
         let params = VxtEmulator::default().params.clone();
