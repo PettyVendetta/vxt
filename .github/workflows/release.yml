@@ -98,6 +98,14 @@ jobs:
           SH4_JIT_BACKEND=hand cargo test -p sh4-jit --lib
           SH4_JIT_BACKEND=cranelift cargo test -p sh4-jit --lib
 
+      # The universal bundle's x86_64 slice runs under Rosetta on Apple silicon, and so do these tests
+      # on the arm64 runner: the default code generator, with its Rosetta chunk pool. Release build,
+      # since a debug build under Rosetta is slow. Cranelift's x86-64 code is tested natively by the
+      # Windows and Linux jobs; under Rosetta it takes about seven times as long.
+      - name: Test JIT (x86_64 under Rosetta)
+        if: runner.os == 'macOS'
+        run: SH4_JIT_BACKEND=hand cargo test --release -p sh4-jit --lib --target x86_64-apple-darwin
+
       # The JIT code cache's tests: its file format, its writer and the saved code. The filters select
       # these modules only, not the whole sh4-jit suite.
       - name: Test JIT code cache
