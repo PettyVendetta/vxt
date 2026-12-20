@@ -149,7 +149,7 @@ const fn is_int_simple(op: Op) -> bool {
 /// Integer instructions with one memory access (inline when the access is plain RAM): the longword
 /// forms, the byte and word forms, the R0-indexed and GBR-relative forms, and the system-register
 /// `.L` moves that touch MACH, MACL, GBR.
-const fn is_int_mem(op: Op) -> bool {
+pub(crate) const fn is_int_mem(op: Op) -> bool {
     matches!(
         op,
         Op::MovLPc
@@ -196,7 +196,7 @@ const fn is_int_mem(op: Op) -> bool {
 }
 
 /// Memory forms of the system moves that only exist in privileged mode (user mode raises).
-const fn is_priv_mem(op: Op) -> bool {
+pub(crate) const fn is_priv_mem(op: Op) -> bool {
     matches!(
         op,
         Op::LdcLSsr
@@ -246,7 +246,7 @@ const fn is_fpu_mem(op: Op) -> bool {
 }
 
 /// Whether the inline emitter runs `op` in this mode.
-fn supported(op: Op, mode: Mode) -> bool {
+pub(crate) fn supported(op: Op, mode: Mode) -> bool {
     is_int_simple(op)
         || is_int_mem(op)
         || (mode.md && (is_priv_mem(op) || op == Op::StcSr))
@@ -395,127 +395,85 @@ enum AddrKind {
 }
 
 /// Intra-block validated host base pointer for one guest general register `r[i]`, relative to the
-/// value `origin` that `r[i]` held when validated (`r[i]_now == origin + base_delta[i]`).
+/// value `origin` that `r[i]` held when validated (`r[i]_now == origin + base_delta[i]`). `H` is how
+/// the backend holds the host address: a Cranelift value here, a frame slot in the hand-written
+/// backend.
 #[derive(Clone, Copy)]
-struct ValidatedBase {
+pub(crate) struct ValidatedBase<H> {
     /// Host address corresponding to `origin` (`base_delta == 0`).
-    host_origin: Value,
+    pub(crate) host_origin: H,
     /// Alignment (1, 2, 4, or 8) verified for `origin + min_off`.
-    align: u8,
+    pub(crate) align: u8,
     /// Verified same-chunk byte range `[min_off ..= max_end]` relative to `origin`.
-    min_off: i32,
-    max_end: i32,
+    pub(crate) min_off: i32,
+    pub(crate) max_end: i32,
     /// Whether `code_bits` has been verified clean over `[min_w_off ..= max_w_end]`.
-    code_checked: bool,
-    min_w_off: i32,
-    max_w_end: i32,
+    pub(crate) code_checked: bool,
+    pub(crate) min_w_off: i32,
+    pub(crate) max_w_end: i32,
+}
+
+impl<H> ValidatedBase<H> {
+    /// The validated range of `scan`, its origin's host address held as `host_origin`.
+    pub(crate) fn of(host_origin: H, scan: BaseScan) -> Self {
+        Self {
+            host_origin,
+            align: scan.max_align,
+            min_off: scan.min_off,
+            max_end: scan.max_end,
+            code_checked: scan.has_write,
+            min_w_off: scan.min_w_off,
+            max_w_end: scan.max_w_end,
+        }
+    }
+
+    /// Whether an access of `width` bytes at `off` from the origin (a store when `write`) lies in
+    /// the validated range, with the validated alignment and, for a store, a clean code range.
+    fn covers(&self, off: i32, width: u8, write: bool) -> bool {
+        let end = off.saturating_add(i32::from(width) - 1);
+        let in_chunk = off >= self.min_off && end <= self.max_end;
+        let aligned = self.align >= width && ((off - self.min_off) & (i32::from(width) - 1)) == 0;
+        let code_ok = !write || (self.code_checked && off >= self.min_w_off && end <= self.max_w_end);
+        in_chunk && aligned && code_ok
+    }
 }
 
 /// Forward pre-scan summary for a base register over upcoming straight-line steps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BaseScan {
+    pub(crate) count: u32,
+    pub(crate) min_off: i32,
+    pub(crate) max_end: i32,
+    pub(crate) max_align: u8,
+    pub(crate) has_write: bool,
+    pub(crate) min_w_off: i32,
+    pub(crate) max_w_end: i32,
+}
+
+/// What the inline code knows about the guest registers' values within a straight-line segment,
+/// for its memory accesses: constants (`const_r`) and validated base pointers (`valid_base`, with
+/// the register's affine drift since validation in `base_delta`). Both backends keep it with the
+/// same rules: [`AddrTrack::update`] after each inline instruction, [`AddrTrack::reset`] at unit and
+/// native-loop heads and after helper steps.
 #[derive(Clone, Copy)]
-struct BaseScan {
-    count: u32,
-    min_off: i32,
-    max_end: i32,
-    max_align: u8,
-    has_write: bool,
-    min_w_off: i32,
-    max_w_end: i32,
-}
-
-/// Emits the inline code for the steps of one block; the helper handles the rest.
-pub struct InlineEmitter<'a> {
-    /// The block's run state variables.
-    pub vars: Vars,
-    /// The step helper, called for steps the inline code does not handle.
-    pub helper: FuncRef,
-    /// The block's key: it fixes the FPU mode and the register bank.
-    pub key: Key,
-    /// The cached guest registers (see [`RegCache`]).
-    pub regs: RegCache,
-    /// Optional same-page literal-pool map for the current unit (multi-unit regions only).
-    pool: Option<&'a HashMap<(u32, u8), u32>>,
-    /// Shared cold exit block `(cycles, steps, pc, last_pc, cur_pc, in_slot)` for exact-timing
-    /// cycle-limit exits. Flushes dirty registers and stores run state once per function.
-    cap_exit: Option<Block>,
-    /// Shared cold exit block for exact-timing cycle-limit exits when memory already holds the
-    /// current run state (`MetaState::Unchanged`).
-    cap_exit_unchanged: Option<Block>,
-    /// Shared cold tail block `(cycles, steps, pc, last_pc, cur_pc, in_slot, step_pc)` for memory
-    /// slow paths. Flushes dirty registers, stores state, invokes `helper(ctx, step_pc)` and
-    /// returns 0. Created lazily so pure-ALU blocks stay leaf functions.
-    slow_exit: Option<Block>,
-    /// Shared cold tail block `(step_pc)` for memory slow paths when memory already holds the
-    /// current run state (`MetaState::Unchanged`).
-    slow_exit_unchanged: Option<Block>,
-    /// Deferred cycle delta since `vars.cycles`.
-    pub pending_cycles: u64,
-    /// Deferred step delta since `vars.steps`.
-    pub pending_steps: u64,
-    /// Where `pc`, `last_pc`, `cur_pc` and `in_slot` currently live.
-    pub meta: MetaState,
-    /// Known compile-time constant values of `r0..r15` within the current straight-line segment.
-    const_r: [Option<u32>; 16],
-    /// Validated host base pointers for `r0..r15` within the current straight-line segment.
-    valid_base: [Option<ValidatedBase>; 16],
+pub(crate) struct AddrTrack<H> {
+    /// Known compile-time constant values of `r0..r15`.
+    pub(crate) const_r: [Option<u32>; 16],
+    /// Validated host base pointers for `r0..r15`.
+    pub(crate) valid_base: [Option<ValidatedBase<H>>; 16],
     /// Current affine offset `r[i] - origin` for each register with `valid_base[i].is_some()`.
-    base_delta: [i32; 16],
-    /// Validated constant RAM chunk deltas `(chunk_idx, delta_val)` in the current straight-line
-    /// segment (eliminates repeated `ram_map` loads on PC-relative constant pool sequences).
-    valid_const_chunks: Vec<(u8, Value)>,
+    pub(crate) base_delta: [i32; 16],
 }
 
-impl<'a> InlineEmitter<'a> {
-    /// Construct a new emitter for one compiled function.
-    pub fn new(vars: Vars, helper: FuncRef, key: Key, regs: RegCache, meta: MetaState) -> Self {
-        Self {
-            vars,
-            helper,
-            key,
-            regs,
-            pool: None,
-            cap_exit: None,
-            cap_exit_unchanged: None,
-            slow_exit: None,
-            slow_exit_unchanged: None,
-            pending_cycles: 0,
-            pending_steps: 0,
-            meta,
-            const_r: [None; 16],
-            valid_base: [None; 16],
-            base_delta: [0; 16],
-            valid_const_chunks: Vec::new(),
-        }
+impl<H: Copy> AddrTrack<H> {
+    /// Nothing known.
+    pub(crate) const fn new() -> Self {
+        Self { const_r: [None; 16], valid_base: [None; 16], base_delta: [0; 16] }
     }
 
-    /// Set the current unit's same-page literal-pool constants (empty/None for single blocks).
-    pub fn set_pool(&mut self, pool: &'a HashMap<(u32, u8), u32>) {
-        self.pool = (!pool.is_empty()).then_some(pool);
-    }
-
-    /// Look up a compile-time constant literal-pool value for `MovLPc` / `MovWPc`.
-    fn pool_const(&self, op: Op, pc: u32, raw: u16) -> Option<u32> {
-        let pool = self.pool?;
-        match op {
-            Op::MovLPc => {
-                let a = (pc & !3).wrapping_add(4).wrapping_add(u8imm(raw) * 4);
-                pool.get(&(a, 4)).copied()
-            }
-            Op::MovWPc => {
-                let a = pc.wrapping_add(4).wrapping_add(u8imm(raw) * 2);
-                pool.get(&(a, 2)).copied()
-            }
-            _ => None,
-        }
-    }
-
-    /// Clear all intra-block constant-register and validated-base caches (at unit/loop heads and
-    /// after helper calls).
-    pub fn reset_addr_cache(&mut self) {
-        self.const_r = [None; 16];
-        self.valid_base = [None; 16];
-        self.base_delta = [0; 16];
-        self.valid_const_chunks.clear();
+    /// Forget everything (at unit and loop heads and after helper calls).
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new();
     }
 
     fn invalidate_reg(&mut self, i: usize) {
@@ -536,9 +494,30 @@ impl<'a> InlineEmitter<'a> {
         }
     }
 
-    /// Update `const_r`, `valid_base`, and `base_delta` after emitting `effect(op, raw, pc)`.
+    /// `r[i]` now holds the constant `val` (a folded literal-pool load).
+    pub(crate) fn set_const(&mut self, i: usize, val: u32) {
+        self.const_r[i] = Some(val);
+        self.valid_base[i] = None;
+        self.base_delta[i] = 0;
+    }
+
+    /// The validated host base of `r[reg]` and the offset from its origin of an access of `width`
+    /// bytes at `r[reg] + disp`, when the validated range covers the access.
+    pub(crate) fn reuse(&self, reg: usize, disp: i32, width: u8, write: bool) -> Option<(H, i32)> {
+        let vb = self.valid_base[reg]?;
+        let off = self.base_delta[reg].checked_add(disp)?;
+        vb.covers(off, width, write).then_some((vb.host_origin, off))
+    }
+
+    /// `r[reg]`'s current value is the origin of the validated range `vb`.
+    pub(crate) fn validate(&mut self, reg: usize, vb: ValidatedBase<H>) {
+        self.valid_base[reg] = Some(vb);
+        self.base_delta[reg] = 0;
+    }
+
+    /// Update `const_r`, `valid_base`, and `base_delta` after the effect of `op` (raw `raw` at `pc`).
     #[allow(clippy::too_many_lines, reason = "one arm per SH-4 opcode family")]
-    fn update_tracking(&mut self, op: Op, raw: u16, pc: u32, mode: Mode) {
+    pub(crate) fn update(&mut self, op: Op, raw: u16, pc: u32, mode: Mode) {
         let (ni, mi) = (n(raw), m(raw));
         match op {
             Op::Nop
@@ -691,6 +670,95 @@ impl<'a> InlineEmitter<'a> {
             }
         }
     }
+}
+
+/// Emits the inline code for the steps of one block; the helper handles the rest.
+pub struct InlineEmitter<'a> {
+    /// The block's run state variables.
+    pub vars: Vars,
+    /// The step helper, called for steps the inline code does not handle.
+    pub helper: FuncRef,
+    /// The block's key: it fixes the FPU mode and the register bank.
+    pub key: Key,
+    /// The cached guest registers (see [`RegCache`]).
+    pub regs: RegCache,
+    /// Optional same-page literal-pool map for the current unit (multi-unit regions only).
+    pool: Option<&'a HashMap<(u32, u8), u32>>,
+    /// Shared cold exit block `(cycles, steps, pc, last_pc, cur_pc, in_slot)` for exact-timing
+    /// cycle-limit exits. Flushes dirty registers and stores run state once per function.
+    cap_exit: Option<Block>,
+    /// Shared cold exit block for exact-timing cycle-limit exits when memory already holds the
+    /// current run state (`MetaState::Unchanged`).
+    cap_exit_unchanged: Option<Block>,
+    /// Shared cold tail block `(cycles, steps, pc, last_pc, cur_pc, in_slot, step_pc)` for memory
+    /// slow paths. Flushes dirty registers, stores state, invokes `helper(ctx, step_pc)` and
+    /// returns 0. Created lazily so pure-ALU blocks stay leaf functions.
+    slow_exit: Option<Block>,
+    /// Shared cold tail block `(step_pc)` for memory slow paths when memory already holds the
+    /// current run state (`MetaState::Unchanged`).
+    slow_exit_unchanged: Option<Block>,
+    /// Deferred cycle delta since `vars.cycles`.
+    pub pending_cycles: u64,
+    /// Deferred step delta since `vars.steps`.
+    pub pending_steps: u64,
+    /// Where `pc`, `last_pc`, `cur_pc` and `in_slot` currently live.
+    pub meta: MetaState,
+    /// Constants and validated base pointers of `r0..r15` within the current straight-line segment.
+    addr: AddrTrack<Value>,
+    /// Validated constant RAM chunk deltas `(chunk_idx, delta_val)` in the current straight-line
+    /// segment (eliminates repeated `ram_map` loads on PC-relative constant pool sequences).
+    valid_const_chunks: Vec<(u8, Value)>,
+}
+
+impl<'a> InlineEmitter<'a> {
+    /// Construct a new emitter for one compiled function.
+    pub fn new(vars: Vars, helper: FuncRef, key: Key, regs: RegCache, meta: MetaState) -> Self {
+        Self {
+            vars,
+            helper,
+            key,
+            regs,
+            pool: None,
+            cap_exit: None,
+            cap_exit_unchanged: None,
+            slow_exit: None,
+            slow_exit_unchanged: None,
+            pending_cycles: 0,
+            pending_steps: 0,
+            meta,
+            addr: AddrTrack::new(),
+            valid_const_chunks: Vec::new(),
+        }
+    }
+
+    /// Set the current unit's same-page literal-pool constants (empty/None for single blocks).
+    pub fn set_pool(&mut self, pool: &'a HashMap<(u32, u8), u32>) {
+        self.pool = (!pool.is_empty()).then_some(pool);
+    }
+
+    /// Look up a compile-time constant literal-pool value for `MovLPc` / `MovWPc`.
+    fn pool_const(&self, op: Op, pc: u32, raw: u16) -> Option<u32> {
+        let pool = self.pool?;
+        match op {
+            Op::MovLPc => {
+                let a = (pc & !3).wrapping_add(4).wrapping_add(u8imm(raw) * 4);
+                pool.get(&(a, 4)).copied()
+            }
+            Op::MovWPc => {
+                let a = pc.wrapping_add(4).wrapping_add(u8imm(raw) * 2);
+                pool.get(&(a, 2)).copied()
+            }
+            _ => None,
+        }
+    }
+
+    /// Clear all intra-block constant-register and validated-base caches (at unit/loop heads and
+    /// after helper calls).
+    pub fn reset_addr_cache(&mut self) {
+        self.addr.reset();
+        self.valid_const_chunks.clear();
+    }
+
     /// Current run cycles (`vars.cycles + pending_cycles`).
     pub fn current_cycles(&self, b: &mut FunctionBuilder) -> Value {
         let c = b.use_var(self.vars.cycles);
@@ -1041,37 +1109,20 @@ impl<'a> InlineEmitter<'a> {
             }
             AddrKind::Affine { reg: base_r, disp } => {
                 // Fast path: reuse an already-validated base pointer for `base_r`.
-                if let Some(vb) = self.valid_base[base_r]
-                    && let Some(off) = self.base_delta[base_r].checked_add(disp)
-                {
-                    let end = off.saturating_add(i32::from(access.width) - 1);
-                    let in_chunk = off >= vb.min_off && end <= vb.max_end;
-                    let aligned = vb.align >= access.width
-                        && ((off - vb.min_off) & (i32::from(access.width) - 1)) == 0;
-                    let code_ok = !access.write || (vb.code_checked && off >= vb.min_w_off && end <= vb.max_w_end);
-                    if in_chunk && aligned && code_ok {
-                        return if off == 0 {
-                            vb.host_origin
-                        } else {
-                            b.ins().iadd_imm_u(vb.host_origin, i64::from(off))
-                        };
-                    }
+                if let Some((host_origin, off)) = self.addr.reuse(base_r, disp, access.width, access.write) {
+                    return if off == 0 { host_origin } else { b.ins().iadd_imm_u(host_origin, i64::from(off)) };
                 }
                 // Check if upcoming steps reuse `base_r` affinely; if so, validate the whole range once.
-                let scan = scan_base_uses(base_r, disp, access.width, access.write, self.const_r, tail_steps, tail_keys);
+                let scan =
+                    scan_base_uses(base_r, disp, access.width, access.write, self.addr.const_r, tail_steps, tail_keys);
                 if scan.count >= 2 {
                     let origin = reg(b, &mut self.regs, base_r);
                     let slow = b.create_block();
                     b.set_cold_block(slow);
                     let (host_origin, vb) = check_ram_range(b, ctx, self.regs.k, origin, scan, slow);
                     self.emit_slow_tail(b, ctx, slow, step_pc);
-                    self.valid_base[base_r] = Some(vb);
-                    self.base_delta[base_r] = 0;
-                    return if disp == 0 {
-                        host_origin
-                    } else {
-                        b.ins().iadd_imm_u(host_origin, i64::from(disp))
-                    };
+                    self.addr.validate(base_r, vb);
+                    return if disp == 0 { host_origin } else { b.ins().iadd_imm_u(host_origin, i64::from(disp)) };
                 }
                 // Single access to `base_r`: emit fast combined delta + align (+ code_bits) check.
                 let base_val = reg(b, &mut self.regs, base_r);
@@ -1168,14 +1219,12 @@ impl<'a> InlineEmitter<'a> {
                     let v = b.ins().iconst(types::I32, i64::from(val));
                     let ni = n(step.raw);
                     set_reg(b, &mut self.regs, ni, v);
-                    self.const_r[ni] = Some(val);
-                    self.valid_base[ni] = None;
-                    self.base_delta[ni] = 0;
+                    self.addr.set_const(ni, val);
                 } else {
-                    let access = mem_access(b, &mut self.regs, &self.const_r, op, step.pc, step.raw, mode);
+                    let access = mem_access(b, &mut self.regs, &self.addr.const_r, op, step.pc, step.raw, mode);
                     let ptr = access.map(|acc| self.resolve_access(b, ctx, acc, step.pc, tail_steps, tail_keys));
                     effect(b, &mut self.regs, op, step.raw, step.pc, ptr, mode);
-                    self.update_tracking(op, step.raw, step.pc, mode);
+                    self.addr.update(op, step.raw, step.pc, mode);
                 }
                 self.pending_cycles += 1;
                 self.pending_steps += 1;
@@ -1209,12 +1258,15 @@ impl<'a> InlineEmitter<'a> {
             Plan::Branch { op, slot: Some(slot) } => {
                 // Unconditional delayed branch. Its target is read before the slot runs.
                 let slot_pc = next_pc;
-                let slot_access = mem_access(b, &mut self.regs, &self.const_r, slot, slot_pc, step.slot, mode);
-                let ptr = slot_access.map(|acc| self.resolve_access(b, ctx, acc, step.pc, &tail_steps[..1], &tail_keys[..1]));
+                let slot_access = mem_access(b, &mut self.regs, &self.addr.const_r, slot, slot_pc, step.slot, mode);
+                let ptr =
+                    slot_access.map(|acc| self.resolve_access(b, ctx, acc, step.pc, &tail_steps[..1], &tail_keys[..1]));
                 let const_target = match op {
                     Op::Bra | Op::Bsr => Some(branch_target(step.pc, step.raw, true)),
-                    Op::Jmp | Op::Jsr => self.const_r[n(step.raw)],
-                    Op::Braf | Op::Bsrf => self.const_r[n(step.raw)].map(|v| step.pc.wrapping_add(4).wrapping_add(v)),
+                    Op::Jmp | Op::Jsr => self.addr.const_r[n(step.raw)],
+                    Op::Braf | Op::Bsrf => {
+                        self.addr.const_r[n(step.raw)].map(|v| step.pc.wrapping_add(4).wrapping_add(v))
+                    }
                     _ => None,
                 };
                 let target = if const_target.is_none() {
@@ -1227,7 +1279,7 @@ impl<'a> InlineEmitter<'a> {
                     self.regs.set(b, Reg::PR, link);
                 }
                 effect(b, &mut self.regs, slot, step.slot, slot_pc, ptr, mode);
-                self.update_tracking(slot, step.slot, slot_pc, mode);
+                self.addr.update(slot, step.slot, slot_pc, mode);
                 self.pending_cycles += 2;
                 self.pending_steps += 1;
                 let next_pc = match (const_target, target) {
@@ -1290,10 +1342,10 @@ impl<'a> InlineEmitter<'a> {
     pub fn emit_branch_slot(&mut self, b: &mut FunctionBuilder, ctx: Value, step: StepInfo, slot: Op) {
         let mode = Mode::of(self.key);
         let slot_pc = step.pc.wrapping_add(2);
-        let access = mem_access(b, &mut self.regs, &self.const_r, slot, slot_pc, step.slot, mode);
+        let access = mem_access(b, &mut self.regs, &self.addr.const_r, slot, slot_pc, step.slot, mode);
         let ptr = access.map(|acc| self.resolve_access(b, ctx, acc, step.pc, &[step], &[self.key]));
         effect(b, &mut self.regs, slot, step.slot, slot_pc, ptr, mode);
-        self.update_tracking(slot, step.slot, slot_pc, mode);
+        self.addr.update(slot, step.slot, slot_pc, mode);
     }
 
     /// BT/S and BF/S: when taken, the branch and its slot run in this step (2 cycles); when not
@@ -1314,7 +1366,7 @@ impl<'a> InlineEmitter<'a> {
 
         b.switch_to_block(taken);
         let slot_pc = step.pc.wrapping_add(2);
-        let access = mem_access(b, &mut self.regs, &self.const_r, slot, slot_pc, step.slot, mode);
+        let access = mem_access(b, &mut self.regs, &self.addr.const_r, slot, slot_pc, step.slot, mode);
         let ptr = access.map(|acc| self.resolve_access(b, ctx, acc, step.pc, &[step], &[self.key]));
         effect(b, &mut self.regs, slot, step.slot, slot_pc, ptr, mode);
         let cyc = b.use_var(self.vars.cycles);
@@ -1392,7 +1444,7 @@ fn unconditional_target(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, pc: 
 
 /// Bytes a memory operation of `op` accesses with FPSCR.SZ = 0: 1, 2 or 4. With SZ = 1 the FMOV
 /// family accesses 8 (see `mem_access`).
-const fn mem_width(op: Op) -> u8 {
+pub(crate) const fn mem_width(op: Op) -> u8 {
     match op {
         Op::MovBLoad
         | Op::MovBLoadDisp
@@ -1519,7 +1571,7 @@ fn classify_affine(op: Op, raw: u16, mode: Mode, const_r: &[Option<u32>; 16]) ->
 /// Scan forward through `tail_steps` to find consecutive affine accesses to `base_r` before it is
 /// overwritten non-affinely, keeping the combined range within 2048 bytes (<= 2 4 KiB pages).
 #[allow(clippy::too_many_lines, reason = "forward affine abstract interpreter over SH-4 opcodes")]
-fn scan_base_uses(
+pub(crate) fn scan_base_uses(
     base_r: usize,
     first_disp: i32,
     first_width: u8,
@@ -1837,74 +1889,74 @@ fn scan_base_uses(
     scan
 }
 
-/// Memory access of an instruction, if it has one; its address from the registers and `const_r` as
-/// they are before the instruction. `pc` is the instruction's own PC (PC-relative forms).
-/// With FPSCR.SZ = 1 an FMOV memory form is one 8-byte access (the push and pop step Rn/Rm by 8).
-fn mem_access(
-    b: &mut FunctionBuilder,
-    rc: &mut RegCache,
-    const_r: &[Option<u32>; 16],
+/// How a memory instruction forms its guest address, from the registers as they are before it and
+/// what `const_r` knows of them (see [`access_form`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AddrForm {
+    /// A compile-time constant address.
+    Const(u32),
+    /// `r[reg] + disp`.
+    Affine { reg: usize, disp: i32 },
+    /// `R0 + r[reg]`, neither known at compile time (`reg` may be 0).
+    R0Plus(usize),
+    /// `GBR + off`.
+    Gbr(u32),
+}
+
+/// The memory access of an instruction, if it has one: its address form, whether it is a store,
+/// and its width. The address is from the registers and `const_r` as they are before the
+/// instruction; `pc` is the instruction's own PC (PC-relative forms). With FPSCR.SZ = 1 an FMOV
+/// memory form is one 8-byte access (the push and pop step Rn/Rm by 8). Both backends classify
+/// accesses with this.
+pub(crate) fn access_form(
     op: Op,
     pc: u32,
     raw: u16,
     mode: Mode,
-) -> Option<Access> {
+    const_r: &[Option<u32>; 16],
+) -> Option<(AddrForm, bool, u8)> {
     let (ni, mi) = (n(raw), m(raw));
     let width = if mode.fmov_pairs && is_fpu_mem(op) { 8 } else { mem_width(op) };
     let imm = u8imm(raw);
-    let scaled = i64::from(imm) * i64::from(width);
+    let scaled = imm * u32::from(width);
     let disp = d4(raw).cast_signed() * i32::from(width);
-    let affine_or_const = |base_r: usize, d: i32| -> AddrKind {
+    let affine_or_const = |base_r: usize, d: i32| -> AddrForm {
         if let Some(c) = const_r[base_r] {
-            AddrKind::Const(c.wrapping_add(d.cast_unsigned()))
+            AddrForm::Const(c.wrapping_add(d.cast_unsigned()))
         } else {
-            AddrKind::Affine { reg: base_r, disp: d }
+            AddrForm::Affine { reg: base_r, disp: d }
         }
     };
-    let (kind, write) = match op {
-        Op::MovLPc => {
-            let a = (pc & !3).wrapping_add(4).wrapping_add(imm * 4);
-            (AddrKind::Const(a), false)
+    let r0_plus = |r: usize| -> AddrForm {
+        if let (Some(c0), Some(cr)) = (const_r[0], const_r[r]) {
+            AddrForm::Const(c0.wrapping_add(cr))
+        } else if r != 0
+            && let Some(c0) = const_r[0]
+        {
+            AddrForm::Affine { reg: r, disp: c0 as i32 }
+        } else {
+            AddrForm::R0Plus(r)
         }
-        Op::MovWPc => {
-            let a = pc.wrapping_add(4).wrapping_add(imm * 2);
-            (AddrKind::Const(a), false)
-        }
-        Op::MovLLoad | Op::MovBLoad | Op::MovWLoad | Op::MovLPop | Op::MovBPop | Op::MovWPop | Op::FmovPop | Op::FmovLoad => {
-            (affine_or_const(mi, 0), false)
-        }
+    };
+    let (form, write) = match op {
+        Op::MovLPc => (AddrForm::Const((pc & !3).wrapping_add(4).wrapping_add(imm * 4)), false),
+        Op::MovWPc => (AddrForm::Const(pc.wrapping_add(4).wrapping_add(imm * 2)), false),
+        Op::MovLLoad
+        | Op::MovBLoad
+        | Op::MovWLoad
+        | Op::MovLPop
+        | Op::MovBPop
+        | Op::MovWPop
+        | Op::FmovPop
+        | Op::FmovLoad => (affine_or_const(mi, 0), false),
         Op::MovLLoadDisp | Op::MovBLoadDisp | Op::MovWLoadDisp => (affine_or_const(mi, disp), false),
-        Op::MovLLoadR0 | Op::MovBLoadR0 | Op::MovWLoadR0 | Op::FmovLoadR0 => {
-            if let (Some(c0), Some(cm)) = (const_r[0], const_r[mi]) {
-                (AddrKind::Const(c0.wrapping_add(cm)), false)
-            } else if mi != 0
-                && let Some(c0) = const_r[0]
-            {
-                (AddrKind::Affine { reg: mi, disp: c0 as i32 }, false)
-            } else {
-                let r0 = reg(b, rc, 0);
-                let rm = reg(b, rc, mi);
-                (AddrKind::Dynamic(b.ins().iadd(r0, rm)), false)
-            }
-        }
-        Op::MovLLoadGbr | Op::MovBLoadGbr | Op::MovWLoadGbr => (AddrKind::Dynamic(gbr_addr(b, rc, scaled)), false),
+        Op::MovLLoadR0 | Op::MovBLoadR0 | Op::MovWLoadR0 | Op::FmovLoadR0 => (r0_plus(mi), false),
+        Op::MovLLoadGbr | Op::MovBLoadGbr | Op::MovWLoadGbr => (AddrForm::Gbr(scaled), false),
         Op::MovLStore | Op::MovBStore | Op::MovWStore | Op::FmovStore => (affine_or_const(ni, 0), true),
         Op::MovLStoreDisp => (affine_or_const(ni, disp), true),
         Op::MovBStoreDisp | Op::MovWStoreDisp => (affine_or_const(mi, disp), true),
-        Op::MovLStoreR0 | Op::MovBStoreR0 | Op::MovWStoreR0 | Op::FmovStoreR0 => {
-            if let (Some(c0), Some(cn)) = (const_r[0], const_r[ni]) {
-                (AddrKind::Const(c0.wrapping_add(cn)), true)
-            } else if ni != 0
-                && let Some(c0) = const_r[0]
-            {
-                (AddrKind::Affine { reg: ni, disp: c0 as i32 }, true)
-            } else {
-                let r0 = reg(b, rc, 0);
-                let rn = reg(b, rc, ni);
-                (AddrKind::Dynamic(b.ins().iadd(r0, rn)), true)
-            }
-        }
-        Op::MovLStoreGbr | Op::MovBStoreGbr | Op::MovWStoreGbr => (AddrKind::Dynamic(gbr_addr(b, rc, scaled)), true),
+        Op::MovLStoreR0 | Op::MovBStoreR0 | Op::MovWStoreR0 | Op::FmovStoreR0 => (r0_plus(ni), true),
+        Op::MovLStoreGbr | Op::MovBStoreGbr | Op::MovWStoreGbr => (AddrForm::Gbr(scaled), true),
         Op::MovLPush | Op::MovBPush | Op::MovWPush | Op::StsLPr | Op::FmovPush => {
             (affine_or_const(ni, -i32::from(width)), true)
         }
@@ -1929,6 +1981,31 @@ fn mem_access(
         | Op::StsLFpul
         | Op::StsLFpscr => (affine_or_const(ni, -4), true),
         _ => return None,
+    };
+    Some((form, write, width))
+}
+
+/// Memory access of an instruction, if it has one (see [`access_form`]), with the address of the
+/// forms that are not constant or affine computed into a value.
+fn mem_access(
+    b: &mut FunctionBuilder,
+    rc: &mut RegCache,
+    const_r: &[Option<u32>; 16],
+    op: Op,
+    pc: u32,
+    raw: u16,
+    mode: Mode,
+) -> Option<Access> {
+    let (form, write, width) = access_form(op, pc, raw, mode, const_r)?;
+    let kind = match form {
+        AddrForm::Const(a) => AddrKind::Const(a),
+        AddrForm::Affine { reg, disp } => AddrKind::Affine { reg, disp },
+        AddrForm::R0Plus(r) => {
+            let r0 = reg(b, rc, 0);
+            let rr = reg(b, rc, r);
+            AddrKind::Dynamic(b.ins().iadd(r0, rr))
+        }
+        AddrForm::Gbr(off) => AddrKind::Dynamic(gbr_addr(b, rc, i64::from(off))),
     };
     Some(Access { kind, write, width })
 }
@@ -2035,7 +2112,7 @@ fn check_ram_range(
     origin: Value,
     scan: BaseScan,
     slow: Block,
-) -> (Value, ValidatedBase) {
+) -> (Value, ValidatedBase<Value>) {
     let trusted = MemFlagsData::trusted();
     let addr_min = if scan.min_off == 0 { origin } else { b.ins().iadd_imm_u(origin, i64::from(scan.min_off)) };
     let range_span = (scan.max_end - scan.min_off) as u32;
@@ -2068,7 +2145,8 @@ fn check_ram_range(
         let code_bits = b.ins().load(types::I64, trusted, ctx, off::CTX_CODE_BITS);
         let w_lo = if scan.min_w_off == 0 { origin } else { b.ins().iadd_imm_u(origin, i64::from(scan.min_w_off)) };
         let mut code = load_code_page_bit(b, code_bits, w_lo);
-        if scan.max_w_end - scan.min_w_off >= 4 {
+        // `max_w_end` is the last byte written: any two bytes can straddle a page boundary.
+        if scan.max_w_end > scan.min_w_off {
             let w_hi = if scan.max_w_end == 0 { origin } else { b.ins().iadd_imm_u(origin, i64::from(scan.max_w_end)) };
             let code_hi = load_code_page_bit(b, code_bits, w_hi);
             code = b.ins().bor(code, code_hi);
@@ -2113,21 +2191,8 @@ fn check_ram_range(
         ptr_min
     };
 
-    let host_origin = if scan.min_off == 0 {
-        ptr_min
-    } else {
-        b.ins().iadd_imm_u(ptr_min, -i64::from(scan.min_off))
-    };
-    let vb = ValidatedBase {
-        host_origin,
-        align: scan.max_align,
-        min_off: scan.min_off,
-        max_end: scan.max_end,
-        code_checked: scan.has_write,
-        min_w_off: scan.min_w_off,
-        max_w_end: scan.max_w_end,
-    };
-    (host_origin, vb)
+    let host_origin = if scan.min_off == 0 { ptr_min } else { b.ins().iadd_imm_u(ptr_min, -i64::from(scan.min_off)) };
+    (host_origin, ValidatedBase::of(host_origin, scan))
 }
 
 /// Read guest register `i`.
