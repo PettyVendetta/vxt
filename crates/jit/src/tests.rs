@@ -1433,6 +1433,44 @@ fn byte_store_into_own_code_page_matches_interpreter() {
 }
 
 #[test]
+fn byte_pair_store_across_a_page_into_code_matches_interpreter() {
+    // Two byte stores off r4 share one range check. The first byte is on a page without code, the
+    // second is the low byte of the first instruction of a compiled function on the next page
+    // (add #1,r5 becomes add #5,r5). The check must look at the second byte's page too.
+    let function = vec![
+        0x7501, // add #1,r5 (patched)   0x11000
+        0x000B, // rts                   0x11002
+        NOP,
+    ];
+    for disp in [1u16, 2] {
+        let code = vec![
+            0x480B,        // jsr @r8               0x20000
+            NOP,           // slot                  0x20002
+            0x2410,        // mov.b r1,@r4          0x20004
+            0x8040 | disp, // mov.b r0,@(disp,r4)   0x20006
+            0x4710,        // dt r7                 0x20008
+            0x8BF9,        // bf 0x20000            0x2000A
+            0xAFFE,        // bra self              0x2000C
+            NOP,
+        ];
+        let (cpu, jit) = compare(
+            &[(0x2_0000, code), (0x1_1000, function.clone())],
+            |cpu, _| {
+                cpu.pc = 0x0002_0000;
+                cpu.r[8] = 0x0001_1000;
+                cpu.r[4] = 0x0001_1000 - u32::from(disp);
+                cpu.r[0] = 0x05;
+                cpu.r[1] = 0x09;
+                cpu.r[7] = 4;
+            },
+            200,
+        );
+        assert_eq!(cpu.r[5], 1 + 3 * 5, "patched instruction executed");
+        assert!(jit.stats.invalidated > 0, "the code page was invalidated");
+    }
+}
+
+#[test]
 fn bt_s_with_memory_slot_matches_interpreter() {
     // BT/S whose slot loads a word: taken with an aligned address (the slot runs inline), not taken
     // (the slot is the next step), and taken with a misaligned address (the slot raises an address
