@@ -95,7 +95,7 @@ const SLOTS: u32 = 96;
 /// fragments, and the return still pairs with the stub's call (a `ret` the return-address stack
 /// predicts).
 const RA_SLOT: u32 = SLOTS + 8 * HOIST_SLOTS as u32;
-const _: () = assert!(STUB_FRAME % 16 == 0);
+const _: () = assert!(STUB_FRAME.is_multiple_of(16));
 /// The emitter's own temporary (see [`A64::borrow`]).
 const TMP: u8 = 30;
 
@@ -1505,14 +1505,15 @@ mod tests {
     }
 
     /// `ldr x30, [sp, #RA_SLOT]`.
-    const LDR_RA: u32 = 0xF940_0000 | (RA_SLOT / 8) << 10 | 31 << 5 | 30;
+    const LDR_RA: u32 = 0xF940_0000 | (RA_SLOT / 8) << 10 | 0x1F << 5 | 0x1E;
     const RET: u32 = 0xD65F_03C0;
 
     /// Every operation that needs a temporary once (a constant that does not encode as an
     /// immediate, into a register that is also an operand, or stored) takes x30 and pushes nothing.
     #[test]
     fn a_single_borrow_pushes_nothing() {
-        let cases: [(&str, fn(&mut A64)); 9] = [
+        type Case = (&'static str, fn(&mut A64));
+        let cases: [Case; 9] = [
             ("store_ctx", |e| e.store_ctx(CTX_LAST_PC, V::Imm(0x8950_D0FC))),
             ("store_ctx64", |e| e.store_ctx64(CTX_STEP_LIMIT, V::Imm(0x1234_5678))),
             ("store_cpu", |e| e.store_cpu(0, V::Imm(0x8C00_1234))),

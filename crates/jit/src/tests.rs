@@ -1997,8 +1997,8 @@ fn fmov_forms_move_nan_payloads_zeros_and_denormals_bit_for_bit() {
                     cpu.r[4] = 0x0020_0000;
                     cpu.r[5] = 0x0020_0008;
                     cpu.r[6] = 0x0020_0100;
-                    for (i, w) in bus.mem[0x0020_0000..0x0020_0200].chunks_exact_mut(4).enumerate() {
-                        w.copy_from_slice(&FMOV_BITS[(i * 7) % FMOV_BITS.len()].to_le_bytes());
+                    for (i, w) in bus.mem[0x0020_0000..0x0020_0200].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        *w = FMOV_BITS[(i * 7) % FMOV_BITS.len()].to_le_bytes();
                     }
                 };
                 for steps in [ops.len() as u64 + 1, 1000] {
@@ -3174,7 +3174,7 @@ fn a_hand_cache_of_the_previous_regmap_version_is_not_loaded() {
     use crate::hand::regmap::REGMAP_VERSION;
     const STEPS: u64 = 3_000;
     // 2: arm64 fragments return through the entry stub's return slot.
-    assert!(REGMAP_VERSION >= 2, "the return convention changed in version 2");
+    const _: () = assert!(REGMAP_VERSION >= 2, "the return convention changed in version 2");
     let old = hand_code_key(REGMAP_VERSION - 1, false);
     assert_eq!(hand_code_key(REGMAP_VERSION, false), code_key(Backend::Hand, false).unwrap());
     assert_ne!(old, code_key(Backend::Hand, false).unwrap());
