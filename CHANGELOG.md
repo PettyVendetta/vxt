@@ -11,6 +11,7 @@ Each release's notes. The section of a version also goes into its GitHub release
 - A second plugin, VXT Emulator FX, is an audio effect that takes MIDI and starts on the VC-2, so the vocoder can sit on an audio track.
 - Every HD editor has an ANALYZER page with a spectrum, 1/3-octave bands, level meters, a scope and stereo correlation.
 - In the HD skin, double-click a value to type it, and Alt-click it to return to the loaded patch's value.
+- docs/performance.md gives measured CPU use for up to 40 instances at once, and scripts/soak-instances.sh repeats the measurement on your machine.
 
 ### Changed
 
