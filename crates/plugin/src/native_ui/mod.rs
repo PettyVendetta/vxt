@@ -443,17 +443,19 @@ impl NativeUiState {
     }
 }
 
-/// Height of the status line at the top of the editor.
-const STATUS_H: f32 = 24.0;
-/// Height of the navigation line at the bottom of the editor.
-const NAV_H: f32 = 40.0;
-/// Side margin of the page body.
-pub(crate) const BODY_MARGIN: f32 = 24.0;
+/// The HD editor's canvas in points: the UI kit's 1280 × 960.
+pub(crate) const CANVAS: Vec2 = Vec2::new(zerosize_ui::metrics::CANVAS_W, zerosize_ui::metrics::CANVAS_H);
+/// Height of the status line at the top of the editor: the UI kit's header.
+const STATUS_H: f32 = zerosize_ui::metrics::HEADER_H;
+/// Height of the navigation line at the bottom of the editor: the UI kit's tab bar.
+pub(crate) const NAV_H: f32 = zerosize_ui::metrics::TABBAR_H;
+/// Side margin of the page body: the UI kit's content inset.
+pub(crate) const BODY_MARGIN: f32 = zerosize_ui::metrics::SPACE_10;
 /// Space between the status line's hairline and the first row of every page. Pages draw from the
-/// content rect, which starts this far below the body, so all six share it.
-const PAGE_TOP: f32 = 16.0;
+/// content rect, which starts this far below the body, so all of them share it.
+const PAGE_TOP: f32 = zerosize_ui::metrics::SPACE_10;
 /// Height of the sub-selector row above OSC and FILTER pages.
-const SELECTOR_H: f32 = 24.0;
+const SELECTOR_H: f32 = 48.0;
 /// Gap between status line items.
 const STATUS_GAP: f32 = 9.0;
 /// Widths of the level cells (`IN`, `OUT`: the label, then the ring), their height and the gap
@@ -1218,8 +1220,8 @@ pub(crate) mod tests {
         let (mut st, catalog) = sample_state();
         set_view(&mut st, Page::Matrix, OscSel::One, CosmSel::One);
         st.picker = Some(if source { ActivePicker::MatrixSource { slot: 0 } } else { ActivePicker::MatrixDest { slot: 0, second: false } });
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
-        let at = Pos2::new(200.0, 300.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS);
+        let at = Pos2::new(400.0, 600.0);
         let frame = |st: &mut NativeUiState, events: Vec<egui::Event>| {
             let raw = egui::RawInput { screen_rect: Some(screen), events, predicted_dt: 1.0 / 60.0, ..Default::default() };
             let _ = ctx.run(raw, |ctx| {
@@ -1250,7 +1252,7 @@ pub(crate) mod tests {
     fn click_at(st: &mut NativeUiState, catalog: &SynthCatalog, at: Pos2) {
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS);
         let frame = |st: &mut NativeUiState, events: Vec<egui::Event>| {
             let raw = egui::RawInput { screen_rect: Some(screen), events, predicted_dt: 1.0 / 60.0, ..Default::default() };
             let _ = ctx.run(raw, |ctx| {
@@ -1325,12 +1327,12 @@ pub(crate) mod tests {
         for (name, page, osc, cosm) in VIEWS {
             set_view(&mut ui_state, page, osc, cosm);
             let raw = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)),
                 ..Default::default()
             };
             let out = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    let _ = draw(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0)), &mut ui_state, Some(&catalog), true, false);
+                    let _ = draw(ui, Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS), &mut ui_state, Some(&catalog), true, false);
                 });
             });
             assert!(!out.shapes.is_empty(), "page {name} produced no shapes");
@@ -1431,7 +1433,7 @@ pub(crate) mod tests {
     /// Render one 640 × 480 screen drawn by `paint` at 2x, as 1280 × 960 RGBA (two passes, so fonts
     /// and layouts settle). The card editors' previews use it too.
     pub(crate) fn render_screen(ctx: &egui::Context, atlas: &mut Atlas, paint: &mut dyn FnMut(&mut egui::Ui, Rect)) -> Vec<u8> {
-        render_view(ctx, atlas, Vec2::new(640.0, 480.0), 2.0, paint).0
+        render_view(ctx, atlas, crate::native_ui::CANVAS, 2.0, paint).0
     }
 
     /// Render 2× Retina PNG previews of every page into `$NATIVE_UI_OUT` for visual inspection.
@@ -1696,14 +1698,14 @@ pub(crate) mod tests {
     fn the_v_synth_nav_lists_its_pages_then_setup_and_fits_the_screen() {
         let labels = nav_labels(&Page::ALL.map(Page::label));
         assert_eq!(labels, ["HOME", "PATCHES", "OSC", "FILTER", "AMP", "FX", "MATRIX", "ANALYZER", "SETUP"]);
-        assert!(kit::nav_labels_fit(&labels, 640.0, BODY_MARGIN));
+        assert!(kit::nav_labels_fit(&labels, crate::native_ui::CANVAS.x, BODY_MARGIN));
     }
 
     /// A click on the navigation line's ANALYZER item shows the analyzer page. The spot is found by
     /// trying the strip's points, as the picker test does.
     #[test]
     fn clicking_analyzer_shows_the_page() {
-        let hit = (24..616).step_by(4).map(|x| Pos2::new(x as f32, 460.0)).find(|&at| {
+        let hit = (0..CANVAS.x as i32).step_by(4).map(|x| Pos2::new(x as f32, CANVAS.y - crate::native_ui::NAV_H / 2.0)).find(|&at| {
             let (mut st, catalog) = sample_state();
             click_at(&mut st, &catalog, at);
             st.page == Page::Analyzer
@@ -1723,7 +1725,7 @@ pub(crate) mod tests {
     /// line marks SETUP as the active item (the body rect is returned for the page).
     #[test]
     fn with_setup_open_the_v_synth_body_is_left_for_the_setup_page() {
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS);
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
         let mut st = NativeUiState::default();
@@ -1743,7 +1745,7 @@ pub(crate) mod tests {
         }
         assert!(text.contains("MATRIX") && text.contains("SETUP"), "the navigation line ends in SETUP: {text:?}");
         assert_eq!(body.left(), BODY_MARGIN);
-        assert_eq!(body.right(), 640.0 - BODY_MARGIN);
+        assert_eq!(body.right(), CANVAS.x - BODY_MARGIN);
     }
 
     /// A click on a page leaves SETUP when it is open; a click on SETUP opens it. The page clicked is
@@ -1758,7 +1760,7 @@ pub(crate) mod tests {
     /// One frame of the status line on `s`: the actions it sent, and the id of the frame's root `Ui`
     /// (the widgets' ids hang off it).
     fn status_frame(s: &mut Screen, st: &mut NativeUiState, events: Vec<Event>, modifiers: Modifiers) -> (Vec<NativeAction>, egui::Id) {
-        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, STATUS_H));
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(CANVAS.x, STATUS_H));
         let (mut actions, mut root) = (Vec::new(), None);
         s.frame(events, modifiers, |ui| {
             root = Some(ui.id());
@@ -1884,7 +1886,7 @@ pub(crate) mod tests {
 
     /// The body rect the pages draw in, as [`draw`] lays it out on the 640 × 480 screen.
     fn content_rect() -> Rect {
-        let body = Rect::from_min_max(Pos2::new(0.0, STATUS_H), Pos2::new(640.0, 480.0 - NAV_H));
+        let body = Rect::from_min_max(Pos2::new(0.0, STATUS_H), Pos2::new(CANVAS.x, CANVAS.y - NAV_H));
         Rect::from_min_max(Pos2::new(body.left() + BODY_MARGIN, body.top() + PAGE_TOP), Pos2::new(body.right() - BODY_MARGIN, body.bottom()))
     }
 

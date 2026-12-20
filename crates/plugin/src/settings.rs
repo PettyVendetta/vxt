@@ -10,7 +10,7 @@
 //! buffer = low
 //! daw-sync = off
 //! 3d-background = on
-//! scale-hd = 1.5
+//! hd-scale = 0.75
 //! scale-lcd = 0.6666667
 //! ```
 //!
@@ -18,6 +18,9 @@
 //! alone. A project's own values override these for its instance, and loading one never writes
 //! the file: only a change the user makes in the editor does ([`Global::remember`]). Instances
 //! already open keep their own settings.
+//!
+//! `hd-scale` is over the HD skin's 1280 × 960 canvas. Files from before it have `scale-hd`, over
+//! the 640 × 480 screen the skin had: it is read at half, so the window keeps its size.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -80,11 +83,12 @@ impl Settings {
             bg3d: value("3d-background")
                 .and_then(parse_on_off)
                 .unwrap_or(defaults.bg3d),
-            scale_hd: value("scale-hd")
-                .and_then(parse_scale)
+            scale_hd: value("hd-scale")
+                .and_then(|v| parse_scale(v, SkinMode::Hd))
+                .or_else(|| value("scale-hd").and_then(|v| parse_scale(v, SkinMode::Lcd)).map(|old| old / 2.0))
                 .unwrap_or(defaults.scale_hd),
             scale_lcd: value("scale-lcd")
-                .and_then(parse_scale)
+                .and_then(|v| parse_scale(v, SkinMode::Lcd))
                 .unwrap_or(defaults.scale_lcd),
         }
     }
@@ -114,11 +118,11 @@ fn parse_on_off(value: &str) -> Option<bool> {
     }
 }
 
-fn parse_scale(value: &str) -> Option<f32> {
-    value
-        .parse::<f32>()
-        .ok()
-        .filter(|scale| (window_scale::MIN_SCALE..=window_scale::MAX_SCALE).contains(scale))
+/// A scale in `skin`'s range. The old `scale-hd` key is read in the LCD range: that was the HD
+/// screen's range before its canvas doubled.
+fn parse_scale(value: &str, skin: SkinMode) -> Option<f32> {
+    let (min, max) = window_scale::scale_range(crate::editor_size(skin));
+    value.parse::<f32>().ok().filter(|scale| (min..=max).contains(scale))
 }
 
 /// One setting the user changed in the editor.
@@ -144,7 +148,7 @@ impl Change {
             Self::Bg3d(on) => ("3d-background", (if on { "on" } else { "off" }).to_owned()),
             // The shortest text that reads back as the same `f32`, so the window opens at the
             // very size it had.
-            Self::Scale(SkinMode::Hd, scale) => ("scale-hd", format!("{scale}")),
+            Self::Scale(SkinMode::Hd, scale) => ("hd-scale", format!("{scale}")),
             Self::Scale(SkinMode::Lcd, scale) => ("scale-lcd", format!("{scale}")),
         }
     }
@@ -239,7 +243,7 @@ pub(crate) mod tests {
             Change::Buffer(Buffer::Lowest),
             Change::DawSync(false),
             Change::Bg3d(false),
-            Change::Scale(SkinMode::Hd, 1.5),
+            Change::Scale(SkinMode::Hd, 0.75),
             Change::Scale(SkinMode::Lcd, 0.8),
         ];
         for change in changes {
@@ -251,7 +255,7 @@ pub(crate) mod tests {
         assert_eq!(loaded.buffer, Buffer::Lowest);
         assert!(!loaded.daw_sync);
         assert!(!loaded.bg3d);
-        assert!((loaded.scale_hd - 1.5).abs() < 1e-3 && (loaded.scale_lcd - 0.8).abs() < 1e-3);
+        assert!((loaded.scale_hd - 0.75).abs() < 1e-3 && (loaded.scale_lcd - 0.8).abs() < 1e-3);
         // Saving a key again replaces its line.
         save(&dir.0, Change::DawSync(true)).expect("written");
         assert!(Settings::load(Some(&dir.0)).daw_sync);
@@ -271,9 +275,10 @@ pub(crate) mod tests {
         let dir = TempDir::new("scale-size");
         for skin in SkinMode::ALL {
             let design = crate::editor_size(skin);
-            let steps = (0..=190_u8).map(|i| window_scale::MIN_SCALE + f32::from(i) * 0.01);
+            let (min, max) = window_scale::scale_range(design);
+            let steps = (0..=190_u8).map(|i| min + f32::from(i) * 0.01);
             for scale in std::iter::once(window_scale::default_scale(skin)).chain(steps) {
-                let scale = scale.min(window_scale::MAX_SCALE);
+                let scale = scale.min(max);
                 save(&dir.0, Change::Scale(skin, scale)).expect("written");
                 let loaded = Settings::load(Some(&dir.0)).scale(skin);
                 assert_eq!(
@@ -283,6 +288,21 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// A settings file from before the HD canvas doubled keeps its window size: `scale-hd` is read
+    /// at half, and `hd-scale` wins when both are there.
+    #[test]
+    fn an_old_hd_scale_keeps_the_window_size() {
+        let old = Settings::parse("scale-hd = 1.5\n");
+        assert!((old.scale_hd - 0.75).abs() < 1e-6);
+        assert_eq!(
+            window_scale::scaled_size(crate::editor_size(SkinMode::Hd), old.scale_hd),
+            (960, 720)
+        );
+        let both = Settings::parse("scale-hd = 1.5\nhd-scale = 1.0\n");
+        assert!((both.scale_hd - 1.0).abs() < 1e-6);
+        assert!((Settings::parse("hd-scale = 2.0\n").scale_hd - window_scale::default_scale(SkinMode::Hd)).abs() < 1e-6, "out of range");
     }
 
     #[test]
@@ -317,7 +337,7 @@ pub(crate) mod tests {
         let mixed = Settings::parse("skin = LCD # mine\nbacklight = blue\nscale-hd = 2\n");
         assert_eq!(mixed.skin, SkinMode::Lcd);
         assert_eq!(mixed.backlight, Backlight::default());
-        assert!((mixed.scale_hd - 2.0).abs() < 1e-6);
+        assert!((mixed.scale_hd - 1.0).abs() < 1e-6, "the old key, at half");
         assert!((mixed.scale_lcd - Settings::default().scale_lcd).abs() < 1e-6);
     }
 

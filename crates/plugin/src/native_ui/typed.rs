@@ -1,155 +1,20 @@
-//! Typed value entry: the text that reads back to a value, and the shared field that takes it.
+//! Typed value entry, from the UI kit (`zerosize_ui::entry`): the text that reads back to a value,
+//! and the one shared field that takes it.
 //!
-//! Double-click a value to type it: the field opens over the value with its text selected, Enter
-//! sets the value read from the text, Escape or a click elsewhere cancels.
+//! Double-click a value to type it: the field opens over the value with its text selected (gray,
+//! the kit skin's selection), Enter sets the value read from the text, Escape or a click elsewhere
+//! cancels. Text that reads nothing turns the field red and keeps it open. The field stays inside
+//! the screen. These are thin names over the kit for the editors' own controls.
 
-use std::time::Duration;
+use nih_plug_egui::egui::{self, Rect};
 
-use nih_plug_egui::egui::{self, Color32, CornerRadius, FontId, Rect, vec2};
-
-use super::theme;
-
-/// The id of the one value-entry field's state in egui's temp memory.
-const ENTRY: &str = "value-entry";
-/// The text colour of a field whose text reads nothing.
-const BAD: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
-
-/// Reads typed text back as a value in `lo..=hi`, the inverse of the display `label`. One rule for
-/// every format: exact label, then a number (whole-number labels, then labels ending in a number,
-/// nearest wins, so out-of-range input clamps), then a unique label prefix.
-#[must_use]
-pub(crate) fn read(text: &str, lo: i32, hi: i32, label: &dyn Fn(i32) -> String) -> Option<i32> {
-    let norm = |s: &str| {
-        s.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_uppercase()
-    };
-    let typed = norm(text.trim().trim_end_matches('%'));
-    if typed.is_empty() {
-        return None;
-    }
-    let labels: Vec<(i32, String)> = (lo..=hi).map(|v| (v, norm(&label(v)))).collect();
-    if let Some((v, _)) = labels.iter().find(|(_, l)| *l == typed) {
-        return Some(*v);
-    }
-    if let Ok(x) = typed.replace(' ', "").parse::<f64>()
-        && x.is_finite()
-    {
-        // A label with a decimal point is a decimal, compared unrounded; any other label's
-        // number is compared with the typed number rounded.
-        fn whole(l: &str) -> Option<i32> {
-            l.parse::<i32>().ok()
-        }
-        fn tail(l: &str) -> Option<i32> {
-            let start = l.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
-            l[start..].parse::<i32>().ok()
-        }
-        // The number a label stands for: a decimal label's value, else the number `digits` reads.
-        let key = |l: &str, digits: fn(&str) -> Option<i32>| match l.parse::<f64>() {
-            Ok(k) if l.contains('.') => Some((k, true)),
-            _ => digits(l).map(|k| (f64::from(k), false)),
-        };
-        for digits in [
-            whole as fn(&str) -> Option<i32>,
-            tail as fn(&str) -> Option<i32>,
-        ] {
-            let nearest = labels
-                .iter()
-                .filter_map(|(v, l)| key(l, digits).map(|(k, decimal)| (*v, k, decimal)))
-                .min_by(|a, b| {
-                    let (na, nb) = (
-                        if a.2 { x } else { x.round() },
-                        if b.2 { x } else { x.round() },
-                    );
-                    (na - a.1).abs().total_cmp(&(nb - b.1).abs())
-                });
-            if let Some((v, _, _)) = nearest {
-                return Some(v);
-            }
-        }
-        return None;
-    }
-    let mut starts = labels.iter().filter(|(_, l)| l.starts_with(&typed));
-    match (starts.next(), starts.next()) {
-        (Some((v, _)), None) => Some(*v),
-        _ => None,
-    }
-}
-
-/// The value being typed in: one field at a time, in egui temp memory under [`ENTRY`].
-#[derive(Clone)]
-struct Entry {
-    key: egui::Id,
-    text: String,
-    /// The last Enter read nothing: red until the text is edited.
-    bad: bool,
-    /// Has yet to take focus: losing focus does not close it this frame.
-    fresh: bool,
-}
-
-/// Where the open field was last drawn, kept for the tests that place it.
+pub(crate) use zerosize_ui::entry::{NameEntry, alt_clicked, is_open, read};
 #[cfg(test)]
-const FIELD_RECT: &str = "value-entry-field";
-
-/// The rect the open field was drawn at.
-#[cfg(test)]
-pub(crate) fn field_rect(ctx: &egui::Context) -> Option<Rect> {
-    ctx.data(|m| m.get_temp(egui::Id::new(FIELD_RECT)))
-}
-
-/// The stored field, whichever key it belongs to.
-fn stored(ctx: &egui::Context) -> Option<Entry> {
-    ctx.memory(|m| m.data.get_temp::<Option<Entry>>(egui::Id::new(ENTRY)))
-        .flatten()
-}
-
-/// Whether the shared field is open for `key`.
-pub(crate) fn is_open(ctx: &egui::Context, key: egui::Id) -> bool {
-    stored(ctx).is_some_and(|e| e.key == key)
-}
-
-/// The text of the open field, whichever ring or control opened it.
-#[cfg(test)]
-pub(crate) fn open_text(ctx: &egui::Context) -> Option<String> {
-    stored(ctx).map(|e| e.text)
-}
-
-/// `resp.clicked()` with Alt (Option) held: the reset gesture.
-pub(crate) fn alt_clicked(ui: &egui::Ui, resp: &egui::Response) -> bool {
-    resp.clicked() && ui.input(|i| i.modifiers.alt)
-}
-
-/// `resp.clicked()` without Alt, and not the second click of a double-click.
-pub(crate) fn plain_clicked(ui: &egui::Ui, resp: &egui::Response) -> bool {
-    resp.clicked() && !resp.double_clicked() && !ui.input(|i| i.modifiers.alt)
-}
-
-/// How long a plain click on a list name waits for a second click. A second click inside it makes
-/// the two a double-click, which types the value instead of opening the list.
-const LIST_DELAY: f64 = 0.3;
-
-/// How late a pending list may still open. Past this the pending open is dropped, not opened: a page
-/// switch, a SETUP lock or missed frames must not open a list long after the click.
-const LIST_EXPIRY: f64 = LIST_DELAY + 0.2;
-
-/// The egui temp memory slot of the list name whose list is pending: its id and when its click came.
-const LIST_PENDING: &str = "list-pending";
-
-/// What a name or caption does this frame.
-pub(crate) struct NameEntry {
-    /// The value Enter read, if it read one.
-    pub value: Option<i32>,
-    /// Whether the name's list opens on this frame.
-    pub list_opens: bool,
-    /// Whether the name's typed-value field is open: the name is then not drawn.
-    pub editing: bool,
-}
+pub(crate) use zerosize_ui::entry::{field_rect, open_text};
 
 /// A name or caption that takes a typed value, and for a list name the list too: a double-click opens the
-/// field over `at`, the rect of the drawn text, with `shown` as its text. Nothing is sent on the
-/// double-click frame. `read` reads the typed text back. A plain click on a list name schedules its list
-/// (see [`list_opens`]).
+/// field over `at`, the rect of the drawn text, with `shown` as its text. A plain click on a list name
+/// opens its list a moment later, unless a second click makes it a double-click.
 pub(crate) fn name_entry(
     ui: &mut egui::Ui,
     resp: &egui::Response,
@@ -158,65 +23,11 @@ pub(crate) fn name_entry(
     read: &dyn Fn(&str) -> Option<i32>,
     list: bool,
 ) -> NameEntry {
-    let key = resp.id.with("typed");
-    let list_opens = list && list_opens(ui, resp, key);
-    let open = (resp.double_clicked() && !ui.input(|i| i.modifiers.alt)).then(|| shown.to_owned());
-    let value = entry(ui, key, open, at, read);
-    NameEntry { value, list_opens, editing: is_open(ui.ctx(), key) }
-}
-
-/// Whether the list of the list name `resp` opens on this frame. A list picker covers the whole body,
-/// so a list opened on the first click would take the second. A plain click therefore only schedules
-/// the list for [`LIST_DELAY`] later, and asks for the frame. A double-click cancels the schedule, and
-/// Alt-click never schedules it. A due list does not open while the name's field `key` is open, and a
-/// pending open more than [`LIST_EXPIRY`] late is dropped.
-fn list_opens(ui: &egui::Ui, resp: &egui::Response, key: egui::Id) -> bool {
-    let slot = egui::Id::new(LIST_PENDING);
-    let now = ui.input(|i| i.time);
-    let pending = ui.memory(|m| m.data.get_temp::<Option<(egui::Id, f64)>>(slot)).flatten();
-    let mine = pending.filter(|(id, _)| *id == resp.id);
-    if resp.double_clicked() {
-        if mine.is_some() {
-            ui.memory_mut(|m| m.data.insert_temp(slot, None::<(egui::Id, f64)>));
-        }
-        return false;
-    }
-    if plain_clicked(ui, resp) {
-        ui.memory_mut(|m| m.data.insert_temp(slot, Some((resp.id, now))));
-        ui.ctx().request_repaint_after(Duration::from_secs_f64(LIST_DELAY));
-        return false;
-    }
-    let Some((_, since)) = mine else {
-        return false;
-    };
-    let waited = now - since;
-    if waited < LIST_DELAY {
-        ui.ctx().request_repaint_after(Duration::from_secs_f64(LIST_DELAY - waited));
-        return false;
-    }
-    ui.memory_mut(|m| m.data.insert_temp(slot, None::<(egui::Id, f64)>));
-    waited < LIST_EXPIRY && !is_open(ui.ctx(), key)
-}
-
-/// `field` moved, without resizing, the least it takes to lie inside `bounds`.
-fn move_inside(field: Rect, bounds: Rect) -> Rect {
-    let shift = |lo: f32, hi: f32, bound_lo: f32, bound_hi: f32| {
-        if lo < bound_lo {
-            bound_lo - lo
-        } else if hi > bound_hi {
-            bound_hi - hi
-        } else {
-            0.0
-        }
-    };
-    let dx = shift(field.left(), field.right(), bounds.left(), bounds.right());
-    let dy = shift(field.top(), field.bottom(), bounds.top(), bounds.bottom());
-    field.translate(vec2(dx, dy))
+    zerosize_ui::entry::name_entry(ui, resp, at, shown, read, list)
 }
 
 /// Draws the shared field over `at` while it is open for `key`, and returns the value Enter read.
-/// `open` is the text to open with (the value as displayed) on the double-click frame. Bad text
-/// stays open and red; Escape or a click elsewhere closes it without a value.
+/// `open` is the text to open with (the value as displayed) on the double-click frame.
 pub(crate) fn entry(
     ui: &mut egui::Ui,
     key: egui::Id,
@@ -224,84 +35,13 @@ pub(crate) fn entry(
     at: Rect,
     read: &dyn Fn(&str) -> Option<i32>,
 ) -> Option<i32> {
-    let slot = egui::Id::new(ENTRY);
-    let mut state = ui
-        .memory(|m| m.data.get_temp::<Option<Entry>>(slot))
-        .flatten();
     if let Some(text) = open {
-        state = Some(Entry {
-            key,
-            text,
-            bad: false,
-            fresh: true,
-        });
+        zerosize_ui::entry::open(ui.ctx(), key, text);
     }
-    let mut e = state.filter(|e| e.key == key)?;
-
-    let field = Rect::from_center_size(at.center(), vec2(at.width().max(76.0), 30.0));
-    let screen = ui.ctx().screen_rect();
-    let clip = ui.clip_rect();
-    let field = move_inside(field, if screen.area() > clip.area() { screen } else { clip });
-    #[cfg(test)]
-    ui.ctx().data_mut(|m| m.insert_temp(egui::Id::new(FIELD_RECT), field));
-    let layer = egui::LayerId::new(egui::Order::Foreground, key.with(ENTRY));
-    let mut field_ui = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(field));
-    field_ui
-        .painter()
-        .rect_filled(field.expand(2.0), CornerRadius::same(3), theme::VOID);
-    // Gray selection, and the focus frame in gray too, for this field only.
-    field_ui.visuals_mut().selection.bg_fill = theme::INK_MUTED;
-    field_ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0_f32, theme::INK_MUTED);
-    let edit_id = key.with((ENTRY, "edit"));
-    let before = e.text.clone();
-    let resp = field_ui.put(
-        field,
-        egui::TextEdit::singleline(&mut e.text)
-            .id(edit_id)
-            .font(FontId::monospace(16.0))
-            .text_color(if e.bad { BAD } else { theme::INK })
-            .horizontal_align(egui::Align::Center)
-            .vertical_align(egui::Align::Center)
-            .min_size(field.size())
-            .char_limit(16)
-            .frame(true),
-    );
-    if e.text != before {
-        e.bad = false;
-    }
-    let was_fresh = e.fresh;
-    if e.fresh {
-        // Select all, so the first typed character replaces the value.
-        if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), edit_id) {
-            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                egui::text::CCursor::new(0),
-                egui::text::CCursor::new(e.text.chars().count()),
-            )));
-            st.store(ui.ctx(), edit_id);
-        }
-        resp.request_focus();
-        e.fresh = false;
-    }
-    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    // Taken here, so nothing drawn after the field sees the Escape that closes it.
-    let escape = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-    let (mut picked, mut keep) = (None, true);
-    if enter {
-        picked = read(&e.text);
-        if picked.is_some() {
-            keep = false;
-        } else {
-            e.bad = true;
-            e.fresh = true; // focus the field again next frame
-        }
-    } else if escape || (!was_fresh && !resp.has_focus()) {
-        keep = false;
-    }
-    ui.memory_mut(|m| m.data.insert_temp(slot, keep.then_some(e)));
-    picked
+    zerosize_ui::entry::show(ui, key, at, read)
 }
 
-/// Test harness: drives egui a frame at a time (640 × 480, 0.05 s a frame, so two clicks land inside
+/// Test harness: drives egui a frame at a time (the 1280 × 960 canvas, 0.05 s a frame, so two clicks land inside
 /// egui's double-click window) and builds the pointer and key events the tests send.
 #[cfg(test)]
 pub(crate) mod harness {
@@ -316,6 +56,7 @@ pub(crate) mod harness {
         pub(crate) fn new() -> Self {
             let ctx = egui::Context::default();
             ctx.set_fonts(crate::skin::fonts());
+            crate::native_ui::theme::SKIN.install(&ctx);
             Self { ctx, time: 0.0 }
         }
 
@@ -325,7 +66,7 @@ pub(crate) mod harness {
                 time: Some(self.time),
                 modifiers,
                 events,
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)),
                 ..RawInput::default()
             };
             self.time += 0.05;
@@ -356,6 +97,8 @@ pub(crate) mod harness {
 mod tests {
     use super::*;
     use crate::native_ui::card::{vc1::params as vc1p, vc2::params as vc2p};
+    use crate::native_ui::theme;
+    use nih_plug_egui::egui::{Color32, vec2};
     use nih_plug_egui::egui::{CentralPanel, Event, Key, Modifiers, PointerButton, Pos2, RawInput};
 
     fn plain(v: i32) -> String {
@@ -457,6 +200,7 @@ mod tests {
         fn new() -> Self {
             let ctx = egui::Context::default();
             ctx.set_fonts(crate::skin::fonts());
+            theme::SKIN.install(&ctx);
             Self { ctx, time: 0.0, last: None }
         }
 
@@ -471,7 +215,7 @@ mod tests {
                 time: Some(self.time),
                 modifiers,
                 events,
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)),
                 ..RawInput::default()
             };
             self.time += 0.05;
@@ -498,8 +242,20 @@ mod tests {
         }
     }
 
-    fn stored_bad(ctx: &egui::Context) -> bool {
-        stored(ctx).is_some_and(|e| e.bad)
+    /// Whether the open field's text is drawn red (the skin's danger colour).
+    fn drawn_bad(s: &Screen) -> bool {
+        let mut texts = Vec::new();
+        for clipped in &s.last.as_ref().expect("a frame was drawn").shapes {
+            text_shapes(&clipped.shape, &mut texts);
+        }
+        let red_text = texts.iter().any(|t| {
+            t.galley.rows.iter().any(|row| row.visuals.mesh.vertices.iter().any(|v| v.color == theme::SKIN.danger))
+                || t.fallback_color == theme::SKIN.danger
+        });
+        let red_outline = s.last.as_ref().expect("a frame was drawn").shapes.iter().any(|c| {
+            matches!(&c.shape, egui::epaint::Shape::Rect(r) if r.stroke.color == theme::SKIN.danger)
+        });
+        red_text || red_outline
     }
 
     fn text(s: &str) -> Event {
@@ -549,7 +305,7 @@ mod tests {
         });
         let field = field_rect(&s.ctx).expect("the field is drawn");
         assert!(field.top() >= 0.0, "the field is cut off at the top: {field:?}");
-        assert!(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0)).contains_rect(field));
+        assert!(Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS).contains_rect(field));
     }
 
     #[test]
@@ -594,10 +350,11 @@ mod tests {
             None
         );
         assert!(is_open(&s.ctx, k), "the field stays open");
-        assert!(stored_bad(&s.ctx), "the text is red");
         s.frame(k, vec![], Modifiers::NONE, None, &plain_read); // focus returns to the field
+        assert!(drawn_bad(&s), "the text is red");
         s.frame(k, vec![text("x")], Modifiers::NONE, None, &plain_read);
-        assert!(!stored_bad(&s.ctx), "editing the text clears the red");
+        s.frame(k, vec![], Modifiers::NONE, None, &plain_read);
+        assert!(!drawn_bad(&s), "editing the text clears the red");
     }
 
     #[test]

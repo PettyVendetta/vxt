@@ -60,7 +60,7 @@ mod tests {
     use crate::native_ui::card::{sample_names, sample_state};
 
     fn screen() -> Rect {
-        Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))
+        Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)
     }
 
     fn three_digits(p: u8) -> String {

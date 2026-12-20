@@ -59,7 +59,7 @@ use crate::skin::layout::SkinMode;
 /// The HD skin's design size in logical points: the screen, which is the whole window, at 100 %
 /// (a 320 x 240 LCD at 2x). The window is a multiple of it chosen with the resize grip, and opens
 /// at [`window_scale::default_scale`] (see [`default_editor_size`]).
-pub const EDITOR_SIZE: (u32, u32) = (640, 480);
+pub const EDITOR_SIZE: (u32, u32) = (zerosize_ui::metrics::CANVAS_W as u32, zerosize_ui::metrics::CANVAS_H as u32);
 
 /// The editor window in logical points for `skin`: [`EDITOR_SIZE`] for HD, the hardware-copy panel
 /// for LCD.
@@ -785,12 +785,12 @@ mod tests {
         assert_eq!(editor_size(SkinMode::Lcd), panels::xt::XT_SIZE);
     }
 
-    /// A size the resize grip chose (the panel at 150 %) is kept, and kept at that scale when the
+    /// A size the resize grip chose (the panel at 75 %) is kept, and kept at that scale when the
     /// skin changes.
     #[test]
     fn a_scaled_editor_size_is_kept() {
         let params = VxtEmulator::default().params.clone();
-        let scaled = window_scale::scaled_size(EDITOR_SIZE, 1.5);
+        let scaled = window_scale::scaled_size(EDITOR_SIZE, 0.75);
         let saved = Arc::into_inner(EguiState::from_size(scaled.0, scaled.1)).expect("unshared");
         <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&params.editor_state, saved);
         pin_editor_size(&params.editor_state, SkinMode::Hd, window_scale::default_scale(SkinMode::Hd));
@@ -923,10 +923,11 @@ mod tests {
         assert_eq!(fields.get("skin").map(String::as_str), Some("\"lcd\""));
         assert_eq!(fields.get("buffer").map(String::as_str), Some("\"low\""));
 
-        // A project with the HD skin and no size it can use opens at the global HD scale.
+        // A project with the HD skin and no size it can use opens at the global HD scale: the old
+        // `scale-hd = 1.5` over the 640 x 480 screen, so 0.75 over the canvas.
         "hd".clone_into(&mut params.skin.lock().expect("not poisoned"));
         pin_persisted_editor_size(params);
-        assert_eq!(params.editor_state.size(), window_scale::scaled_size(EDITOR_SIZE, 1.5));
+        assert_eq!(params.editor_state.size(), window_scale::scaled_size(EDITOR_SIZE, 0.75));
     }
 
     /// Without a settings file a new instance has the built-in defaults.

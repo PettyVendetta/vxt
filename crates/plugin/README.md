@@ -236,8 +236,8 @@ LOADING, READY (green, red when there are dropouts) or ERROR, with the speed, dr
   Authors. SIL Open Font License 1.1, text in `assets/fonts/OFL-JetBrainsMono.txt`.
 - Roboto Condensed (`assets/fonts/RobotoCondensed-Regular.ttf`, `RobotoCondensed-Bold.ttf`): Copyright 2011
   Google Inc. SIL Open Font License 1.1, text in `assets/fonts/OFL-RobotoCondensed.txt`.
-- Geist (`assets/fonts/Geist-Regular-Variable.ttf`) and Geist Mono (`assets/fonts/GeistMono-Regular-Variable.ttf`):
-  Copyright 2024 The Geist Project Authors. SIL Open Font License 1.1, text in `assets/fonts/OFL-Geist.txt`.
+- Geist and Geist Mono, through the Zerosize Audio UI kit (`zerosize-ui`, MIT or Apache-2.0): Copyright 2024
+  The Geist Project Authors. SIL Open Font License 1.1, text in the kit's `assets/fonts/OFL.txt`.
 - On macOS the binary also includes Apple's AudioUnitSDK (Apache-2.0) and free-audio's clap-wrapper with fmt and ghc::filesystem (MIT), through the clap-wrapper crate (MIT or Apache-2.0).
 
 ## Known limits (phase 1)

@@ -46,7 +46,7 @@ pub fn program_label(p: u8) -> String {
     (bank * 10 + number).to_string()
 }
 
-/// Draw the editor in `screen` (640 × 480): status line, page and navigation line. While `setup` is
+/// Draw the editor in `screen` (the 1280 × 960 canvas): status line, page and navigation line. While `setup` is
 /// open the page is left out, and SETUP is the navigation line's active item.
 pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>, setup: bool) {
     let (status, content, nav) = super::frame(screen);
@@ -144,12 +144,12 @@ mod tests {
                     st.vc1.tone = tone;
                     st.vc1.partial = partial;
                     let raw = egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)),
                         ..Default::default()
                     };
                     let out = ctx.run(raw, |ctx| {
                         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                            let _ = super::super::draw(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0)), &mut st, true, false);
+                            let _ = super::super::draw(ui, Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS), &mut st, true, false);
                         });
                     });
                     assert!(!out.shapes.is_empty(), "page {name} tone {tone} partial {partial} produced no shapes");
@@ -268,6 +268,6 @@ mod tests {
     fn the_nav_lists_the_pages_then_setup_and_fits_the_screen() {
         let labels = crate::native_ui::nav_labels(&PAGES);
         assert_eq!(labels, ["HOME", "PATCHES", "TONE", "WG", "TVF", "TVA", "COMMON", "ANALYZER", "SETUP"]);
-        assert!(crate::native_ui::kit::nav_labels_fit(&labels, 640.0, crate::native_ui::BODY_MARGIN));
+        assert!(crate::native_ui::kit::nav_labels_fit(&labels, crate::native_ui::CANVAS.x, crate::native_ui::BODY_MARGIN));
     }
 }

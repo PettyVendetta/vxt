@@ -909,7 +909,7 @@ mod tests {
                 time: Some(self.time),
                 modifiers,
                 events,
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)),
                 ..RawInput::default()
             };
             self.time += 0.05;
@@ -1153,7 +1153,7 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
         let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)),
             ..Default::default()
         };
         let _ = ctx.run(raw, |ctx| {

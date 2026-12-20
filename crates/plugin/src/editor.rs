@@ -275,10 +275,13 @@ pub fn build(ctx: &egui::Context, state: &mut State) {
     state.backlight = backlight;
     state.skin = skin;
     state.card = card;
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG;
-    visuals.window_fill = PANEL;
-    ctx.set_visuals(visuals);
+    // The UI kit's skin sets the widgets' colours and egui's own visuals (text fields, selection);
+    // the panels keep their own grounds.
+    native_ui::theme::SKIN.install(ctx);
+    ctx.style_mut(|style| {
+        style.visuals.panel_fill = BG;
+        style.visuals.window_fill = PANEL;
+    });
     ctx.set_fonts(skin::fonts());
     crate::window_scale::configure(ctx);
     let black = ColorImage::new([LCD_WIDTH, LCD_HEIGHT], Color32::BLACK);
@@ -796,7 +799,8 @@ pub(crate) fn set_skin_mode(state: &mut State, mode: SkinMode) {
     if mode == SkinMode::Lcd {
         state.lcd_shown.clear();
     }
-    let scale = scale.clamp(crate::window_scale::MIN_SCALE, crate::window_scale::MAX_SCALE);
+    let (min, max) = crate::window_scale::scale_range(crate::editor_size(mode));
+    let scale = scale.clamp(min, max);
     state.params.editor_state.set_requested_size(crate::window_scale::scaled_size(crate::editor_size(mode), scale));
     state.settled_scale = Some((mode, scale));
 }
@@ -1929,7 +1933,7 @@ mod tests {
         ctx.set_fonts(crate::skin::fonts());
         let mut s = state();
         let snap = s.hub.snapshot();
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS);
         let frame = |s: &mut State| {
             let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             let _ = ctx.run(raw, |ctx| {
@@ -2043,7 +2047,7 @@ mod tests {
         let monitor = monitor_with_size((1040, 606));
         assert_eq!(monitor.size(), crate::default_editor_size(crate::skin::layout::SkinMode::Hd));
         // A saved size that is the skin's panel at a scale in range is kept.
-        let kept = crate::window_scale::scaled_size(crate::EDITOR_SIZE, 1.5);
+        let kept = crate::window_scale::scaled_size(crate::EDITOR_SIZE, 0.75);
         assert_eq!(monitor_with_size(kept).size(), kept);
     }
 
@@ -2135,7 +2139,7 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
         let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)),
             ..egui::RawInput::default()
         };
         let mut frame = |ctx: &egui::Context| paint(ctx, s, &snap);
@@ -2382,10 +2386,10 @@ mod tests {
             <Arc<nih_plug_egui::EguiState> as PersistentField<'_, _>>::set(&s.params.editor_state, state);
         };
 
-        // HD at 150 %, then LCD: the window goes to LCD at 150 % of HD's default zoom.
-        host_accepts(&s, scaled_size(crate::EDITOR_SIZE, 1.5));
+        // HD at 75 %, then LCD: the window goes to LCD at 120 % of its default zoom, as HD is.
+        host_accepts(&s, scaled_size(crate::EDITOR_SIZE, 0.75));
         set_skin_mode(&mut s, SkinMode::Lcd);
-        let lcd = 1.5 / default_scale(SkinMode::Hd) * default_scale(SkinMode::Lcd);
+        let lcd = 0.75 / default_scale(SkinMode::Hd) * default_scale(SkinMode::Lcd);
         let lcd_size = scaled_size(crate::editor_size(SkinMode::Lcd), lcd);
         host_accepts(&s, lcd_size);
         keep_settled_scale(&mut s);

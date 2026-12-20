@@ -13,7 +13,7 @@ use std::sync::Arc;
 use nih_plug_egui::egui::{Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, Rect, Vec2};
 
 use crate::hub::Snapshot;
-use crate::skin::assets::{GEIST, GEIST_MONO, JETBRAINS_MONO, ROBOTO_CONDENSED, ROBOTO_CONDENSED_BOLD};
+use crate::skin::assets::{JETBRAINS_MONO, ROBOTO_CONDENSED, ROBOTO_CONDENSED_BOLD};
 use crate::skin::layout::Backlight;
 use vxt_engine::Status;
 
@@ -22,9 +22,9 @@ const MONO: &str = "JetBrains Mono";
 /// Family names of the Roboto Condensed faces (the loading screen's text).
 const ROBOTO: &str = "Roboto Condensed";
 const ROBOTO_BOLD: &str = "Roboto Condensed Bold";
-/// Family names of the Geist faces (the native UI's text and numerals).
-const GEIST_UI: &str = "Geist";
-const GEIST_NUMERAL: &str = "Geist Mono";
+/// Family names of the Geist faces (the native UI's text and numerals): the UI kit's.
+const GEIST_UI: &str = zerosize_ui::text::SANS;
+const GEIST_NUMERAL: &str = zerosize_ui::text::MONO;
 /// Font definitions with the readout font and the Roboto Condensed faces added. Set once when the
 /// editor opens.
 #[must_use]
@@ -36,10 +36,7 @@ pub fn fonts() -> FontDefinitions {
     fonts.families.insert(FontFamily::Name(ROBOTO.into()), vec![ROBOTO.to_owned()]);
     fonts.font_data.insert(ROBOTO_BOLD.to_owned(), Arc::new(FontData::from_static(ROBOTO_CONDENSED_BOLD)));
     fonts.families.insert(FontFamily::Name(ROBOTO_BOLD.into()), vec![ROBOTO_BOLD.to_owned()]);
-    fonts.font_data.insert(GEIST_UI.to_owned(), Arc::new(FontData::from_static(GEIST)));
-    fonts.families.insert(FontFamily::Name(GEIST_UI.into()), vec![GEIST_UI.to_owned()]);
-    fonts.font_data.insert(GEIST_NUMERAL.to_owned(), Arc::new(FontData::from_static(GEIST_MONO)));
-    fonts.families.insert(FontFamily::Name(GEIST_NUMERAL.into()), vec![GEIST_NUMERAL.to_owned()]);
+    zerosize_ui::text::add_fonts(&mut fonts);
     fonts
 }
 

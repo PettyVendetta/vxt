@@ -741,7 +741,7 @@ mod tests {
     use nih_plug_egui::egui::{self, Pos2, Rect, Vec2};
     use std::f32::consts::TAU;
 
-    const SCREEN: Vec2 = Vec2::new(640.0, 480.0);
+    const SCREEN: Vec2 = crate::native_ui::CANVAS;
 
     /// The page's content rect on the 640 × 480 screen: 592 × 400 points.
     fn page_rect() -> Rect {

@@ -55,9 +55,9 @@ mod tests {
 
     #[test]
     fn the_floating_keys_sit_in_the_top_right_corner() {
-        let window = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let window = Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS);
         let strip = strip_of(window);
-        assert!((strip.right() - 640.0).abs() < 1e-3 && strip.top().abs() < 1e-3);
+        assert!((strip.right() - crate::native_ui::CANVAS.x).abs() < 1e-3 && strip.top().abs() < 1e-3);
         // The key group is 84 pt wide and sits 24 pt from the strip's right end.
         assert!(strip.width() >= 84.0 + 24.0, "the key group fits in the strip");
     }
@@ -65,12 +65,12 @@ mod tests {
     /// The SETUP page over the loading view sits below the floating keys, inside the editors' margins.
     #[test]
     fn the_setup_page_sits_below_the_floating_keys() {
-        let window = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let window = Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS);
         let body = page_body(window);
         assert!(body.top() >= strip_of(window).bottom() + 20.0, "a gap below the keys");
         assert!((body.left() - native_ui::BODY_MARGIN).abs() < 1e-3);
-        assert!((body.right() - (640.0 - native_ui::BODY_MARGIN)).abs() < 1e-3);
-        assert!((body.bottom() - (480.0 - native_ui::BODY_MARGIN)).abs() < 1e-3);
+        assert!((body.right() - (native_ui::CANVAS.x - native_ui::BODY_MARGIN)).abs() < 1e-3);
+        assert!((body.bottom() - (native_ui::CANVAS.y - native_ui::BODY_MARGIN)).abs() < 1e-3);
     }
 
     /// Render the whole HD window while it waits for the engine (the loading view and the floating

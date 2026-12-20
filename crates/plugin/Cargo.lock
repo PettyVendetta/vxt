@@ -4211,6 +4211,7 @@ dependencies = [
  "serde_json",
  "vxt-engine",
  "windows-sys 0.61.2",
+ "zerosize-ui",
 ]
 
 [[package]]
@@ -4983,6 +4984,14 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+
+[[package]]
+name = "zerosize-ui"
+version = "0.1.0"
+source = "git+https://github.com/zerosize-audio/ui?rev=0dc1806c3be509e62484e1d44bfc0f41166c943a#0dc1806c3be509e62484e1d44bfc0f41166c943a"
+dependencies = [
+ "egui",
+]
 
 [[package]]
 name = "zerotrie"

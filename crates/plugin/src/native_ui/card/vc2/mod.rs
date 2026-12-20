@@ -47,7 +47,7 @@ fn three_digits(p: u8) -> String {
     format!("{:03}", p + 1)
 }
 
-/// Draw the editor in `screen` (640 × 480): status line, page and navigation line. While `setup` is
+/// Draw the editor in `screen` (the 1280 × 960 canvas): status line, page and navigation line. While `setup` is
 /// open the page is left out, and SETUP is the navigation line's active item.
 pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>, setup: bool) {
     let (status, content, nav) = super::frame(screen);
@@ -244,7 +244,7 @@ mod tests {
     }
 
     fn screen() -> Rect {
-        Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))
+        Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)
     }
 
     /// Every page, and each CARRIER selection, draws at least one shape headlessly.
@@ -349,12 +349,12 @@ mod tests {
     fn the_nav_lists_the_pages_then_setup_and_fits_the_screen() {
         let labels = crate::native_ui::nav_labels(&PAGES);
         assert_eq!(labels, ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX", "ANALYZER", "SETUP"]);
-        assert!(crate::native_ui::kit::nav_labels_fit(&labels, 640.0, crate::native_ui::BODY_MARGIN));
+        assert!(crate::native_ui::kit::nav_labels_fit(&labels, crate::native_ui::CANVAS.x, crate::native_ui::BODY_MARGIN));
     }
 
     /// One frame of the status line on `s`: the actions it sent, and the id of the frame's root `Ui`.
     fn status_frame(s: &mut crate::native_ui::typed::harness::Screen, st: &mut CardUiState, events: Vec<egui::Event>, modifiers: egui::Modifiers) -> (Vec<NativeAction>, egui::Id) {
-        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, crate::native_ui::STATUS_H));
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(crate::native_ui::CANVAS.x, crate::native_ui::STATUS_H));
         let (mut actions, mut root) = (Vec::new(), None);
         s.frame(events, modifiers, |ui| {
             root = Some(ui.id());
@@ -395,7 +395,7 @@ mod tests {
     /// The spot is found by trying the strip's points.
     #[test]
     fn the_eighth_nav_item_selects_the_analyzer_page() {
-        let hit = (24..616).step_by(4).map(|x| Pos2::new(x as f32, 460.0)).find(|&at| {
+        let hit = (0..crate::native_ui::CANVAS.x as i32).step_by(4).map(|x| Pos2::new(x as f32, crate::native_ui::CANVAS.y - crate::native_ui::NAV_H / 2.0)).find(|&at| {
             let ctx = egui::Context::default();
             ctx.set_fonts(crate::skin::fonts());
             let mut st = sample_card();
