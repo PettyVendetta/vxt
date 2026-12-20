@@ -155,6 +155,9 @@ struct Gen<'a> {
     /// Whether each unit's first step may run on the helper from its head (see
     /// [`head_reads_last_pc`]): region edges into it store `last_pc`.
     head_reads: Vec<bool>,
+    /// The first broken invariant of the run state met while generating (see [`Gen::fail`]): the
+    /// region does not compile.
+    err: Option<String>,
     /// Leaves the run.
     out: Label,
     /// The chain threshold (see `codegen::compile_region_code`).
@@ -236,6 +239,7 @@ fn generate(
         region,
         heads,
         head_reads: (0..n).map(|u| head_reads_last_pc(region, u)).collect(),
+        err: None,
         out,
         hot,
         margin,
@@ -263,7 +267,9 @@ fn generate(
     for cold in std::mem::take(&mut g.cold) {
         match cold {
             Cold::Exit { at, mut st } => {
-                assert!(!matches!(st.meta, Meta::Head { .. }), "an exit from a unit head before its first step");
+                if matches!(st.meta, Meta::Head { .. }) {
+                    g.fail("an exit from a unit head before its first step".to_owned());
+                }
                 g.e.bind(at);
                 g.materialize(&mut st);
                 g.e.leave();
@@ -288,11 +294,21 @@ fn generate(
     }
     g.e.bind(g.out);
     g.e.leave();
-    let Gen { e, kinds, .. } = g;
+    let Gen { e, kinds, err, .. } = g;
+    if let Some(err) = err {
+        return Err(err);
+    }
     Ok(HandCode { bytes: e.finish()?, align: ALIGN, kinds, heads: offsets, counters: Box::new([]) })
 }
 
 impl Gen<'_> {
+    /// Record a broken invariant of the run state: the region fails to compile (and runs on the
+    /// block path), never a panic in the caller. Debug builds stop here, so tests see it.
+    fn fail(&mut self, what: String) {
+        debug_assert!(false, "{what}");
+        self.err.get_or_insert(what);
+    }
+
     /// A new counter site of `kind`; returns its index.
     fn site(&mut self, kind: u8) -> usize {
         match self.sites_of {
@@ -355,10 +371,9 @@ impl Gen<'_> {
     fn store_state(&mut self, st: &mut St, full: bool) {
         self.settle_counts(st);
         if let Meta::Head { pc, unit } = st.meta {
-            assert!(
-                self.head_reads[unit],
-                "a helper path at the head of unit {unit}, whose edges leave `last_pc` stale"
-            );
+            if !self.head_reads[unit] {
+                self.fail(format!("a helper path at the head of unit {unit}, whose edges leave `last_pc` stale"));
+            }
             self.e.store_cpu(PC, V::Imm(pc));
         }
         if let Meta::Known { next, cur_pc, in_slot, last_pc } = st.meta {
@@ -761,7 +776,10 @@ impl Gen<'_> {
         let head = match taken.meta {
             Meta::Mem => self.loop_heads[u].unwrap_or_else(|| unreachable!("the loop head is emitted first")),
             meta @ Meta::Known { .. } => self.steady_label(u, meta),
-            Meta::Head { .. } => unreachable!("a loop back from a unit head before its first step"),
+            Meta::Head { .. } => {
+                self.fail("a loop back from a unit head before its first step".to_owned());
+                return;
+            }
         };
         self.e.jump(head);
     }
@@ -784,7 +802,7 @@ impl Gen<'_> {
         self.settle_counts(&mut st);
         match st.meta {
             Meta::Known { last_pc, .. } if self.head_reads[t] => self.e.store_ctx(CTX_LAST_PC, V::Imm(last_pc)),
-            Meta::Head { .. } => unreachable!("a region edge from a unit head before its first step"),
+            Meta::Head { .. } => self.fail("a region edge from a unit head before its first step".to_owned()),
             _ => {}
         }
         self.e.jump(self.heads[t]);
@@ -936,7 +954,7 @@ impl Gen<'_> {
 /// constant included), or a BT or BF that does not end the unit.
 fn head_reads_last_pc(region: &Region, u: usize) -> bool {
     let unit = &region.units[u];
-    let (step, key) = (unit.steps[0], unit.keys[0]);
+    let (Some(&step), Some(&key)) = (unit.steps.first(), unit.keys.first()) else { return true };
     let op = decode(step.raw);
     if unit.steps.len() > 1 && matches!(op, Op::Bt | Op::Bf) {
         return false;

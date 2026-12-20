@@ -1984,7 +1984,11 @@ fn fmov_forms_move_nan_payloads_zeros_and_denormals_bit_for_bit() {
                 let key = Key::of(sr::MD, fpscr);
                 for &raw in &ops {
                     let step = crate::discover::StepInfo { pc: 0x1_0000, raw, delayed: false, slot: 0 };
-                    assert!(crate::inline::plan(step, key).is_some(), "{raw:04x} is not inline with FPSCR {fpscr:#x}");
+                    let plan = crate::hand::lower::hand_plan(step, key);
+                    assert!(
+                        matches!(plan, Some(crate::inline::Plan::Simple(_))),
+                        "{raw:04x} is not inline on the hand backend with FPSCR {fpscr:#x}"
+                    );
                 }
                 let setup = |cpu: &mut Cpu, bus: &mut TestBus| {
                     cpu.fpscr = fpscr;
@@ -2023,6 +2027,15 @@ fn fabs_and_fneg_change_only_the_sign_bit() {
     for dn in [0, fpscr::DN] {
         for bank in [0, fpscr::FR] {
             let fpscr = 1 | dn | bank;
+            let key = Key::of(sr::MD, fpscr);
+            for &raw in &ops {
+                let step = crate::discover::StepInfo { pc: 0x1_0000, raw, delayed: false, slot: 0 };
+                let plan = crate::hand::lower::hand_plan(step, key);
+                assert!(
+                    matches!(plan, Some(crate::inline::Plan::Simple(_))),
+                    "{raw:04x} is not inline on the hand backend with FPSCR {fpscr:#x}"
+                );
+            }
             let setup = |cpu: &mut Cpu, _: &mut TestBus| {
                 cpu.fpscr = fpscr;
                 for b in 0..2 {
@@ -2756,7 +2769,6 @@ fn block_timing_side_exits_match_interpreter_at_every_stop() {
     assert!(regions > 0, "no region was formed");
 }
 
-/// Changing the timing mode flushes the cache: code generated for one mode never runs in the other.
 /// A test host that records every board position a run sets (`JitHost::set_position`): the
 /// device sync of a helper step that touches a device sets the previous step's PC (`ctx.last_pc`),
 /// then its own.
@@ -2887,6 +2899,7 @@ fn a_unit_head_entered_by_an_edge_runs_a_missing_first_step_on_the_helper_exactl
     assert!(hand_positions > 100, "the helper synced the devices {hand_positions} times");
 }
 
+/// Changing the timing mode flushes the cache: code generated for one mode never runs in the other.
 #[test]
 fn changing_the_timing_mode_flushes_the_cache() {
     let mut bus = TestBus::new();
