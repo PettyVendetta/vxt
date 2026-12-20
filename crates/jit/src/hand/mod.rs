@@ -37,6 +37,9 @@ thread_local! {
     pub(crate) static NO_HOIST: Cell<bool> = const { Cell::new(false) };
     /// Test switch: helper calls save and reload every pinned register, whatever the footprint.
     pub(crate) static NO_NARROW: Cell<bool> = const { Cell::new(false) };
+    /// Test switch: setting up the backend fails, as it does when the host gives no executable
+    /// memory.
+    pub(crate) static SETUP_FAILS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether the hand-written backend emits `op` inline in `mode`: the branches (BT, BF, BT/S, BF/S,
@@ -244,6 +247,10 @@ pub(crate) struct HandState {
 impl HandState {
     /// The stubs in a new arena, and an empty arena for fragments.
     pub(crate) fn new() -> Result<HandState, String> {
+        #[cfg(test)]
+        if SETUP_FAILS.get() {
+            return Err("the hand-written backend's setup failed (test switch)".to_owned());
+        }
         let mut stub_arena = Arena::new()?;
         let stubs = Stubs::new(&mut stub_arena)?;
         Ok(HandState { stubs, stub_arena, arena: Arena::new()? })

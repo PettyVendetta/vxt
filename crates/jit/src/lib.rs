@@ -70,10 +70,15 @@ impl Backend {
     /// default, the hand-written backend on arm64 and x86-64.
     #[must_use]
     pub fn parse(v: Option<&str>) -> Backend {
-        match v {
-            Some("hand") => Backend::Hand,
-            Some("cranelift") => Backend::Cranelift,
-            _ => Backend::DEFAULT,
+        Backend::named(v).unwrap_or(Backend::DEFAULT)
+    }
+
+    /// The backend a setting names (see [`Backend::parse`]), or `None` when it names none.
+    fn named(v: Option<&str>) -> Option<Backend> {
+        match v? {
+            "hand" => Some(Backend::Hand),
+            "cranelift" => Some(Backend::Cranelift),
+            _ => None,
         }
     }
 
@@ -412,12 +417,31 @@ impl Jit {
 const MAX_PENDING_REGIONS: usize = 4;
 
     /// A JIT with an empty cache, on the backend `SH4_JIT_BACKEND` selects (see
-    /// [`Backend::from_env`]).
+    /// [`Backend::from_env`]). When the variable names no backend and the default, the hand-written
+    /// backend, cannot be set up (the host gives no executable memory, say), the JIT runs on
+    /// Cranelift instead; [`Jit::backend`] says which one is in use.
     ///
     /// # Errors
-    /// Fails if the backend cannot target this host.
+    /// Fails if the backend cannot target this host: the one the variable names, or both.
     pub fn new() -> Result<Self, String> {
-        Self::with_backend(Backend::from_env())
+        Self::from_setting(std::env::var("SH4_JIT_BACKEND").ok().as_deref())
+    }
+
+    /// A JIT with an empty cache, on the backend `setting` selects (see [`Jit::new`]).
+    pub(crate) fn from_setting(setting: Option<&str>) -> Result<Self, String> {
+        if let Some(backend) = Backend::named(setting) {
+            return Self::with_backend(backend);
+        }
+        match Self::with_backend(Backend::DEFAULT) {
+            Err(e) if Backend::DEFAULT != Backend::Cranelift => {
+                // Debug and profiling builds only: a release build logs nothing.
+                if cfg!(any(debug_assertions, feature = "profiling")) {
+                    eprintln!("jit: the {:?} backend cannot start ({e}); using Cranelift", Backend::DEFAULT);
+                }
+                Self::with_backend(Backend::Cranelift)
+            }
+            made => made,
+        }
     }
 
     /// A JIT with an empty cache, generating code with `backend`.

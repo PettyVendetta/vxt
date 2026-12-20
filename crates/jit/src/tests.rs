@@ -3159,6 +3159,35 @@ fn backend_parse_selects() {
     assert_eq!(Backend::parse(None), Backend::Hand);
 }
 
+/// When the hand-written backend cannot be set up (the host gives no executable memory, say), a JIT
+/// made without a backend setting, or with one that names no backend, runs on Cranelift instead and
+/// reports it, so the code cache is keyed for Cranelift. A setting that names the hand-written
+/// backend fails instead.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn the_default_falls_back_to_cranelift_when_the_hand_backend_cannot_start() {
+    crate::hand::SETUP_FAILS.set(true);
+    let made = [None, Some("nonsense"), Some("cranelift"), Some("hand")].map(|s| (s, Jit::from_setting(s)));
+    crate::hand::SETUP_FAILS.set(false);
+    for (setting, made) in made {
+        if setting == Some("hand") {
+            assert!(made.is_err(), "an explicit hand backend must not fall back");
+            continue;
+        }
+        let mut jit = made.unwrap_or_else(|e| panic!("{setting:?}: no fallback: {e}"));
+        assert_eq!(jit.backend(), Backend::Cranelift, "{setting:?}");
+        let program = [(0x1_0000, alu_loop_program())];
+        let (mut cpu_i, mut bus_i) = start_state(&program, &|_: &mut Cpu, _: &mut TestBus| {});
+        let totals_i = run_interpreter(&mut cpu_i, &mut bus_i, 5_000);
+        let (mut cpu_j, bus_j) = start_state(&program, &|_: &mut Cpu, _: &mut TestBus| {});
+        let mut host = TestHost { bus: bus_j, advances: Vec::new() };
+        let totals_j = run_jit(&mut cpu_j, &mut host, &mut jit, 5_000);
+        assert_eq!(totals_i, totals_j, "{setting:?}: cycles and steps differ");
+        assert_eq!(format!("{cpu_i:?}"), format!("{cpu_j:?}"), "{setting:?}: CPU state differs");
+        assert!(jit.stats.compiled > 0, "{setting:?}: no block was compiled");
+    }
+}
+
 /// A cache written by the Cranelift backend is not read by the hand-written one: under its own key
 /// the hand backend finds no entry at the same path, compiles everything and matches the interpreter.
 #[test]
