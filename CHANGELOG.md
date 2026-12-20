@@ -16,7 +16,7 @@ Each release's notes. The section of a version also goes into its GitHub release
 
 - Each plugin version keeps its own cache folder and deletes other versions' caches, so the first start after an update boots from scratch.
 - The plugin no longer checks for updates itself; the Zerosize Audio manager installs and updates it.
-- The JIT uses its own arm64 and x86-64 code generator in place of Cranelift and runs faster on Apple silicon; set SH4_JIT_BACKEND=cranelift to use Cranelift.
+- The JIT uses its own arm64 and x86-64 code generator in place of Cranelift and uses less CPU on Apple silicon and Windows; set SH4_JIT_BACKEND=cranelift to use Cranelift.
 
 ### Fixed
 
