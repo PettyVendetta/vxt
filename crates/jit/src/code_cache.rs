@@ -242,36 +242,81 @@ pub(crate) enum SaveError {
     Closed,
 }
 
-/// Where compiled blocks are sent to be saved: a handle on the writer thread's queue and on the
-/// count of bytes in it. Clones share both.
+/// The writer's backlog, shared by the writer thread and every [`Sink`].
+#[derive(Default)]
+struct Backlog {
+    /// Bytes of the records sent and not yet written ([`backlog_bytes`]); the writer subtracts them.
+    bytes: AtomicUsize,
+    /// Set when the writer thread stops (a failed write, or every sink gone): later saves are
+    /// refused as [`SaveError::Closed`] without counting their bytes.
+    gone: AtomicBool,
+}
+
+impl Backlog {
+    /// Called by the writer thread as it stops: mark it gone and give back the bytes of the records
+    /// still queued, which it will never write. A save that checked `gone` just before it was set
+    /// may still queue a record after the drain, leaving its bytes counted, but every save after
+    /// that is refused as `Closed` without looking at the count, so no save is ever refused for
+    /// want of room the dead writer holds.
+    fn close(&self, rx: &Receiver<WriterMsg>) {
+        self.gone.store(true, Ordering::Release);
+        while let Ok(msg) = rx.try_recv() {
+            if let WriterMsg::Record(rec) = msg {
+                self.bytes.fetch_sub(backlog_bytes(&rec), Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+/// Where compiled blocks are sent to be saved: a handle on the writer thread's queue and on its
+/// backlog. Clones share both.
 #[derive(Clone)]
 pub(crate) struct Sink {
     tx: Sender<WriterMsg>,
-    /// Bytes of the records sent and not yet written ([`backlog_bytes`]); the writer subtracts them.
-    backlog: Arc<AtomicUsize>,
+    backlog: Arc<Backlog>,
 }
 
 impl Sink {
     /// Hand `rec` to the writer without waiting: when it would take the writer's backlog past
-    /// [`QUEUE_BYTES`], the record is dropped ([`SaveError::Full`]).
+    /// [`QUEUE_BYTES`], the record is dropped ([`SaveError::Full`]); when the writer has stopped, it
+    /// is refused ([`SaveError::Closed`]).
     pub(crate) fn save(&self, rec: Record) -> Result<(), SaveError> {
+        if self.backlog.gone.load(Ordering::Acquire) {
+            return Err(SaveError::Closed);
+        }
         let bytes = backlog_bytes(&rec);
-        let room = self.backlog.try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+        let room = self.backlog.bytes.try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
             held.checked_add(bytes).filter(|&total| total <= QUEUE_BYTES)
         });
         if room.is_err() {
             return Err(SaveError::Full);
         }
         self.tx.send(WriterMsg::Record(rec)).map_err(|_| {
-            self.backlog.fetch_sub(bytes, Ordering::AcqRel);
+            self.backlog.bytes.fetch_sub(bytes, Ordering::AcqRel);
             SaveError::Closed
         })
     }
 
-    /// Wait until the writer's backlog has room for `rec` (tests only).
+    /// Bytes in the writer's backlog (tests only).
+    #[cfg(test)]
+    fn backlog(&self) -> usize {
+        self.backlog.bytes.load(Ordering::Acquire)
+    }
+
+    /// Whether the writer thread has stopped (tests only).
+    #[cfg(test)]
+    fn writer_gone(&self) -> bool {
+        self.backlog.gone.load(Ordering::Acquire)
+    }
+
+    /// Wait until the writer's backlog has room for `rec`, or the writer has stopped (tests only).
+    /// Fails the test after 10 s, or at once for a record larger than the cap.
     #[cfg(test)]
     fn wait_for_room(&self, rec: &Record) {
-        while self.backlog.load(Ordering::Acquire) + backlog_bytes(rec) > QUEUE_BYTES {
+        assert!(backlog_bytes(rec) <= QUEUE_BYTES, "a record larger than the cap never fits");
+        let started = std::time::Instant::now();
+        while !self.writer_gone() && self.backlog() + backlog_bytes(rec) > QUEUE_BYTES {
+            assert!(started.elapsed() < Duration::from_secs(10), "the writer's backlog never drained");
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -291,6 +336,9 @@ fn backlog_bytes(rec: &Record) -> usize {
 pub(crate) enum WriterMsg {
     Record(Record),
     Compact(HashSet<(u32, Key)>, Option<Arc<CopyGate>>),
+    /// Test hook: the writer stops as it does after a failed write.
+    #[cfg(test)]
+    Stop,
 }
 
 /// Test hook: a compacted copy waits at its start, once its temporary file exists, until `open` is set or
@@ -530,7 +578,7 @@ fn open_with(path: &Path, key: CodeKey, backend: Backend, block_timing: bool, ca
         return cache;
     }
     let (tx, rx) = channel::<WriterMsg>();
-    let backlog = Arc::new(AtomicUsize::new(0));
+    let backlog = Arc::new(Backlog::default());
     let held = Arc::clone(&backlog);
     let new_path = with_suffix(path, ".new");
     let tmp_path = with_suffix(path, ".new.tmp");
@@ -539,7 +587,8 @@ fn open_with(path: &Path, key: CodeKey, backend: Backend, block_timing: bool, ca
         let mut file = file;
         background_qos();
         let target = Compaction { new_path: &new_path, tmp_path: &tmp_path, key, mac, stop: &stop_compaction };
-        write_loop(&mut file, &rx, &held, size, cap, &at_cap, &target);
+        write_loop(&mut file, &rx, &held.bytes, size, cap, &at_cap, &target);
+        held.close(&rx);
     });
     if let Ok(handle) = spawned {
         cache.writer = Some(Writer { tx: Some(Sink { tx, backlog }), handle: Some(handle), _lock: lock });
@@ -722,6 +771,8 @@ fn write_loop(
                     return;
                 }
             }
+            #[cfg(test)]
+            WriterMsg::Stop => return,
             WriterMsg::Record(first) => {
                 batch.clear();
                 let mut next = Some(first);
@@ -1307,11 +1358,54 @@ mod tests {
         big.code.bytes = vec![0; QUEUE_BYTES];
         assert_eq!(sink.save(big), Err(SaveError::Full));
         gate.open.store(true, Ordering::Release);
+        // Once the writer has drained, every byte it held is given back.
+        let started = Instant::now();
+        while sink.backlog() > 0 {
+            assert!(started.elapsed() < Duration::from_secs(10), "the backlog never drained: {}", sink.backlog());
+            thread::sleep(Duration::from_millis(1));
+        }
         drop(sink);
         cache.close_after_queue();
         let written: u64 = (0..n).map(|i| entry_len(i) as u64).sum();
         let len = fs::metadata(dir.file()).expect("file").len();
         assert_eq!(len, HEADER_LEN as u64 + written, "every record under the cap is written");
+    }
+
+    /// When the writer stops (as after a failed write), it gives back the bytes of the records still
+    /// queued behind it, and every later save is refused as `Closed`, never as `Full`.
+    #[test]
+    fn a_stopped_writer_gives_back_its_backlog() {
+        let dir = TempDir::new("stopped");
+        let cache = CodeCache::open(&dir.file(), CodeKey(7), Backend::Cranelift, true, TEST_MAC);
+        let gate = Arc::new(CopyGate::default());
+        cache.compact_gated(HashSet::new(), Arc::clone(&gate));
+        let started = Instant::now();
+        while !gate.entered.load(Ordering::Acquire) {
+            assert!(started.elapsed() < Duration::from_secs(10), "the writer never started the copy");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let sink = cache.sink().expect("writable");
+        sink.tx.send(WriterMsg::Stop).expect("writer alive");
+        for i in 0..5 {
+            assert_eq!(sink.save(record(i)), Ok(()), "record {i}");
+        }
+        assert!(sink.backlog() > 0);
+        gate.open.store(true, Ordering::Release);
+        let started = Instant::now();
+        while !sink.writer_gone() {
+            assert!(started.elapsed() < Duration::from_secs(10), "the writer never stopped");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The records queued behind the stop are never written: their bytes come back.
+        let started = Instant::now();
+        while sink.backlog() > 0 {
+            assert!(started.elapsed() < Duration::from_secs(10), "the stopped writer kept {} bytes", sink.backlog());
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(sink.save(record(5)), Err(SaveError::Closed));
+        assert_eq!(sink.backlog(), 0, "a refused save counts nothing");
+        drop(sink);
+        drop(cache);
     }
 
     #[test]
