@@ -2012,7 +2012,9 @@ pub(crate) mod tests {
         let field = typed::field_rect(&s.ctx).expect("the field is drawn");
         assert!((field.center().x - at.x).abs() < 1.0, "the field centres on WAVE nn: {field:?} against {at:?}");
         let hit = s.ctx.read_response(caption).expect("the caption is laid out").rect;
-        assert!(hit.width() < 60.0, "the caption's hit target is the WAVE nn text, not the hint after it: {hit:?}");
+        let painter = egui::Painter::new(s.ctx.clone(), egui::LayerId::background(), Rect::EVERYTHING);
+        let text_w = zerosize_ui::tracked_width(&painter, zerosize_ui::Type::CAPTION, "WAVE 117");
+        assert!(hit.width() <= text_w + 8.0, "the caption's hit target is the WAVE nn text, not the hint after it: {hit:?}");
     }
 
     /// FILTER's CUTOFF and RESO numbers type in by double-click; Alt-click returns the cutoff to the loaded value.

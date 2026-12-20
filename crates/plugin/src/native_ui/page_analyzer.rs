@@ -444,7 +444,10 @@ fn spectrum_frame(painter: &Painter, area: Rect) {
     );
     grid(painter, area);
     for db in DB_LABELS {
-        draw_label(painter, Pos2::new(area.left() + 8.0, spec_y(area, db)), Align2::LEFT_CENTER, &format!("{db:.0}"), LABEL, theme::INK_MUTED);
+        // The top label hangs under its line, so it stays inside the box.
+        let anchor = if db >= DB_TOP { Align2::LEFT_TOP } else { Align2::LEFT_CENTER };
+        let y = spec_y(area, db) + if db >= DB_TOP { 6.0 } else { 0.0 };
+        draw_label(painter, Pos2::new(area.left() + 8.0, y), anchor, &format!("{db:.0}"), LABEL, theme::INK_MUTED);
     }
     let y = area.bottom() + 14.0;
     let last = FREQ_LABELS.len() - 1;
