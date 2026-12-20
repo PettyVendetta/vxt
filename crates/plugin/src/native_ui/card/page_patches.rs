@@ -53,7 +53,7 @@ pub fn patches_page(ui: &mut egui::Ui, id_salt: &str, content: Rect, st: &CardUi
 
 #[cfg(test)]
 mod tests {
-    use nih_plug_egui::egui::{self, Pos2, Rect, Vec2};
+    use nih_plug_egui::egui::{self, Pos2, Rect};
     use vxt_engine::card_sysex::Model;
 
     use super::*;

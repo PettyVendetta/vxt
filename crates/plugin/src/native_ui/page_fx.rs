@@ -250,7 +250,7 @@ fn draw_column(ui: &mut egui::Ui, x: f32, w: f32, top: f32, fx: Fx, state: &mut 
         let hit = Rect::from_center_size(Pos2::new(cx, name_y), Vec2::new(20.0, 28.0));
         let resp = ui.interact(hit, ui.id().with(("fx_type", tag, id)), Sense::click());
         let col_c = if resp.hovered() { theme::INK } else { theme::INK_SEC };
-        kit::draw_chevron(ui.painter(), hit.center(), 5.0, dir, col_c);
+        kit::draw_chevron(ui.painter(), hit.center(), dir, col_c);
         if resp.clicked() {
             apply(state, actions, fx, Field::Type, next as i32);
         }

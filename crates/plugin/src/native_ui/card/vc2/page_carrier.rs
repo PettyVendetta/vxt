@@ -15,7 +15,7 @@ use crate::native_ui::NativeAction;
 pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>) {
     let top = rect.top();
     let selected = st.vc2.carrier;
-    if let Some(i) = kit::segment(ui, "vc2_carrier_sel", Pos2::new(rect.left(), top + 8.0), &["OSC 1", "OSC 2", "GROWL"], selected, 9.0) {
+    if let Some(i) = kit::segment(ui, "vc2_carrier_sel", Pos2::new(rect.left(), top + 8.0), &["OSC 1", "OSC 2", "GROWL"], selected, zerosize_ui::Type::SEGMENT) {
         st.vc2.carrier = i;
     }
     match selected {
@@ -37,7 +37,7 @@ fn oscillator(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mut
 
     let sub_x = left + 340.0;
     let _ = kit::spaced_label(&painter, Pos2::new(sub_x, top + 44.0), Align2::LEFT_CENTER, "SUB", 7.5, 1.2, theme::INK_SEC);
-    card::words(ui, &format!("{id}_sub"), Pos2::new(sub_x, top + 84.0), 11.0, st, actions, &osc.sub);
+    card::words(ui, &format!("{id}_sub"), Pos2::new(sub_x, top + 84.0), zerosize_ui::Type::SEGMENT, st, actions, &osc.sub);
 
     if let Some(sw) = osc.switch {
         let r = Rect::from_min_size(Pos2::new(rect.right() - 72.0, top + 40.0), Vec2::new(72.0, 16.0));
@@ -89,8 +89,8 @@ fn quiet_row(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mut 
     let y = top + 284.0;
     let sw = Rect::from_min_size(Pos2::new(left, y - 8.0), Vec2::new(64.0, 16.0));
     card::switch(ui, "porta_sw", sw, "PORTA", st, actions, &params::PORTA_SW);
-    let mode_w = card::words(ui, "porta_mode", Pos2::new(left + 84.0, y), 9.0, st, actions, &params::PORTA_MODE);
-    card::words(ui, "porta_type", Pos2::new(left + 84.0 + mode_w + 20.0, y), 9.0, st, actions, &params::PORTA_TYPE);
+    let mode_w = card::words(ui, "porta_mode", Pos2::new(left + 84.0, y), zerosize_ui::Type::SEGMENT, st, actions, &params::PORTA_MODE);
+    card::words(ui, "porta_type", Pos2::new(left + 84.0 + mode_w + 20.0, y), zerosize_ui::Type::SEGMENT, st, actions, &params::PORTA_TYPE);
     let items = [
         ("PORTA TIME", params::PORTA_TIME),
         ("BENDER", params::BENDER_RANGE),

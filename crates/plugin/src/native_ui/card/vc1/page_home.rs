@@ -67,7 +67,7 @@ fn hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Ve
         let rect = Rect::from_center_size(Pos2::new(cx, mid), Vec2::splat(26.0));
         let resp = ui.interact(rect, ui.id().with(("vc1_program", dir)), Sense::click());
         let color = if resp.hovered() { theme::INK } else { theme::INK_SEC };
-        kit::draw_chevron(&painter, rect.center(), 12.0, dir, color);
+        kit::draw_chevron(&painter, rect.center(), dir, color);
         if resp.clicked() {
             let next = (st.vc1.program + step) % 64;
             if st.program_change(actions, None, next) {

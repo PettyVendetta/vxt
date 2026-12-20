@@ -94,7 +94,7 @@ fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mu
     }
     x = algo_item.end + STATUS_GAP;
 
-    x += super::words(ui, "vc2_status_mono_poly", Pos2::new(x, cy), 9.0, st, actions, &params::MONO_POLY) + STATUS_GAP;
+    x += super::words(ui, "vc2_status_mono_poly", Pos2::new(x, cy), zerosize_ui::Type::SEGMENT, st, actions, &params::MONO_POLY) + STATUS_GAP;
 
     let bpm = params::tempo_x10(st);
     let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "BPM", 7.5, 1.0, theme::INK_SEC);
@@ -349,7 +349,7 @@ mod tests {
     fn the_nav_lists_the_pages_then_setup_and_fits_the_screen() {
         let labels = crate::native_ui::nav_labels(&PAGES);
         assert_eq!(labels, ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX", "ANALYZER", "SETUP"]);
-        assert!(crate::native_ui::kit::nav_labels_fit(&labels, crate::native_ui::CANVAS.x, crate::native_ui::BODY_MARGIN));
+        assert!(crate::native_ui::kit::nav_labels_fit(&labels, crate::native_ui::CANVAS.x));
     }
 
     /// One frame of the status line on `s`: the actions it sent, and the id of the frame's root `Ui`.

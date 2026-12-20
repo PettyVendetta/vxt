@@ -444,6 +444,7 @@ impl NativeUiState {
 }
 
 /// The HD editor's canvas in points: the UI kit's 1280 × 960.
+#[cfg(test)]
 pub(crate) const CANVAS: Vec2 = Vec2::new(zerosize_ui::metrics::CANVAS_W, zerosize_ui::metrics::CANVAS_H);
 /// Height of the status line at the top of the editor: the UI kit's header.
 const STATUS_H: f32 = zerosize_ui::metrics::HEADER_H;
@@ -506,7 +507,7 @@ pub(crate) fn nav_line_with_setup(
 ) -> Option<usize> {
     let labels = nav_labels(pages);
     let active = if setup { SETUP_ITEM } else { page };
-    let item = kit::nav_line(ui, id, rect, &labels, active, BODY_MARGIN)?;
+    let item = kit::nav_line(ui, id, rect, &labels, active)?;
     let (page, action) = nav_click(item, setup);
     actions.extend(action);
     page
@@ -620,19 +621,19 @@ fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, ac
     let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "STRUCT", 7.5, 1.0, theme::INK_SEC);
     let seg_x = x + cap + 6.0;
     let structure = usize::from(state.local.zones[zi].structure);
-    if let Some(ns) = kit::segment(ui, "status_struct", Pos2::new(seg_x, cy), &["1", "2", "3"], structure, 9.0) {
+    if let Some(ns) = kit::segment(ui, "status_struct", Pos2::new(seg_x, cy), &["1", "2", "3"], structure, zerosize_ui::Type::SEGMENT) {
         let bytes = page_osc::structure_write(state, ns as u8);
         state.emit(actions, bytes);
     }
-    x = seg_x + kit::segment_width(&painter, &["1", "2", "3"], 9.0) + STATUS_GAP;
+    x = seg_x + kit::segment_width(&painter, &["1", "2", "3"], zerosize_ui::Type::SEGMENT) + STATUS_GAP;
 
     // Mono / poly
     let mp_opts = ["MONO", "POLY"];
-    if let Some(mp) = kit::segment(ui, "status_mp", Pos2::new(x, cy), &mp_opts, usize::from(state.local.mono_poly), 9.0) {
+    if let Some(mp) = kit::segment(ui, "status_mp", Pos2::new(x, cy), &mp_opts, usize::from(state.local.mono_poly), zerosize_ui::Type::SEGMENT) {
         let bytes = page_osc::mono_poly_write(state, mp as u8);
         state.emit(actions, bytes);
     }
-    x += kit::segment_width(&painter, &mp_opts, 9.0) + STATUS_GAP;
+    x += kit::segment_width(&painter, &mp_opts, zerosize_ui::Type::SEGMENT) + STATUS_GAP;
 
     // Tempo: drag or scroll over `BPM 120.0`
     let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "BPM", 7.5, 1.0, theme::INK_SEC);
@@ -882,7 +883,7 @@ fn level_rings(ui: &mut egui::Ui, right: f32, cy: f32, levels: &[Level; 2], acti
 /// clicked and the x where it ends.
 fn status_switch(ui: &mut egui::Ui, id: &str, x: f32, cy: f32, label: &str, on: bool) -> (bool, f32) {
     const SIZE: f32 = 9.0;
-    let w = kit::segment_width(ui.painter(), &[label], SIZE);
+    let w = kit::segment_width(ui.painter(), &[label], zerosize_ui::Type::SEGMENT);
     let hit = Rect::from_min_max(Pos2::new(x - 4.0, cy - SIZE), Pos2::new(x + w + 4.0, cy + SIZE));
     let resp = ui.interact(hit, ui.id().with(id), Sense::click());
     let color = if on {
@@ -958,8 +959,8 @@ pub(crate) fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, capt
     let double_clicked = value_resp.double_clicked() && !alt_clicked;
     let open = typed::is_open(ui.ctx(), status_typing_key(ui, id));
 
-    kit::draw_chevron(&painter, dec_r.center(), 3.5, -1, if dec.hovered() { theme::INK } else { theme::INK_SEC });
-    kit::draw_chevron(&painter, inc_r.center(), 3.5, 1, if inc.hovered() { theme::INK } else { theme::INK_SEC });
+    kit::draw_chevron(&painter, dec_r.center(), -1, if dec.hovered() { theme::INK } else { theme::INK_SEC });
+    kit::draw_chevron(&painter, inc_r.center(), 1, if inc.hovered() { theme::INK } else { theme::INK_SEC });
     if !open {
         painter.text(
             Pos2::new(val_x, cy),
@@ -1430,10 +1431,11 @@ pub(crate) mod tests {
         (rgba, w, h)
     }
 
-    /// Render one 640 × 480 screen drawn by `paint` at 2x, as 1280 × 960 RGBA (two passes, so fonts
-    /// and layouts settle). The card editors' previews use it too.
+    /// Render the 1280 × 960 canvas drawn by `paint` at 1x, as 1280 × 960 RGBA (two passes, so fonts
+    /// and layouts settle): the pixels of the default 800 × 600 window on a 2x display, near enough.
+    /// The card editors' previews use it too.
     pub(crate) fn render_screen(ctx: &egui::Context, atlas: &mut Atlas, paint: &mut dyn FnMut(&mut egui::Ui, Rect)) -> Vec<u8> {
-        render_view(ctx, atlas, crate::native_ui::CANVAS, 2.0, paint).0
+        render_view(ctx, atlas, crate::native_ui::CANVAS, 1.0, paint).0
     }
 
     /// Render 2× Retina PNG previews of every page into `$NATIVE_UI_OUT` for visual inspection.
@@ -1698,7 +1700,7 @@ pub(crate) mod tests {
     fn the_v_synth_nav_lists_its_pages_then_setup_and_fits_the_screen() {
         let labels = nav_labels(&Page::ALL.map(Page::label));
         assert_eq!(labels, ["HOME", "PATCHES", "OSC", "FILTER", "AMP", "FX", "MATRIX", "ANALYZER", "SETUP"]);
-        assert!(kit::nav_labels_fit(&labels, crate::native_ui::CANVAS.x, BODY_MARGIN));
+        assert!(kit::nav_labels_fit(&labels, crate::native_ui::CANVAS.x));
     }
 
     /// A click on the navigation line's ANALYZER item shows the analyzer page. The spot is found by

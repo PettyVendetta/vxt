@@ -1126,7 +1126,11 @@ fn outline_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
 /// A segment selector in the control column. Returns the index of an option newly picked.
 fn segment_row(ui: &mut egui::Ui, id_salt: &str, labels: &[String], selected: usize) -> Option<usize> {
     let options: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let size = if kit::segment_width(ui.painter(), &options, 10.0) <= CONTROL_WIDTH { 10.0 } else { 9.0 };
+    let size = if kit::segment_width(ui.painter(), &options, zerosize_ui::Type::SEGMENT) <= CONTROL_WIDTH {
+        zerosize_ui::Type::SEGMENT
+    } else {
+        zerosize_ui::Type::SUBLABEL
+    };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(CONTROL_WIDTH, 20.0), Sense::hover());
     kit::segment(ui, id_salt, rect.left_center(), &options, selected, size)
 }
@@ -1486,7 +1490,7 @@ fn adc_section(ui: &mut egui::Ui, state: &mut State) {
         color,
     );
     let dir = i8::from(!open);
-    kit::draw_chevron(&painter, Pos2::new(rect.right() - 8.0, rect.center().y), 6.0, dir, color);
+    kit::draw_chevron(&painter, Pos2::new(rect.right() - 8.0, rect.center().y), dir, color);
     if !open {
         return;
     }

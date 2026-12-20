@@ -22,7 +22,7 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
     // Key mode: a segment of nine words.
     let key = p::K_KEY_MODE.at(PATCH_BASE);
     caption(ui, Pos2::new(left, top + 8.0), "KEY MODE");
-    let _ = words(ui, "vc1_patch_key", Pos2::new(left + 84.0, top + 8.0), 8.0, st, actions, &key);
+    let _ = words(ui, "vc1_patch_key", Pos2::new(left + 84.0, top + 8.0), zerosize_ui::Type::SEGMENT, st, actions, &key);
 
     split_keyboard(ui, content, st, actions);
 
@@ -51,14 +51,14 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
     // Portamento and hold: a switch with its mode, and the hold mode.
     let porta_sw = p::K_PORTA_SW.at(PATCH_BASE);
     switch(ui, "vc1_porta_sw", Rect::from_min_size(Pos2::new(left, top + 276.0), Vec2::new(72.0, 20.0)), "PORTA", st, actions, &porta_sw);
-    let _ = words(ui, "vc1_porta_mode", Pos2::new(left + 88.0, top + 286.0), 8.0, st, actions, &p::K_PORTA_MODE.at(PATCH_BASE));
+    let _ = words(ui, "vc1_porta_mode", Pos2::new(left + 88.0, top + 286.0), zerosize_ui::Type::SEGMENT, st, actions, &p::K_PORTA_MODE.at(PATCH_BASE));
     caption(ui, Pos2::new(left + 300.0, top + 286.0), "HOLD");
-    let _ = words(ui, "vc1_hold_mode", Pos2::new(left + 348.0, top + 286.0), 8.0, st, actions, &p::K_HOLD_MODE.at(PATCH_BASE));
+    let _ = words(ui, "vc1_hold_mode", Pos2::new(left + 348.0, top + 286.0), zerosize_ui::Type::SEGMENT, st, actions, &p::K_HOLD_MODE.at(PATCH_BASE));
 
     // Chase: a switch with its mode.
     let chase_sw = p::K_CHASE_SW.at(PATCH_BASE);
     switch(ui, "vc1_chase_sw", Rect::from_min_size(Pos2::new(left, top + 318.0), Vec2::new(72.0, 20.0)), "CHASE", st, actions, &chase_sw);
-    let _ = words(ui, "vc1_chase_mode", Pos2::new(left + 88.0, top + 328.0), 8.0, st, actions, &p::K_CHASE_MODE.at(PATCH_BASE));
+    let _ = words(ui, "vc1_chase_mode", Pos2::new(left + 88.0, top + 328.0), zerosize_ui::Type::SEGMENT, st, actions, &p::K_CHASE_MODE.at(PATCH_BASE));
 }
 
 /// Whether a pitch class is a black key.

@@ -100,8 +100,8 @@ fn type_stepper(ui: &mut egui::Ui, id: &str, pos: Pos2, st: &mut CardUiState, ac
     let num_resp = ui.interact(num_hit, ui.id().with(("vc2_fx_num", id)), egui::Sense::click());
 
     let col = |hot: bool| if hot { theme::INK } else { theme::INK_SEC };
-    kit::draw_chevron(&painter, dec.center(), 9.0, -1, col(dec_resp.hovered()));
-    kit::draw_chevron(&painter, inc.center(), 9.0, 1, col(inc_resp.hovered()));
+    kit::draw_chevron(&painter, dec.center(), -1, col(dec_resp.hovered()));
+    kit::draw_chevron(&painter, inc.center(), 1, col(inc_resp.hovered()));
     // The type number types in by double-click as shown; Alt-click returns it to the card's reference.
     let read = |t: &str| typed::read(t, i32::from(p.min), i32::from(p.max), &|raw: i32| p.show.text(raw));
     let entry = typed::name_entry(ui, &num_resp, at, &text, &read, false);

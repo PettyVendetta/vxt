@@ -60,7 +60,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
         })
         .collect();
     let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    if let Some(i) = kit::segment(ui, "patch_page", Pos2::new(left, top + 68.0), &label_refs, page, 9.0) {
+    if let Some(i) = kit::segment(ui, "patch_page", Pos2::new(left, top + 68.0), &label_refs, page, zerosize_ui::Type::SEGMENT) {
         page = i;
     }
     ui.data_mut(|d| d.insert_temp(page_id, (page, state.local.patch_num)));

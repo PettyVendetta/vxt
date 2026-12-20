@@ -83,17 +83,17 @@ fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mu
 
     let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "TONE", 7.5, 1.0, theme::INK_SEC);
     let opts = ["U", "L"];
-    if let Some(i) = kit::segment(ui, "vc1_tone", Pos2::new(x + cap + 8.0, cy), &opts, st.vc1.tone, 9.0) {
+    if let Some(i) = kit::segment(ui, "vc1_tone", Pos2::new(x + cap + 8.0, cy), &opts, st.vc1.tone, zerosize_ui::Type::SEGMENT) {
         st.vc1.tone = i;
     }
-    x = x + cap + 8.0 + kit::segment_width(&painter, &opts, 9.0) + super::STATUS_GAP * 2.0;
+    x = x + cap + 8.0 + kit::segment_width(&painter, &opts, zerosize_ui::Type::SEGMENT) + super::STATUS_GAP * 2.0;
 
     let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "PARTIAL", 7.5, 1.0, theme::INK_SEC);
     let opts = ["1", "2"];
-    if let Some(i) = kit::segment(ui, "vc1_partial", Pos2::new(x + cap + 8.0, cy), &opts, st.vc1.partial, 9.0) {
+    if let Some(i) = kit::segment(ui, "vc1_partial", Pos2::new(x + cap + 8.0, cy), &opts, st.vc1.partial, zerosize_ui::Type::SEGMENT) {
         st.vc1.partial = i;
     }
-    x = x + cap + 8.0 + kit::segment_width(&painter, &opts, 9.0) + super::STATUS_GAP * 2.0;
+    x = x + cap + 8.0 + kit::segment_width(&painter, &opts, zerosize_ui::Type::SEGMENT) + super::STATUS_GAP * 2.0;
 
     let key = usize::from(st.value(&params::K_KEY_MODE.at(params::PATCH_BASE)));
     let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "KEY", 7.5, 1.0, theme::INK_SEC);
@@ -268,6 +268,6 @@ mod tests {
     fn the_nav_lists_the_pages_then_setup_and_fits_the_screen() {
         let labels = crate::native_ui::nav_labels(&PAGES);
         assert_eq!(labels, ["HOME", "PATCHES", "TONE", "WG", "TVF", "TVA", "COMMON", "ANALYZER", "SETUP"]);
-        assert!(crate::native_ui::kit::nav_labels_fit(&labels, crate::native_ui::CANVAS.x, crate::native_ui::BODY_MARGIN));
+        assert!(crate::native_ui::kit::nav_labels_fit(&labels, crate::native_ui::CANVAS.x));
     }
 }

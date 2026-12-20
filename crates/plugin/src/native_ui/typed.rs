@@ -45,7 +45,7 @@ pub(crate) fn entry(
 /// egui's double-click window) and builds the pointer and key events the tests send.
 #[cfg(test)]
 pub(crate) mod harness {
-    use nih_plug_egui::egui::{self, CentralPanel, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+    use nih_plug_egui::egui::{self, CentralPanel, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
 
     pub(crate) struct Screen {
         pub(crate) ctx: egui::Context,

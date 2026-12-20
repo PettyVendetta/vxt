@@ -536,7 +536,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
     let (row, _) = super::selector_row(rect);
     let order = [OscSel::One, OscSel::Two, OscSel::Mod];
     let idx = order.iter().position(|&o| o == state.osc_sel).unwrap_or(0);
-    if let Some(i) = kit::segment(ui, "osc_sel", Pos2::new(row.left(), row.center().y), &["1", "2", "MOD"], idx, 9.0) {
+    if let Some(i) = kit::segment(ui, "osc_sel", Pos2::new(row.left(), row.center().y), &["1", "2", "MOD"], idx, zerosize_ui::Type::SEGMENT) {
         state.osc_sel = order[i];
     }
     match state.osc_sel {
@@ -556,7 +556,7 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
     // Row 0: source type (segment), then the on/off toggle and the PCM VariPhrase flags at the right
     let row_c = top + 12.0;
     let type_idx = usize::from(o.osc_type).min(2);
-    if let Some(t) = kit::segment(ui, if osc2 { "osc2_type" } else { "osc1_type" }, Pos2::new(left + 84.0, row_c), &["ANALOG", "PCM", "EXT IN"], type_idx, 9.0) {
+    if let Some(t) = kit::segment(ui, if osc2 { "osc2_type" } else { "osc1_type" }, Pos2::new(left + 84.0, row_c), &["ANALOG", "PCM", "EXT IN"], type_idx, zerosize_ui::Type::SEGMENT) {
         let bytes = type_write(state, osc2, t as u8);
         state.emit(actions, bytes);
     }
@@ -824,12 +824,12 @@ fn draw_mod(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, actions: &
     // Mode choice (the five modes of the old pill selector) and the structure choice
     let labels: Vec<String> = MOD_TYPES.iter().map(|m| m.to_uppercase()).collect();
     let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    if let Some(i) = kit::segment(ui, "mod_mode", Pos2::new(left, top + 104.0), &label_refs, mode_idx, 8.5) {
+    if let Some(i) = kit::segment(ui, "mod_mode", Pos2::new(left, top + 104.0), &label_refs, mode_idx, zerosize_ui::Type::SEGMENT) {
         let bytes = mod_type_write(state, i as u8);
         state.emit(actions, bytes);
     }
     let _ = kit::spaced_label(ui.painter(), Pos2::new(left, top + 128.0), Align2::LEFT_CENTER, "STRUCTURE", 7.5, 1.2, theme::INK_SEC);
-    if let Some(i) = kit::segment(ui, "mod_struct", Pos2::new(left + 92.0, top + 128.0), &["1 SERIES", "2 DUAL", "3 PARALLEL"], usize::from(zs.structure).min(2), 8.5) {
+    if let Some(i) = kit::segment(ui, "mod_struct", Pos2::new(left + 92.0, top + 128.0), &["1 SERIES", "2 DUAL", "3 PARALLEL"], usize::from(zs.structure).min(2), zerosize_ui::Type::SEGMENT) {
         let bytes = structure_write(state, i as u8);
         state.emit(actions, bytes);
     }
@@ -845,7 +845,7 @@ fn draw_mod(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, actions: &
     let divider_y = top + 246.0;
     ui.painter().line_segment([Pos2::new(left, divider_y), Pos2::new(right, divider_y)], Stroke::new(1.0_f32, theme::HAIRLINE));
     let _ = kit::spaced_label(ui.painter(), Pos2::new(left, top + 258.0), Align2::LEFT_CENTER, "PATCH COMMON", 7.5, 1.2, theme::INK_SEC);
-    if let Some(i) = kit::segment(ui, "mod_poly", Pos2::new(left, top + 284.0), &["MONO", "POLY"], usize::from(state.local.mono_poly).min(1), 9.0) {
+    if let Some(i) = kit::segment(ui, "mod_poly", Pos2::new(left, top + 284.0), &["MONO", "POLY"], usize::from(state.local.mono_poly).min(1), zerosize_ui::Type::SEGMENT) {
         let bytes = mono_poly_write(state, i as u8);
         state.emit(actions, bytes);
     }

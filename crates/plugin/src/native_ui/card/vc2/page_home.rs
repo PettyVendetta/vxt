@@ -92,7 +92,7 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
         let hit = Rect::from_center_size(c, Vec2::new(24.0, 40.0));
         let resp = ui.interact(hit, ui.id().with(id), Sense::click());
         let col = if resp.hovered() { theme::INK } else { theme::INK_SEC };
-        kit::draw_chevron(&painter, c, 12.0, dir, col);
+        kit::draw_chevron(&painter, c, dir, col);
         if resp.clicked() {
             step_program(st, actions, delta);
         }

@@ -20,7 +20,7 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
     let common = p::common_base(st.vc1.tone);
     let top = content.top();
 
-    if let Some(i) = kit::segment(ui, "vc1_tone_sub", Pos2::new(content.left(), top + 8.0), &SUBS, st.vc1.tone_sub, 9.0) {
+    if let Some(i) = kit::segment(ui, "vc1_tone_sub", Pos2::new(content.left(), top + 8.0), &SUBS, st.vc1.tone_sub, zerosize_ui::Type::SEGMENT) {
         st.vc1.tone_sub = i;
     }
     structure_picker(ui, content, st, actions, common);
@@ -116,9 +116,9 @@ fn lfo(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Vec
         let top = content.top() + 84.0 + 64.0 * i as f32;
         let cy = top + 22.0;
         let _ = kit::spaced_label(&painter, Pos2::new(content.left(), cy), Align2::LEFT_CENTER, &format!("LFO {}", i + 1), 7.5, 1.2, theme::INK_SEC);
-        let wave = words(ui, &format!("vc1_lfo_wave{i}"), Pos2::new(content.left() + 56.0, cy), 8.0, st, actions, &p::C_LFO_WAVE[i].at(common));
+        let wave = words(ui, &format!("vc1_lfo_wave{i}"), Pos2::new(content.left() + 56.0, cy), zerosize_ui::Type::SEGMENT, st, actions, &p::C_LFO_WAVE[i].at(common));
         let sync_x = content.left() + 56.0 + wave + 20.0;
-        let _ = words(ui, &format!("vc1_lfo_sync{i}"), Pos2::new(sync_x, cy), 8.0, st, actions, &p::C_LFO_SYNC[i].at(common));
+        let _ = words(ui, &format!("vc1_lfo_sync{i}"), Pos2::new(sync_x, cy), zerosize_ui::Type::SEGMENT, st, actions, &p::C_LFO_SYNC[i].at(common));
         let rate = Rect::from_min_size(Pos2::new(content.left() + 400.0, top), Vec2::new(72.0, ROW_RING.slot_height()));
         ring(ui, &format!("vc1_lfo_rate{i}"), rate, ROW_RING, "RATE", st, actions, &p::C_LFO_RATE[i].at(common));
         let delay = Rect::from_min_size(Pos2::new(content.left() + 480.0, top), Vec2::new(72.0, ROW_RING.slot_height()));

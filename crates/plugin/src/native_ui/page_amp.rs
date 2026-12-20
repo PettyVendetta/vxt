@@ -352,7 +352,7 @@ pub(super) fn lfo_wave_row(
     ui: &mut egui::Ui,
     id: &str,
     origin: Pos2,
-    size: f32,
+    size: zerosize_ui::Type,
     state: &mut NativeUiState,
     actions: &mut Vec<NativeAction>,
     src: LfoSrc,
@@ -450,7 +450,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let sep_y = top + 348.0;
     ui.painter().line_segment([Pos2::new(left, sep_y), Pos2::new(right, sep_y)], egui::Stroke::new(1.0_f32, theme::HAIRLINE));
     let _ = kit::spaced_label(ui.painter(), Pos2::new(left, top + 360.0), Align2::LEFT_CENTER, "TVA LFO", 7.5, 1.2, theme::INK_SEC);
-    lfo_wave_row(ui, "amp_lfo_wave", Pos2::new(left, top + 378.0), 8.0, state, actions, LfoSrc::Tva);
+    lfo_wave_row(ui, "amp_lfo_wave", Pos2::new(left, top + 378.0), zerosize_ui::Type::SEGMENT, state, actions, LfoSrc::Tva);
 
     let lfo = lfo_snapshot(state, LfoSrc::Tva);
     let rate_at = Pos2::new(left + 300.0, top + 360.0);

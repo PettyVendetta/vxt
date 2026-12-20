@@ -365,7 +365,7 @@ pub fn ring_row(ui: &mut egui::Ui, id: &str, row: Rect, size: RingSize, st: &mut
 
 /// A segment selector bound to `p`, whose `Show` must be `Words` (the words are the options, raw
 /// `p.min` being the first). `origin` is the left end of the baseline centre. Returns the width.
-pub fn words(ui: &mut egui::Ui, id: &str, origin: Pos2, size: f32, st: &mut CardUiState, actions: &mut Vec<NativeAction>, p: &Param) -> f32 {
+pub fn words(ui: &mut egui::Ui, id: &str, origin: Pos2, size: zerosize_ui::Type, st: &mut CardUiState, actions: &mut Vec<NativeAction>, p: &Param) -> f32 {
     let Show::Words(all) = p.show else { return 0.0 };
     let lo = usize::from(p.min);
     let hi = (usize::from(p.max) + 1).min(all.len());

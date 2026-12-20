@@ -53,7 +53,7 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
     let mut x = content.left();
     for (i, (label, param)) in modes.into_iter().enumerate() {
         caption(ui, Pos2::new(x, cy - 12.0), label);
-        let w = words(ui, &format!("vc1_wg_mode{i}"), Pos2::new(x, cy + 8.0), 9.0, st, actions, &param);
+        let w = words(ui, &format!("vc1_wg_mode{i}"), Pos2::new(x, cy + 8.0), zerosize_ui::Type::SEGMENT, st, actions, &param);
         x += w.max(120.0) + 40.0;
     }
 }
@@ -64,7 +64,7 @@ fn synth_hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &
     let wave_p = p::P_WAVE.at(base);
     let square = st.value(&wave_p) == 0;
     caption(ui, Pos2::new(content.left(), content.top() + 8.0), "WAVE");
-    let _ = words(ui, "vc1_wg_wave", Pos2::new(content.left() + 56.0, content.top() + 8.0), 9.0, st, actions, &wave_p);
+    let _ = words(ui, "vc1_wg_wave", Pos2::new(content.left() + 56.0, content.top() + 8.0), zerosize_ui::Type::SEGMENT, st, actions, &wave_p);
 
     let well = Rect::from_min_max(Pos2::new(content.left(), content.top() + 28.0), Pos2::new(content.right(), content.top() + 116.0));
     let pw = f32::from(st.value(&p::P_PW.at(base))) / 100.0;

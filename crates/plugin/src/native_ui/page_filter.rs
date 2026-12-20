@@ -273,7 +273,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let (row, _body) = super::selector_row(rect);
     let order = [CosmSel::One, CosmSel::Two];
     let idx = usize::from(state.cosm_sel == CosmSel::Two);
-    if let Some(i) = kit::segment(ui, "cosm_sel", Pos2::new(row.left(), row.center().y), &["1", "2"], idx, 9.0) {
+    if let Some(i) = kit::segment(ui, "cosm_sel", Pos2::new(row.left(), row.center().y), &["1", "2"], idx, zerosize_ui::Type::SEGMENT) {
         state.cosm_sel = order[i];
     }
     let cosm2 = state.cosm_sel == CosmSel::Two;
@@ -317,7 +317,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         let hit = Rect::from_center_size(Pos2::new(c_x, name_y), Vec2::new(20.0, 28.0));
         let resp = ui.interact(hit, ui.id().with(id), Sense::click());
         let col = if resp.hovered() { theme::INK } else { theme::INK_SEC };
-        kit::draw_chevron(ui.painter(), hit.center(), 5.0, dir, col);
+        kit::draw_chevron(ui.painter(), hit.center(), dir, col);
         if resp.clicked() {
             let bytes = write_cosm_type(state, cosm2, next as u8);
             state.emit(actions, bytes);
@@ -327,7 +327,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     // Favourite types as a segment under the name
     let fav_names: Vec<&str> = FAVOURITES.iter().map(|f| f.0).collect();
     let selected = FAVOURITES.iter().position(|f| f.1 == cosm.cosm_type).unwrap_or(usize::MAX);
-    if let Some(i) = kit::segment(ui, "filter_fav", Pos2::new(left, top + 96.0), &fav_names, selected, 8.0) {
+    if let Some(i) = kit::segment(ui, "filter_fav", Pos2::new(left, top + 96.0), &fav_names, selected, zerosize_ui::Type::SEGMENT) {
         let bytes = write_cosm_type(state, cosm2, FAVOURITES[i].1);
         state.emit(actions, bytes);
     }
@@ -383,10 +383,10 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         hidden.push(m.cutoff);
         hidden.push(m.reso);
         if m.named_modes {
-            let seg_w = kit::segment_width(ui.painter(), TVF_MODES, 8.0);
+            let seg_w = kit::segment_width(ui.painter(), TVF_MODES, zerosize_ui::Type::SEGMENT);
             let mode_pidx = m.mode.unwrap_or(0);
             let mode = usize::from(cosm.params[mode_pidx].clamp(0, 5) as u8);
-            if let Some(i) = kit::segment(ui, "filter_mode", Pos2::new(right - seg_w, top + 124.0), TVF_MODES, mode, 8.0) {
+            if let Some(i) = kit::segment(ui, "filter_mode", Pos2::new(right - seg_w, top + 124.0), TVF_MODES, mode, zerosize_ui::Type::SEGMENT) {
                 let bytes = write_cosm_param(state, cosm2, mode_pidx, i as i32);
                 state.emit(actions, bytes);
             }
@@ -435,7 +435,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let lfo_x = left + 312.0;
     let lfo_src = LfoSrc::Cosm { cosm2 };
     let _ = kit::spaced_label(ui.painter(), Pos2::new(lfo_x, top + 316.0), Align2::LEFT_CENTER, "COSM LFO", 7.5, 1.2, theme::INK_SEC);
-    page_amp::lfo_wave_row(ui, if cosm2 { "filter_lfo_w2" } else { "filter_lfo_w1" }, Pos2::new(lfo_x, top + 336.0), 8.0, state, actions, lfo_src);
+    page_amp::lfo_wave_row(ui, if cosm2 { "filter_lfo_w2" } else { "filter_lfo_w1" }, Pos2::new(lfo_x, top + 336.0), zerosize_ui::Type::SEGMENT, state, actions, lfo_src);
     let lfo = page_amp::lfo_snapshot(state, lfo_src);
     if let Some(v) = page_amp::readout(
         ui,

@@ -16,7 +16,7 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
     let (left, top) = (rect.left(), rect.top());
 
     let _ = kit::spaced_label(&painter, Pos2::new(left, top + 14.0), Align2::LEFT_CENTER, "KEY MODE", 7.5, 1.2, theme::INK_SEC);
-    card::words(ui, "mod_key", Pos2::new(left + 84.0, top + 14.0), 9.0, st, actions, &params::MOD_KEY_MODE);
+    card::words(ui, "mod_key", Pos2::new(left + 84.0, top + 14.0), zerosize_ui::Type::SEGMENT, st, actions, &params::MOD_KEY_MODE);
 
     // Pitch, time and formant: each a big ring over its control depth.
     let col_w = rect.width() / 3.0;
