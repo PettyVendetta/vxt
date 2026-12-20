@@ -19,17 +19,16 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use nih_plug_egui::egui::{self, Align2, RichText, Sense, Vec2};
+use nih_plug_egui::egui::{self, Align2, Sense, Vec2};
 use vxt_engine::disk::{AudioFile, Backing, DiskInfo, DiskReply, DiskResult, DiskTarget, PatchSource, ProjectFile};
 use vxt_engine::flow::{FlowReply, FlowRequest, FlowResult, ImportedWave, ProjectLoad};
 use vxt_engine::p00::{PatchFile, PatchLoadResult};
 use vxt_engine::pc_card::{DEFAULT_CARD_BYTES, MAX_CARD_BYTES, MIN_CARD_BYTES};
 use vxt_engine::{CardFileReply, CardFileResult, CardMode, CardStatus, Status};
 
-use super::{
-    CONTROL_WIDTH, DOT_ERROR, PickManyFuture, State, open_dialog, outline_button, outline_width, read_p00_body, readout, row,
-    rule, segment_row,
-};
+use super::{DOT_ERROR, LABEL_WIDTH, PickManyFuture, State, divider, open_dialog, prose, read_p00_body, segment};
+use zerosize_ui::metrics::{SPACE_1, SPACE_2, SPACE_3};
+use zerosize_ui::{Button, Label, NumberField, Readout, Type, settings_row};
 use crate::hub::Snapshot;
 use crate::native_ui::{kit, theme};
 use crate::work_copy::{MAX_SAMPLE_FILE, SentFiles, keep_imported, keep_project};
@@ -1098,15 +1097,15 @@ pub(super) fn rows(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     let top = ui.cursor().top();
 
     samples_row(ui, state, busy, vsynth, &card_status);
-    ui.add_space(10.0);
+    ui.add_space(SPACE_3);
     preset_row(ui, state, busy, vsynth);
-    ui.add_space(10.0);
+    ui.add_space(SPACE_3);
     project_row(ui, state, busy, vsynth);
-    rule(ui);
+    divider(ui);
     card_row(ui, state, busy, &card_status);
-    rule(ui);
+    divider(ui);
     memory_row(ui, state, &card_status);
-    rule(ui);
+    divider(ui);
     reset_row(ui, state, busy);
     // The disk info is asked for only while these rows are on screen: the request copies the
     // internal disk and scans the sample memory on the engine's worker.
@@ -1125,25 +1124,30 @@ fn is_busy(state: &State, card: &CardStatus) -> bool {
         || card.busy
 }
 
-/// The buttons of a row, left to right, 20 pt high.
+/// The buttons of a row, left to right.
 fn buttons(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui_with_layout(Vec2::new(CONTROL_WIDTH, 20.0), egui::Layout::left_to_right(egui::Align::Center), add);
+    ui.horizontal(add);
+}
+
+/// An outline button of the tab: enabled or not. Returns `true` when clicked.
+fn button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    ui.add_enabled(enabled, Button::new(label)).clicked()
 }
 
 /// Small text in the control column, wrapped.
 fn small(ui: &mut egui::Ui, text: &str, colour: egui::Color32) {
-    ui.add_space(4.0);
-    ui.label(RichText::new(text).font(theme::font_ui(ui.painter(), 11.0)).color(colour));
+    ui.add_space(SPACE_1);
+    prose(ui, text, colour);
 }
 
 /// One line of text right of a row's buttons, cut to the room left. The hover text, if any (else
 /// the whole text when it was cut), shows on it.
 fn side_text(ui: &mut egui::Ui, text: &str, hover: Option<String>) {
-    let font = theme::font_ui(ui.painter(), 11.0);
+    let font = zerosize_ui::text::resolve_in(ui.ctx(), Type::BODY.font());
     let room = ui.available_width().max(0.0);
     let shown = kit::ellipsize(ui.painter(), &font, text, room);
     let width = kit::text_width(ui.painter(), &font, &shown);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, zerosize_ui::metrics::BUTTON_H), Sense::hover());
     ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, &shown, font, theme::INK_SEC);
     match hover {
         Some(hover) => {
@@ -1171,14 +1175,14 @@ fn status(ui: &mut egui::Ui, state: &State, place: Place) {
 /// CONFIRM waits while another operation runs.
 fn confirm_buttons(ui: &mut egui::Ui, question: &str, busy: bool) -> Option<bool> {
     small(ui, question, theme::INK);
-    ui.add_space(4.0);
+    ui.add_space(SPACE_2);
     let mut answer = None;
     buttons(ui, |ui| {
-        if outline_button(ui, "CONFIRM", !busy) {
+        if button(ui, "CONFIRM", !busy) {
             answer = Some(true);
         }
-        ui.add_space(8.0);
-        if outline_button(ui, "CANCEL", true) {
+        ui.add_space(SPACE_3);
+        if button(ui, "CANCEL", true) {
             answer = Some(false);
         }
     });
@@ -1186,9 +1190,9 @@ fn confirm_buttons(ui: &mut egui::Ui, question: &str, busy: bool) -> Option<bool
 }
 
 fn samples_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool, card: &CardStatus) {
-    row(ui, "SAMPLES", |ui| {
+    settings_row(ui, "SAMPLES", LABEL_WIDTH, |ui| {
         buttons(ui, |ui| {
-            if outline_button(ui, "LOAD SAMPLES\u{2026}", !busy && vsynth) {
+            if button(ui, "LOAD SAMPLES\u{2026}", !busy && vsynth) {
                 state.sounds.open(Dialog::LoadSamples, || {
                     Box::pin(
                         rfd::AsyncFileDialog::new()
@@ -1198,7 +1202,7 @@ fn samples_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool, c
                     )
                 });
             }
-            ui.add_space(10.0);
+            ui.add_space(SPACE_3);
             let current = state.sounds.info.as_ref().and_then(|info| info.current.clone());
             let free = match &current {
                 Some(target) if target.backing == Backing::Card => card.free_bytes,
@@ -1214,8 +1218,8 @@ fn samples_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool, c
             flagged_samples(ui, state);
         }
         if state.sounds.offer_save && state.sounds.running.is_none() {
-            ui.add_space(4.0);
-            if outline_button(ui, "SAVE TO DISK", !busy) {
+            ui.add_space(SPACE_2);
+            if button(ui, "SAVE TO DISK", !busy) {
                 state.sounds.begin();
                 start_flow(state, Job::SaveToDisk, FlowRequest::SaveProject);
             }
@@ -1237,11 +1241,11 @@ fn flagged_samples(ui: &mut egui::Ui, state: &State) {
     if names.is_empty() {
         return;
     }
-    ui.add_space(4.0);
-    let font = theme::font_ui(ui.painter(), 11.0);
+    ui.add_space(SPACE_2);
+    let font = zerosize_ui::text::resolve_in(ui.ctx(), Type::BODY.font());
     for name in names.iter().take(FLAGS_SHOWN) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.x = SPACE_2;
             for (text, colour) in [(name.as_str(), theme::INK), (NOT_SAVED, theme::INK_SEC)] {
                 let width = kit::text_width(ui.painter(), &font, text);
                 let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 16.0), Sense::hover());
@@ -1255,19 +1259,22 @@ fn flagged_samples(ui: &mut egui::Ui, state: &State) {
     }
 }
 
+/// The width of the SAVE and LOAD menus.
+const MENU_WIDTH: f32 = 240.0;
+
 /// A small menu under a button (`open` holds the button's rectangle while it shows), with one
 /// line per item; gives the item clicked. A click outside it or Escape closes it; the button
 /// itself toggles it.
 #[allow(clippy::cast_precision_loss, reason = "a menu of a few items")]
 fn menu<T: Copy>(ctx: &egui::Context, id: &str, open: &mut Option<egui::Rect>, items: &[(&str, T)]) -> Option<T> {
-    const ROW: f32 = 24.0;
+    const ROW: f32 = 36.0;
     let button = (*open)?;
     let mut chosen = None;
     let area = egui::Area::new(egui::Id::new(id))
         .order(egui::Order::Foreground)
         .fixed_pos(button.left_bottom() + Vec2::new(0.0, 3.0))
         .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(176.0, ROW * items.len() as f32 + 4.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(MENU_WIDTH, ROW * items.len() as f32 + 4.0), Sense::hover());
             ui.painter().rect_filled(rect, egui::CornerRadius::same(4), theme::CARD);
             ui.painter().rect_stroke(rect, egui::CornerRadius::same(4), egui::Stroke::new(1.0_f32, theme::HAIRLINE_HI), egui::StrokeKind::Inside);
             let mut top = rect.min.y + 2.0;
@@ -1279,7 +1286,7 @@ fn menu<T: Copy>(ctx: &egui::Context, id: &str, open: &mut Option<egui::Rect>, i
                     ui.painter().rect_filled(item, egui::CornerRadius::same(3), theme::CARD_HEADER);
                 }
                 let colour = if response.hovered() { theme::INK } else { theme::INK_SEC };
-                let _ = kit::spaced_label(ui.painter(), item.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, label, 9.0, 1.0, colour);
+                zerosize_ui::paint_tracked(ui.painter(), item.left_center() + Vec2::new(SPACE_3, 0.0), Align2::LEFT_CENTER, label, Type::BUTTON, colour);
                 if response.clicked() {
                     chosen = Some(*choice);
                 }
@@ -1309,15 +1316,11 @@ enum LoadChoice {
 fn preset_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
     let current = state.native_ui.has_state.then_some(state.native_ui.local.patch_num);
     let patch_name = state.native_ui.has_state.then(|| state.native_ui.local.patch_name.clone());
-    row(ui, "PRESET", |ui| {
+    settings_row(ui, "PRESET", LABEL_WIDTH, |ui| {
         buttons(ui, |ui| {
-            let at = ui.next_widget_position();
-            let save_button = egui::Rect::from_min_size(
-                egui::pos2(at.x, at.y - 10.0),
-                Vec2::new(outline_width(ui.painter(), "SAVE PRESET\u{2026}"), 20.0),
-            );
-            if outline_button(ui, "SAVE PRESET\u{2026}", !busy && vsynth) {
-                state.sounds.save_menu = if state.sounds.save_menu.is_some() { None } else { Some(save_button) };
+            let save = ui.add_enabled(!busy && vsynth, Button::new("SAVE PRESET\u{2026}"));
+            if save.clicked() {
+                state.sounds.save_menu = if state.sounds.save_menu.is_some() { None } else { Some(save.rect) };
                 state.sounds.load_menu = None;
             }
             if busy || !vsynth {
@@ -1351,15 +1354,11 @@ fn preset_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
                     }),
                 }
             }
-            ui.add_space(8.0);
+            ui.add_space(SPACE_3);
             let slot = state.sounds.slot.unwrap_or_else(|| default_slot(current));
-            let at = ui.next_widget_position();
-            let button = egui::Rect::from_min_size(
-                egui::pos2(at.x, at.y - 10.0),
-                Vec2::new(outline_width(ui.painter(), "LOAD PRESET\u{2026}"), 20.0),
-            );
-            if outline_button(ui, "LOAD PRESET\u{2026}", !busy && vsynth) {
-                state.sounds.load_menu = if state.sounds.load_menu.is_some() { None } else { Some(button) };
+            let load = ui.add_enabled(!busy && vsynth, Button::new("LOAD PRESET\u{2026}"));
+            if load.clicked() {
+                state.sounds.load_menu = if state.sounds.load_menu.is_some() { None } else { Some(load.rect) };
                 state.sounds.save_menu = None;
             }
             if busy || !vsynth {
@@ -1389,17 +1388,19 @@ fn preset_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
                     }),
                 }
             }
-            ui.add_space(8.0);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(30.0, 20.0), Sense::hover());
-            let _ = kit::spaced_label(ui.painter(), rect.right_center(), Align2::RIGHT_CENTER, "INTO", 8.0, 1.2, theme::INK_MUTED);
-            ui.add_space(4.0);
-            let mut value = slot;
+            ui.add_space(SPACE_3);
+            ui.add(Label::caption("INTO").color(theme::INK_MUTED));
+            ui.add_space(SPACE_2);
+            let mut value = i32::from(slot);
+            let format = |n: i32| format!("{n:03}");
             let field = ui.add_enabled(
                 !busy && vsynth,
-                egui::DragValue::new(&mut value).range(1..=512).speed(0.2).custom_formatter(|n, _| format!("{n:03}")),
+                NumberField::new(&mut value, 1..=512, "preset_slot").format(&format).size(88.0, zerosize_ui::metrics::BUTTON_H),
             );
-            if field.changed() {
-                state.sounds.slot = Some(value);
+            if field.changed()
+                && let Ok(n) = u16::try_from(value)
+            {
+                state.sounds.slot = Some(n);
             }
             field.on_hover_text("The patch number LOAD PRESET\u{2026} writes into (001\u{2013}512)");
         });
@@ -1408,9 +1409,9 @@ fn preset_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
 }
 
 fn project_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
-    row(ui, "PROJECT", |ui| {
+    settings_row(ui, "PROJECT", LABEL_WIDTH, |ui| {
         buttons(ui, |ui| {
-            if outline_button(ui, "SAVE PROJECT\u{2026}", !busy && vsynth) {
+            if button(ui, "SAVE PROJECT\u{2026}", !busy && vsynth) {
                 state.sounds.open(Dialog::SaveProject, || {
                     Box::pin(async move {
                         rfd::AsyncFileDialog::new()
@@ -1422,8 +1423,8 @@ fn project_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
                     })
                 });
             }
-            ui.add_space(8.0);
-            if outline_button(ui, "LOAD PROJECT\u{2026}", !busy && vsynth) {
+            ui.add_space(SPACE_3);
+            if button(ui, "LOAD PROJECT\u{2026}", !busy && vsynth) {
                 state.sounds.open(Dialog::LoadProject, || {
                     Box::pin(async move {
                         rfd::AsyncFileDialog::new()
@@ -1457,7 +1458,7 @@ fn project_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
 fn card_row(ui: &mut egui::Ui, state: &mut State, busy: bool, card: &CardStatus) {
     // The project's card when it could not go in: it stays the project's until CHOOSE… or EJECT.
     let missing = if card.path.is_none() { state.hub.pc_card_missing() } else { None };
-    row(ui, "PC CARD", |ui| {
+    settings_row(ui, "PC CARD", LABEL_WIDTH, |ui| {
         let text = match (&card.path, &missing) {
             (Some(path), _) => {
                 let free = card.free_bytes.map_or_else(String::new, |free| format!(" \u{00B7} {} free", megabytes(free)));
@@ -1468,14 +1469,14 @@ fn card_row(ui: &mut egui::Ui, state: &mut State, busy: bool, card: &CardStatus)
         };
         let hover = card.path.as_ref().or(missing.as_ref()).map(|path| path.display().to_string());
         buttons(ui, |ui| side_text(ui, &text, hover));
-        ui.add_space(4.0);
+        ui.add_space(SPACE_2);
         buttons(ui, |ui| {
-            if outline_button(ui, "NEW CARD\u{2026}", !busy) {
+            if button(ui, "NEW CARD\u{2026}", !busy) {
                 state.sounds.begin();
                 state.sounds.new_card = Some(DEFAULT_CARD_SIZE);
             }
-            ui.add_space(8.0);
-            if outline_button(ui, "CHOOSE\u{2026}", !busy) {
+            ui.add_space(SPACE_3);
+            if button(ui, "CHOOSE\u{2026}", !busy) {
                 state.sounds.open(Dialog::ChooseCard, || {
                     Box::pin(async move {
                         rfd::AsyncFileDialog::new()
@@ -1487,20 +1488,20 @@ fn card_row(ui: &mut egui::Ui, state: &mut State, busy: bool, card: &CardStatus)
                     })
                 });
             }
-            ui.add_space(8.0);
-            if outline_button(ui, "EJECT", !busy && (card.path.is_some() || missing.is_some())) {
+            ui.add_space(SPACE_3);
+            if button(ui, "EJECT", !busy && (card.path.is_some() || missing.is_some())) {
                 eject(state);
             }
         });
         if let Some(index) = state.sounds.new_card {
-            ui.add_space(6.0);
+            ui.add_space(SPACE_2);
             let labels: Vec<String> = CARD_SIZES.iter().map(|(_, label)| (*label).to_owned()).collect();
-            if let Some(i) = segment_row(ui, "new_card_size", &labels, index) {
+            if let Some(i) = segment(ui, &labels, index) {
                 state.sounds.new_card = Some(i);
             }
-            ui.add_space(4.0);
+            ui.add_space(SPACE_2);
             buttons(ui, |ui| {
-                if outline_button(ui, "SAVE AS\u{2026}", true) {
+                if button(ui, "SAVE AS\u{2026}", true) {
                     let size_bytes = CARD_SIZES[state.sounds.new_card.unwrap_or(DEFAULT_CARD_SIZE)].0;
                     state.sounds.open(Dialog::NewCard { size_bytes }, || {
                         Box::pin(async move {
@@ -1513,8 +1514,8 @@ fn card_row(ui: &mut egui::Ui, state: &mut State, busy: bool, card: &CardStatus)
                         })
                     });
                 }
-                ui.add_space(8.0);
-                if outline_button(ui, "CANCEL", true) {
+                ui.add_space(SPACE_3);
+                if button(ui, "CANCEL", true) {
                     state.sounds.new_card = None;
                 }
             });
@@ -1543,23 +1544,21 @@ fn memory_row(ui: &mut egui::Ui, state: &State, card: &CardStatus) {
         _ => info.map(|i| i.free_bytes),
     };
     let disk = free.map_or_else(|| "\u{2013}".to_owned(), megabytes);
-    row(ui, "MEMORY", |ui| {
-        ui.columns(2, |cols| {
-            readout(
-                &mut cols[0],
-                "SAMPLE MEMORY",
-                &samples,
-                Some("Free sample memory as the synth counts it: seconds of mono 44.1 kHz audio (about half that in stereo)".to_owned()),
+    settings_row(ui, "MEMORY", LABEL_WIDTH, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = zerosize_ui::metrics::SPACE_6;
+            ui.add(Readout::new("SAMPLE MEMORY", &samples)).on_hover_text(
+                "Free sample memory as the synth counts it: seconds of mono 44.1 kHz audio (about half that in stereo)",
             );
-            readout(&mut cols[1], "DISK FREE", &disk, Some(format!("Free space on {}", disk_name(current.as_ref()))));
+            ui.add(Readout::new("DISK FREE", &disk)).on_hover_text(format!("Free space on {}", disk_name(current.as_ref())));
         });
     });
 }
 
 fn reset_row(ui: &mut egui::Ui, state: &mut State, busy: bool) {
-    row(ui, "RESET", |ui| {
+    settings_row(ui, "RESET", LABEL_WIDTH, |ui| {
         buttons(ui, |ui| {
-            if outline_button(ui, "RESET TO FACTORY\u{2026}", !busy && state.sounds.confirm != Some(Confirm::Reset)) {
+            if button(ui, "RESET TO FACTORY\u{2026}", !busy && state.sounds.confirm != Some(Confirm::Reset)) {
                 state.sounds.begin();
                 state.sounds.confirm = Some(Confirm::Reset);
             }
