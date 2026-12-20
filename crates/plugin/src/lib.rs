@@ -974,6 +974,7 @@ mod tests {
 
     /// The HD window opens at 125 %, 800 x 600; the LCD skin at two thirds of its panel's width.
     #[test]
+    #[allow(clippy::cast_precision_loss, reason = "the canvas is 1280 x 960, exact in f32")]
     fn the_hd_editor_is_the_ui_kits_canvas() {
         let canvas = (zerosize_ui::metrics::CANVAS_W, zerosize_ui::metrics::CANVAS_H);
         assert_eq!((EDITOR_SIZE.0 as f32, EDITOR_SIZE.1 as f32), canvas);

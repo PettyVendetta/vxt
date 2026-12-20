@@ -2451,6 +2451,7 @@ mod tests {
     /// editor and over the loading view (no package), each without the 3D background.
     #[test]
     #[ignore = "writes PNG previews to $NATIVE_UI_OUT for visual inspection"]
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "preview sizes are small")]
     fn render_setup_page_previews() {
         use crate::native_ui::tests::{Atlas, render_screen, write_png};
         let Some(out) = std::env::var_os("NATIVE_UI_OUT") else {
@@ -2502,6 +2503,7 @@ mod tests {
     /// Renders the BANK popover over the HD canvas at 1x to `$NATIVE_UI_OUT/bank.png`.
     #[test]
     #[ignore = "writes PNG previews to $NATIVE_UI_OUT for visual inspection"]
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "preview sizes are small")]
     fn render_bank_preview() {
         let Some(out) = std::env::var_os("NATIVE_UI_OUT") else {
             eprintln!("NATIVE_UI_OUT is not set: no BANK preview written");
