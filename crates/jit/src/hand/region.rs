@@ -13,13 +13,17 @@
 //! **Run state.** The run counters live in host registers. The CPU's `pc`, `cur_pc`, `in_slot` and
 //! the context's `last_pc` live in memory, but inline steps defer them, as `inline::MetaState` does:
 //! [`St`] holds the cycles and steps not yet added to the counters and, after an inline step, the
-//! values of the four fields at compile time ([`Meta::Known`]). A unit head, the first entry of a
-//! native loop's head and every helper call see them materialized (memory exact); an exit stores
-//! them; a region edge stores them only when it is taken; a chain stores `pc` and `last_pc` but
-//! leaves `cur_pc` and `in_slot` to the successor's first step (which always sets both), and the
-//! path that does not chain stores them. A native loop's later passes run a copy of the loop that
-//! starts from the fields the back edge leaves (known at compile time), so a pass stores none of
-//! them, as Cranelift keeps them in variables.
+//! values of the four fields at compile time ([`Meta::Known`]). The first entry of a native loop's
+//! head and every helper call see them materialized (memory exact); an exit stores them; a chain
+//! stores `pc` and `last_pc` but leaves `cur_pc` and `in_slot` to the successor's first step (which
+//! always sets both), and the path that does not chain stores them. A unit head is entered in the
+//! state [`Meta::Head`]: its `pc` is known at compile time, and its first step sets `cur_pc`,
+//! `in_slot` and `last_pc` before anything reads them, so a region edge stores none of the four and
+//! only settles the counts, unless the head's first step may run on the helper, whose device sync
+//! reads `last_pc` first (see [`head_reads_last_pc`]): then the edge stores `last_pc`, and the
+//! helper path stores `pc`. A native loop's later passes run a copy of the loop that starts from the
+//! fields the back edge leaves (known at compile time), so a pass stores none of them, as Cranelift
+//! keeps them in variables.
 //!
 //! **Memory checks.** The RAM checks follow `inline::InlineEmitter::resolve_access` rule for rule,
 //! with the same tracking of constant registers and validated base registers
@@ -89,6 +93,15 @@ enum Meta {
     Mem,
     /// The values after the last inline step, not stored yet (`pc` may be, see [`Pc`]).
     Known { next: Pc, cur_pc: u32, in_slot: bool, last_pc: u32 },
+    /// At the head of unit `unit`, before its first step, entered by a region edge, a chain, a
+    /// native loop or the dispatcher. `pc` is the head's PC, which memory may not hold (a region
+    /// edge does not store it). `cur_pc` and `in_slot` in memory are stale and dead: the first step
+    /// sets both before anything reads them, inline (in its [`Meta::Known`]) and on the helper
+    /// (`Cpu::exec_one`). `last_pc` is dead for an inline first step, which sets it too; where the
+    /// first step may run on the helper, whose device sync reads `last_pc` before the step, every
+    /// way in leaves it in memory (see [`head_reads_last_pc`]). Nothing leaves the run from here:
+    /// every exit, loop back and edge follows a step.
+    Head { pc: u32, unit: usize },
 }
 
 /// The deferred run state at a point of the code.
@@ -113,7 +126,7 @@ impl St {
     /// The next PC when it is known at compile time.
     fn const_pc(self) -> Option<u32> {
         match self.meta {
-            Meta::Known { next: Pc::Const(pc), .. } => Some(pc),
+            Meta::Known { next: Pc::Const(pc), .. } | Meta::Head { pc, .. } => Some(pc),
             _ => None,
         }
     }
@@ -139,6 +152,9 @@ struct Gen<'a> {
     region: &'a Region,
     /// The head of each unit.
     heads: Vec<Label>,
+    /// Whether each unit's first step may run on the helper from its head (see
+    /// [`head_reads_last_pc`]): region edges into it store `last_pc`.
+    head_reads: Vec<bool>,
     /// Leaves the run.
     out: Label,
     /// The chain threshold (see `codegen::compile_region_code`).
@@ -219,6 +235,7 @@ fn generate(
         e,
         region,
         heads,
+        head_reads: (0..n).map(|u| head_reads_last_pc(region, u)).collect(),
         out,
         hot,
         margin,
@@ -246,6 +263,7 @@ fn generate(
     for cold in std::mem::take(&mut g.cold) {
         match cold {
             Cold::Exit { at, mut st } => {
+                assert!(!matches!(st.meta, Meta::Head { .. }), "an exit from a unit head before its first step");
                 g.e.bind(at);
                 g.materialize(&mut st);
                 g.e.leave();
@@ -331,9 +349,18 @@ impl Gen<'_> {
     }
 
     /// Store the run state: the counters always; with known meta `last_pc` and `pc`, and with
-    /// `full` also `cur_pc` and `in_slot`. The meta stays as it is, for [`Gen::store_tail_meta`].
+    /// `full` also `cur_pc` and `in_slot`; at a unit head `pc` (the rest is in memory or dead, see
+    /// [`Meta::Head`]: only the helper paths of the head's first step store it). The meta stays as it
+    /// is, for [`Gen::store_tail_meta`].
     fn store_state(&mut self, st: &mut St, full: bool) {
         self.settle_counts(st);
+        if let Meta::Head { pc, unit } = st.meta {
+            assert!(
+                self.head_reads[unit],
+                "a helper path at the head of unit {unit}, whose edges leave `last_pc` stale"
+            );
+            self.e.store_cpu(PC, V::Imm(pc));
+        }
         if let Meta::Known { next, cur_pc, in_slot, last_pc } = st.meta {
             self.e.store_ctx(CTX_LAST_PC, V::Imm(last_pc));
             if let Pc::Const(pc) = next {
@@ -481,7 +508,8 @@ impl Gen<'_> {
     fn unit(&mut self, u: usize) {
         self.e.bind(self.heads[u]);
         self.bump(u);
-        self.body(u, 0, St::SETTLED, false);
+        let pc = self.region.units[u].pc;
+        self.body(u, 0, St { cycles: 0, steps: 0, meta: Meta::Head { pc, unit: u } }, false);
         self.sites_of = None;
     }
 
@@ -733,14 +761,16 @@ impl Gen<'_> {
         let head = match taken.meta {
             Meta::Mem => self.loop_heads[u].unwrap_or_else(|| unreachable!("the loop head is emitted first")),
             meta @ Meta::Known { .. } => self.steady_label(u, meta),
+            Meta::Head { .. } => unreachable!("a loop back from a unit head before its first step"),
         };
         self.e.jump(head);
     }
 
     /// The test of a region edge to unit `t` from `st` (its counts settled): when `pc` is given the
     /// CPU's PC (in memory) must be it, and the unit must fit both budgets of the run. Taken, store
-    /// the rest of `st` and jump to the unit's head; otherwise jump to `fail`, where `st` is as it
-    /// was. Region edges have no stop test.
+    /// what the head needs of `st` (see [`Meta::Head`]: `last_pc` when the head's first step may run
+    /// on the helper, nothing else) and jump to the unit's head; otherwise jump to `fail`, where
+    /// `st` is as it was. Region edges have no stop test.
     fn edge(&mut self, t: usize, pc: Option<u32>, mut st: St, fail: Label) {
         let site = self.site(SITE_EDGE);
         if let Some(pc) = pc {
@@ -751,7 +781,12 @@ impl Gen<'_> {
         let unit_steps = self.region.units[t].steps.len() as u32;
         self.steps_fit(unit_steps, fail);
         self.bump(site);
-        self.materialize(&mut st);
+        self.settle_counts(&mut st);
+        match st.meta {
+            Meta::Known { last_pc, .. } if self.head_reads[t] => self.e.store_ctx(CTX_LAST_PC, V::Imm(last_pc)),
+            Meta::Head { .. } => unreachable!("a region edge from a unit head before its first step"),
+            _ => {}
+        }
         self.e.jump(self.heads[t]);
     }
 
@@ -890,6 +925,27 @@ impl Gen<'_> {
         e.alu(Alu::And, V::S(0), V::S(0), V::Imm(sr::IMASK));
         let unmasked = self.exit_to(*st);
         self.e.branch(Cond::Ult, V::S(0), V::S(1), unmasked);
+    }
+}
+
+/// Whether the first step of unit `u` of `region` may run on the helper from the unit's head (a
+/// memory miss, a step that is not inline, the slow path of LDC SR): the helper's device sync
+/// (`runtime::Env::step`) reads `ctx.last_pc`, the previous step's PC, before the step sets it, so
+/// a region edge into the unit must store it (see [`Meta::Head`]). False only where the first step
+/// has no helper path: an inline step without a memory access (a literal-pool load folded to its
+/// constant included), or a BT or BF that does not end the unit.
+fn head_reads_last_pc(region: &Region, u: usize) -> bool {
+    let unit = &region.units[u];
+    let (step, key) = (unit.steps[0], unit.keys[0]);
+    let op = decode(step.raw);
+    if unit.steps.len() > 1 && matches!(op, Op::Bt | Op::Bf) {
+        return false;
+    }
+    match hand_plan(step, key) {
+        Some(Plan::Simple(op)) if op != Op::LdcSr => {
+            lower_mem::is_mem(op) && lower_mem::pool_value(&unit.pool, op, step.pc, step.raw).is_none()
+        }
+        _ => true,
     }
 }
 

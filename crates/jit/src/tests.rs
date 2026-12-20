@@ -2655,6 +2655,136 @@ fn block_timing_side_exits_match_interpreter_at_every_stop() {
 }
 
 /// Changing the timing mode flushes the cache: code generated for one mode never runs in the other.
+/// A test host that records every board position a run sets (`JitHost::set_position`): the
+/// device sync of a helper step that touches a device sets the previous step's PC (`ctx.last_pc`),
+/// then its own.
+struct PositionHost {
+    bus: TestBus,
+    positions: Vec<(u32, u64)>,
+}
+
+impl JitHost for PositionHost {
+    type Bus = TestBus;
+    fn bus(&mut self) -> &mut TestBus {
+        &mut self.bus
+    }
+    fn set_position(&mut self, pc: u32, step: u64) {
+        self.positions.push((pc, step));
+    }
+    fn advance(&mut self, _from: u64, _to: u64) {}
+}
+
+/// Run `program` for `steps` steps on `backend` with regions formed on the first chain attempt,
+/// in exact timing under an event cap 1 to 60 cycles ahead of the clock (a compiled run must end
+/// before it), or in block timing (`block_timing`) entered by the block-timing rule under such a
+/// cap, and compare it with the interpreter: cycles, steps, CPU and RAM, and every board position a
+/// compiled run set must be the PC of the step it names, as the interpreter ran it. Returns the
+/// JIT and the number of positions set.
+fn compare_positions(
+    backend: Backend,
+    program: &[(u32, Vec<u16>)],
+    setup: impl Fn(&mut Cpu, &mut TestBus),
+    steps: u64,
+    block_timing: bool,
+    seed: u64,
+) -> (Jit, usize) {
+    let (mut cpu_i, mut bus_i) = start_state(program, &setup);
+    let mut pcs = Vec::new();
+    let mut cycles_i = 0;
+    for _ in 0..steps {
+        pcs.push(cpu_i.pc);
+        cycles_i += u64::from(cpu_i.step(&mut bus_i));
+    }
+
+    let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
+    let (mut cpu, bus) = start_state(program, &setup);
+    let mut host = PositionHost { bus, positions: Vec::new() };
+    let mut jit = Jit::with_backend(backend).expect("JIT");
+    jit.set_block_timing(block_timing);
+    jit.set_region_hot(TEST_REGION_HOT);
+    let mut total = Totals { cycles: 0, steps: 0 };
+    while total.steps < steps {
+        let dirty = host.bus.take_dirty_code_pages();
+        if !dirty.is_empty() {
+            jit.invalidate_pages(&dirty);
+        }
+        let remaining = steps - total.steps;
+        let cap = total.cycles + 1 + rng.below(60);
+        match jit.lookup(&mut host.bus, cpu.pc, Key::of_cpu(&cpu)) {
+            Some(id) if u64::from(jit.info(id).steps) <= remaining && enters(block_timing, total.cycles, cap) => {
+                let chain = Chain { cycle_limit: cap - total.cycles, step_limit: remaining };
+                let out = jit.run(id, &mut cpu, &mut host, Start { cycles: total.cycles, steps: total.steps }, chain);
+                total.steps += out.steps;
+                total.cycles += out.cycles;
+                if !block_timing {
+                    assert!(total.cycles < cap, "seed {seed}: a compiled run reached the cap");
+                }
+            }
+            _ => {
+                total.cycles += u64::from(cpu.step(&mut host.bus));
+                total.steps += 1;
+            }
+        }
+    }
+    let what = format!("{backend:?}, block timing {block_timing}, seed {seed}");
+    assert_eq!(Totals { cycles: cycles_i, steps }, total, "{what}: cycles and steps differ");
+    assert_eq!(format!("{cpu_i:?}"), format!("{cpu:?}"), "{what}: CPU state differs");
+    assert!(bus_i.mem == host.bus.mem, "{what}: RAM differs");
+    for &(pc, step) in &host.positions {
+        assert_eq!(pc, pcs[step as usize], "{what}: the board position of step {step}");
+    }
+    if backend == Backend::Hand {
+        assert_hand_compiled_everything(&jit);
+    }
+    (jit, host.positions.len())
+}
+
+/// A region edge into a unit whose first step is a load that sometimes misses RAM (outside the
+/// bus's RAM, where the helper syncs the devices): the head runs the step on the helper, whose
+/// device sync reads the previous step's PC (`ctx.last_pc`) before the step, and the helper needs
+/// `cpu.pc`, which the edge does not store. Every board position, the CPU and RAM match the
+/// interpreter, in exact and in block timing, on both backends. The edge comes from a BRA (its
+/// slot the last step) and from a BT.
+#[test]
+fn a_unit_head_entered_by_an_edge_runs_a_missing_first_step_on_the_helper_exactly() {
+    let program = vec![
+        // A 0x10000: r4 toggles between RAM and past it every pass.
+        0x7101, // add #1,r1
+        0x247A, // xor r7,r4
+        0x2188, // tst r8,r1: T every other two passes
+        0x8902, // bt B (0x1000E)
+        0xA001, // bra B (0x1000E)
+        0x7301, // add #1,r3 (slot)
+        0x0009, // nop
+        // B 0x1000E: the load misses when r4 is past RAM.
+        0x6542, // mov.l @r4,r5
+        0x7601, // add #1,r6
+        0xAFF5, // bra A (0x10000)
+        0x0009, // nop
+    ];
+    let setup = |cpu: &mut Cpu, bus: &mut TestBus| {
+        cpu.r[1] = 0;
+        cpu.r[8] = 2;
+        cpu.r[4] = 0x0020_0100;
+        cpu.r[7] = 0x0100_0000;
+        bus.load(0x0020_0100, &[0x1234, 0x5678]);
+    };
+    let mut hand_positions = 0;
+    for backend in [Backend::Cranelift, Backend::Hand] {
+        for block_timing in [false, true] {
+            for seed in 1..=20 {
+                let (jit, positions) =
+                    compare_positions(backend, &[(0x0001_0000, program.clone())], setup, 600, block_timing, seed);
+                assert!(jit.stats.regions_formed > 0, "{backend:?}: no region formed");
+                if backend == Backend::Hand {
+                    hand_positions += positions;
+                }
+            }
+        }
+    }
+    assert!(hand_positions > 100, "the helper synced the devices {hand_positions} times");
+}
+
 #[test]
 fn changing_the_timing_mode_flushes_the_cache() {
     let mut bus = TestBus::new();
