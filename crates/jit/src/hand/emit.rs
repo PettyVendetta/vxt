@@ -331,6 +331,28 @@ pub(crate) trait Emit {
     fn fr_bits(&mut self, dst: V, n: u8);
     /// `FRn = bits of src` (visible bank).
     fn set_fr_bits(&mut self, n: u8, src: V);
+    /// `FRn` (visible bank) = the word at the host pointer in `S(2)` plus `off` (0 or 4), bit for
+    /// bit: a move, never an FP operation, so NaN payloads, signs and denormals stay as they are.
+    /// `S(2)` is unchanged; may use `S(0)`.
+    fn fr_load_ptr(&mut self, n: u8, off: i32) {
+        self.ptr_add(off);
+        self.load_ptr(4, false, V::S(0));
+        self.set_fr_bits(n, V::S(0));
+        self.ptr_add(-off);
+    }
+    /// The word at the host pointer in `S(2)` plus `off` (0 or 4) = `FRn` (visible bank), bit for
+    /// bit, as [`Emit::fr_load_ptr`]. `S(2)` is unchanged; may use `S(0)`.
+    fn fr_store_ptr(&mut self, n: u8, off: i32) {
+        self.ptr_add(off);
+        self.fr_bits(V::S(0), n);
+        self.store_ptr(4, V::S(0));
+        self.ptr_add(-off);
+    }
+    /// `FRd = FRs` (visible bank), bit for bit, as [`Emit::fr_load_ptr`]. May use `S(0)`.
+    fn fr_copy(&mut self, d: u8, s: u8) {
+        self.fr_bits(V::S(0), s);
+        self.set_fr_bits(d, V::S(0));
+    }
     /// `FRn = FRn op FRm` (visible bank, single precision): one host instruction with `FRn` as its
     /// first operand, the interpreter's order (which decides the NaN an FSUB or FDIV returns). For
     /// FADD and FMUL a NaN result then becomes the first NaN of `FRn` and `FRm` with the quiet bit

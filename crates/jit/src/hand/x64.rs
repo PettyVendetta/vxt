@@ -1166,6 +1166,45 @@ impl Emit for X64 {
         }
     }
 
+    /// `movss xmm, m32` for a pinned `FRn` (a move: MXCSR does not apply), two `mov`s through eax
+    /// for one in `Cpu`.
+    fn fr_load_ptr(&mut self, n: u8, off: i32) {
+        match self.floc(n) {
+            FLoc::X(x) => x64!(self.ops ; movss Rx(x), DWORD [rdx + off]),
+            FLoc::M(o) => x64!(self.ops
+                ; mov eax, DWORD [rdx + off]
+                ; mov DWORD [Rq(CPU) + o], eax
+            ),
+        }
+    }
+
+    /// `movss m32, xmm` for a pinned `FRn`, two `mov`s through eax for one in `Cpu`.
+    fn fr_store_ptr(&mut self, n: u8, off: i32) {
+        match self.floc(n) {
+            FLoc::X(x) => x64!(self.ops ; movss DWORD [rdx + off], Rx(x)),
+            FLoc::M(o) => x64!(self.ops
+                ; mov eax, DWORD [Rq(CPU) + o]
+                ; mov DWORD [rdx + off], eax
+            ),
+        }
+    }
+
+    /// `movaps` or `movss` (moves), or two `mov`s through eax between two homes in `Cpu`.
+    fn fr_copy(&mut self, d: u8, s: u8) {
+        match (self.floc(d), self.floc(s)) {
+            (FLoc::X(x), f) => self.fld(x, f),
+            (f, FLoc::X(x)) => self.fst(f, x),
+            (FLoc::M(a), FLoc::M(b)) => {
+                if a != b {
+                    x64!(self.ops
+                        ; mov eax, DWORD [Rq(CPU) + b]
+                        ; mov DWORD [Rq(CPU) + a], eax
+                    );
+                }
+            }
+        }
+    }
+
     fn fbin(&mut self, op: FBin, n: u8, m: u8) {
         let (a, b) = (self.floc(n), self.floc(m));
         self.fld(0, a);

@@ -7,8 +7,11 @@
 //! `Emit::ftrc`: one host instruction each and an out-of-line fix-up; `Emit::fmac`: f64 multiply,
 //! f64 add and one rounding to f32, never a fused multiply-add), carrying the interpreter's NaN
 //! choice and FTRC's saturation. Everything else moves bits: FABS and FNEG flip the sign in an
-//! integer register, FMOV, FLDS, FSTS and the FMOV loads and stores never pass through an FP
-//! instruction, so neither the DN flush of the hardware nor a NaN quieting can touch them.
+//! integer register; FLDS and FSTS go through one; FMOV and the FMOV loads and stores of the
+//! visible bank use the host's FP moves (`Emit::fr_copy`, `Emit::fr_load_ptr`,
+//! `Emit::fr_store_ptr`: loads, stores and register moves, which no FP control register affects),
+//! and those of the other bank go through an integer register. No FP arithmetic touches them, so
+//! neither the DN flush of the hardware nor a NaN quieting can.
 //!
 //! With `FPSCR.SZ` set the FMOV family moves register pairs: an even register number is `DRn` of
 //! the visible bank, an odd one `XD(n - 1)` of the other bank, which lives in `Cpu` (only the
@@ -122,7 +125,13 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
         Op::Fldi1 => e.set_fr_bits(ni, V::Imm(1.0f32.to_bits())),
         Op::Flds => e.fr_bits(fpul, ni),
         Op::Fsts => e.set_fr_bits(ni, fpul),
-        // Pair m to pair n, both words read before either is written.
+        // Pair m to pair n, both words read before either is written (two pairs are the same
+        // registers or none of them).
+        Op::Fmov if mode.fmov_pairs && pair(mode.bank, mi).0 == mode.bank && pair(mode.bank, ni).0 == mode.bank => {
+            let (si, di) = (mi & !1, ni & !1);
+            e.fr_copy(di, si);
+            e.fr_copy(di + 1, si + 1);
+        }
         Op::Fmov if mode.fmov_pairs => {
             let (sb, si) = pair(mode.bank, mi);
             let (db, di) = pair(mode.bank, ni);
@@ -131,10 +140,7 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
             set_word(e, mode, db, di, V::S(0));
             set_word(e, mode, db, di + 1, V::S(1));
         }
-        Op::Fmov => {
-            e.fr_bits(V::S(0), mi);
-            e.set_fr_bits(ni, V::S(0));
-        }
+        Op::Fmov => e.fr_copy(ni, mi),
         Op::Float => e.float(ni),
         Op::Ftrc => e.ftrc(ni),
         Op::LdsFpul => lower::mov(e, fpul, rn),
@@ -203,7 +209,11 @@ pub(crate) fn effect(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
     let step = V::Imm(u32::from(w));
     match op {
         Op::FmovLoad | Op::FmovLoadR0 | Op::FmovPop => {
-            if mode.fmov_pairs {
+            if mode.fmov_pairs && pair(mode.bank, ni).0 == mode.bank {
+                let i = ni & !1;
+                e.fr_load_ptr(i, 0);
+                e.fr_load_ptr(i + 1, 4);
+            } else if mode.fmov_pairs {
                 let (b, i) = pair(mode.bank, ni);
                 e.load_ptr(4, false, V::S(0));
                 set_word(e, mode, b, i, V::S(0));
@@ -211,15 +221,18 @@ pub(crate) fn effect(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
                 e.load_ptr(4, false, V::S(0));
                 set_word(e, mode, b, i + 1, V::S(0));
             } else {
-                e.load_ptr(4, false, V::S(0));
-                e.set_fr_bits(ni, V::S(0));
+                e.fr_load_ptr(ni, 0);
             }
             if op == Op::FmovPop {
                 e.alu(Alu::Add, rm, rm, step);
             }
         }
         Op::FmovStore | Op::FmovStoreR0 | Op::FmovPush => {
-            if mode.fmov_pairs {
+            if mode.fmov_pairs && pair(mode.bank, mi).0 == mode.bank {
+                let i = mi & !1;
+                e.fr_store_ptr(i, 0);
+                e.fr_store_ptr(i + 1, 4);
+            } else if mode.fmov_pairs {
                 let (b, i) = pair(mode.bank, mi);
                 get_word(e, mode, b, i, V::S(0));
                 e.store_ptr(4, V::S(0));
@@ -227,8 +240,7 @@ pub(crate) fn effect(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
                 get_word(e, mode, b, i + 1, V::S(0));
                 e.store_ptr(4, V::S(0));
             } else {
-                e.fr_bits(V::S(0), mi);
-                e.store_ptr(4, V::S(0));
+                e.fr_store_ptr(mi, 0);
             }
             if op == Op::FmovPush {
                 e.alu(Alu::Sub, rn, rn, step);

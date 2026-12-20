@@ -1936,6 +1936,79 @@ fn fmov_pair_forms_match_interpreter() {
     }
 }
 
+/// Words FMOV must move unchanged: signalling and quiet NaNs with payloads of both signs, signed
+/// zeros, denormals and infinities.
+const FMOV_BITS: [u32; 12] = [
+    0x7F80_0001,
+    0xFF80_0001,
+    0x7FBF_FFFF,
+    0x7FC1_2345,
+    0xFFC0_0001,
+    0xFFFF_FFFF,
+    0x8000_0000,
+    0x0000_0000,
+    0x0000_0001,
+    0x807F_FFFF,
+    0x7F80_0000,
+    0xFF80_0000,
+];
+
+/// Every FMOV form (FMOV FRm,FRn; the loads @Rm, @Rm+ and @(R0,Rm); the stores @Rn, @-Rn and
+/// @(R0,Rn)), single (SZ = 0) and paired (SZ = 1, DR and XD), in both FR banks, with FPSCR.DN set
+/// and clear, on registers of every home (FR12 to FR15 live in `Cpu` on x86-64): a loop of moves
+/// alone, whose registers and memory start out holding [`FMOV_BITS`], matches the interpreter bit
+/// for bit. No FP operation may touch the words: a quieted NaN, a flushed denormal or a cleared
+/// sign shows in the CPU state or in RAM.
+#[test]
+fn fmov_forms_move_nan_payloads_zeros_and_denormals_bit_for_bit() {
+    use sh4::cpu::fpscr;
+    let regs: [(u16, u16); 9] = [(2, 4), (3, 5), (12, 1), (1, 13), (14, 15), (15, 14), (0, 0), (6, 9), (13, 12)];
+    let mut ops = Vec::new();
+    for (n, m) in regs {
+        ops.extend([
+            0xF008 | n << 8 | 4 << 4, // fmov @r4,frn
+            0xF00A | 5 << 8 | m << 4, // fmov frm,@r5
+            0xF006 | m << 8 | 4 << 4, // fmov @(r0,r4),frm
+            0xF007 | 5 << 8 | n << 4, // fmov frn,@(r0,r5)
+            0xF00C | n << 8 | m << 4, // fmov frm,frn
+            0xF009 | m << 8 | 6 << 4, // fmov @r6+,frm
+            0xF00B | 6 << 8 | n << 4, // fmov frn,@-r6
+            0xF00C | m << 8 | n << 4, // fmov frn,frm
+        ]);
+    }
+    let code = looped(&ops);
+    for sz in [0, fpscr::SZ] {
+        for dn in [0, fpscr::DN] {
+            for bank in [0, fpscr::FR] {
+                let fpscr = 1 | sz | dn | bank;
+                let key = Key::of(sr::MD, fpscr);
+                for &raw in &ops {
+                    let step = crate::discover::StepInfo { pc: 0x1_0000, raw, delayed: false, slot: 0 };
+                    assert!(crate::inline::plan(step, key).is_some(), "{raw:04x} is not inline with FPSCR {fpscr:#x}");
+                }
+                let setup = |cpu: &mut Cpu, bus: &mut TestBus| {
+                    cpu.fpscr = fpscr;
+                    for b in 0..2 {
+                        for i in 0..16 {
+                            cpu.fr[b][i] = FMOV_BITS[(b * 16 + i * 5) % FMOV_BITS.len()];
+                        }
+                    }
+                    cpu.r[0] = 0x10;
+                    cpu.r[4] = 0x0020_0000;
+                    cpu.r[5] = 0x0020_0008;
+                    cpu.r[6] = 0x0020_0100;
+                    for (i, w) in bus.mem[0x0020_0000..0x0020_0200].chunks_exact_mut(4).enumerate() {
+                        w.copy_from_slice(&FMOV_BITS[(i * 7) % FMOV_BITS.len()].to_le_bytes());
+                    }
+                };
+                for steps in [ops.len() as u64 + 1, 1000] {
+                    compare(&[(0x0001_0000, code.clone())], setup, steps);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn fmov_pair_moves_inside_delay_slots_match_interpreter() {
     // The SZ = 1 FMOV forms as the delay slot of BRA and of a taken and a not-taken BT/S.

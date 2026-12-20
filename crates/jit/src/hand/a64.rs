@@ -1033,6 +1033,31 @@ impl Emit for A64 {
         }
     }
 
+    /// `ldr s`: a load, not an FP operation (FPCR does not apply).
+    fn fr_load_ptr(&mut self, n: u8, off: i32) {
+        let v = self.fr(n);
+        if self.offset_ok(off, 4) {
+            a64!(self.ops ; ldr S(v), [XSP(SCRATCH[2]), off as u32]);
+        }
+    }
+
+    /// `str s`: a store, not an FP operation.
+    fn fr_store_ptr(&mut self, n: u8, off: i32) {
+        let v = self.fr(n);
+        if self.offset_ok(off, 4) {
+            a64!(self.ops ; str S(v), [XSP(SCRATCH[2]), off as u32]);
+        }
+    }
+
+    /// `fmov s, s` (register): a copy of the bits, which FPCR does not affect (unlike `fabs` and
+    /// `fneg`, whose NaN handling depends on FPCR.AH).
+    fn fr_copy(&mut self, d: u8, s: u8) {
+        let (vd, vs) = (self.fr(d), self.fr(s));
+        if vd != vs {
+            a64!(self.ops ; fmov S(vd), S(vs));
+        }
+    }
+
     fn fbin(&mut self, op: FBin, n: u8, m: u8) {
         let (a, b) = (self.fr(n), self.fr(m));
         match op {
