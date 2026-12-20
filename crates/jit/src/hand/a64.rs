@@ -199,6 +199,16 @@ impl A64 {
         }
     }
 
+    /// The register of a source operand that must be a register (not a constant).
+    fn src(&mut self, v: V) -> u8 {
+        if let Op::R(r) = self.op(v) {
+            r
+        } else {
+            self.fail(format!("constant source {v:?} where a register is needed"));
+            SCRATCH[0]
+        }
+    }
+
     /// The register of a destination operand.
     fn dst(&mut self, v: V) -> u8 {
         if let Op::R(r) = self.op(v) {
@@ -859,7 +869,7 @@ impl Emit for A64 {
 
     fn float(&mut self, n: u8) {
         let d = self.fr(n);
-        let fpul = self.dst(V::G(Gr::Fpul));
+        let fpul = self.src(V::G(Gr::Fpul));
         a64!(self.ops ; scvtf S(d), W(fpul));
     }
 

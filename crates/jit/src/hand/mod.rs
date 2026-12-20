@@ -35,11 +35,11 @@ use crate::inline::Mode;
 /// BRA, BSR, BRAF, BSRF, JMP, JSR, RTS), the integer instructions without a memory access that
 /// `inline::plan` runs inline (STC SR only in privileged mode, where it does not raise), its
 /// integer loads and stores (the SSR, SPC, VBR, DBR and SGR moves only in privileged mode), and its
-/// FPU instructions: the single-precision arithmetic, conversions, FR moves and the FMOV family
-/// with the FPU enabled and FPSCR.PR clear, the FPSCR and FPUL moves, FRCHG and FSCHG with the FPU
-/// enabled. This is the set `inline::plan` runs inline (`inline::supported`'s, plus FRCHG and
-/// FSCHG, which `plan` admits itself). A step whose plan holds any other instruction runs on the
-/// helper.
+/// FPU instructions: the single-precision arithmetic, conversions, FR moves, LDS/STS FPUL and the
+/// FMOV family with the FPU enabled and FPSCR.PR clear; LDS/STS FPSCR, LDS.L/STS.L FPSCR and FPUL,
+/// FRCHG and FSCHG with the FPU enabled, whatever PR is. This is the set `inline::plan` runs
+/// inline (`inline::supported`'s, plus FRCHG and FSCHG, which `plan` admits itself). A step whose
+/// plan holds any other instruction runs on the helper.
 /// `lower::simple` (and `lower_fp::simple` through it) has an arm for every instruction here that
 /// is neither a branch nor a memory instruction, and `lower_mem` (and `lower_fp`) for every memory
 /// instruction.

@@ -1,9 +1,11 @@
 //! The FPU instructions the hand-written backend emits inline: the ones `inline::plan` runs inline
-//! (single precision with the FPU enabled, and the FPSCR and FPUL moves, FRCHG and FSCHG whenever
-//! the FPU is enabled), with the semantics of `inline::effect` and the interpreter.
+//! (single precision, LDS/STS FPUL included, with the FPU enabled and PR clear; LDS/STS FPSCR,
+//! LDS.L/STS.L FPSCR and FPUL, FRCHG and FSCHG whenever the FPU is enabled), with the semantics of
+//! `inline::effect` and the interpreter.
 //!
-//! The arithmetic is one host instruction each on the pinned FR registers (`Emit::fbin`,
-//! `Emit::fmac`, `Emit::fcmp`, `Emit::float`, `Emit::ftrc`), which carry the interpreter's NaN
+//! The arithmetic works on the pinned FR registers (`Emit::fbin`, `Emit::fcmp`, `Emit::float`,
+//! `Emit::ftrc`: one host instruction each and an out-of-line fix-up; `Emit::fmac`: f64 multiply,
+//! f64 add and one rounding to f32, never a fused multiply-add), carrying the interpreter's NaN
 //! choice and FTRC's saturation. Everything else moves bits: FABS and FNEG flip the sign in an
 //! integer register, FMOV, FLDS, FSTS and the FMOV loads and stores never pass through an FP
 //! instruction, so neither the DN flush of the hardware nor a NaN quieting can touch them.

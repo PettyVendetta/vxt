@@ -315,7 +315,17 @@ fn compare_mode(
     assert_eq!(format!("{cpu_i:?}"), format!("{cpu_j:?}"), "CPU state differs");
     assert!(bus_i.mem == host.bus.mem, "RAM differs");
     assert!(jit.stats.compiled > 0, "no block was compiled");
+    if jit.backend() == Backend::Hand {
+        assert_hand_compiled_everything(&jit);
+    }
     (cpu_j, jit)
+}
+
+/// The hand backend compiled every block and region it was asked for: a block it fails to compile
+/// is interpreted, so a differential test would compare the interpreter with itself.
+fn assert_hand_compiled_everything(jit: &Jit) {
+    let s = &jit.stats;
+    assert_eq!((s.compile_failures, s.region_failures), (0, 0), "hand blocks or regions not compiled");
 }
 
 const NOP: u16 = 0x0009;
@@ -3513,6 +3523,8 @@ fn mem_differential(raws: &[u16], rng: &mut Rng, states: usize, state: impl Fn(&
         }
     }
     assert!(bus_i.mem == host.bus.mem, "RAM differs at the end");
+    assert!(jit.stats.compiled > 0, "no block was compiled");
+    assert_hand_compiled_everything(&jit);
     jit
 }
 
@@ -3730,11 +3742,14 @@ fn ftrc_saturates_and_maps_nan_on_both_arches() {
 /// FMAC rounds twice, as the interpreter does: the f64 product and sum, then f32. With `FR0` =
 /// 2^-12 (1 + 2^-23) and `FRm` = 2^-12 (1 - 2^-23), the exact `FR0 * FRm + FRn` for `FRn` = 1 +
 /// 2^-23 lies just below the midpoint 1 + 3 * 2^-24 of two f32 values: the f64 sum rounds onto the
-/// midpoint, which rounds to even (1 + 2^-22), while a fused multiply-add (one rounding) gives 1 +
-/// 2^-23. An FMA in the emitted code fails this test. `FR1` and `FR2` are pinned on both hosts,
-/// `FR13` and `FR14` are memory homes on x86-64; both banks, DN set and clear.
+/// midpoint, which rounds to even (1 + 2^-22), while an f32 fused multiply-add (one rounding)
+/// gives 1 + 2^-23, so an f32 FMA in the emitted code fails this test. An f64 FMA (one rounding of
+/// the sum in f64, then f32) gives the same bits as the unfused sum here and passes it: on arm64
+/// `hand::region::tests::emitted_fp_code_has_no_fused_multiply_add` rules every FMA form out by
+/// scanning the code. `FR1` and `FR2` are pinned on both hosts, `FR13` and `FR14` are memory homes
+/// on x86-64; both banks, DN set and clear.
 #[test]
-fn fmac_rounds_twice_and_is_never_fused() {
+fn fmac_rounds_twice_unlike_an_f32_fused_multiply_add() {
     use sh4::cpu::fpscr;
 
     use crate::hand::lower::hand_plan;
@@ -3988,10 +4003,11 @@ fn fpu_samples(rng: &mut Rng, same: usize, extra: usize) -> Vec<u16> {
 
 /// Every FPU instruction the hand backend lowers (FRCHG and FSCHG too, which `plan` never inlines
 /// in a delay slot), alone and in each kind of delay slot, in each of the FPSCR modes it is inline
-/// in (SZ, FR and DN, with RM random, which the interpreter ignores), with PR set (where only the
-/// FPSCR and FPUL moves, FRCHG and FSCHG are inline) and with SR.FD set (none), on FR banks of adversarial bit patterns (signalling and quiet
-/// NaNs with payloads, signed zeros, denormals, infinities, values that round differently in f32
-/// and f64) and the memory test's registers: after each run the whole CPU state, cycles, steps and
+/// in (SZ, FR and DN, with RM random, which the interpreter ignores), with PR set (where only
+/// LDS/STS FPSCR, LDS.L/STS.L FPSCR and FPUL, FRCHG and FSCHG are inline) and with SR.FD set
+/// (none), on FR banks of adversarial bit patterns (signalling and quiet NaNs with payloads, signed
+/// zeros, denormals, infinities, values that round differently in f32 and f64) and the memory
+/// test's registers: after each run the whole CPU state, cycles, steps and
 /// RAM equal the interpreter's. On x86-64 the n and m fields reach both the pinned and the memory
 /// homes of FR.
 #[test]

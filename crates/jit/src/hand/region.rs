@@ -711,3 +711,96 @@ impl Gen<'_> {
         self.e.branch(Cond::Ult, V::S(0), V::S(1), unmasked);
     }
 }
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod tests {
+    use sh4::cpu::{fpscr, sr};
+
+    use super::{compile, hand_plan};
+    use crate::Key;
+    use crate::discover::StepInfo;
+    use crate::region::Region;
+
+    /// Whether the A64 instruction word `w` is a fused multiply-add of any form: FMADD, FMSUB,
+    /// FNMADD and FNMSUB (scalar, any precision), and FMLA and FMLS on single or double precision
+    /// (vector, and by element, vector or scalar).
+    fn is_fused(w: u32) -> bool {
+        w & 0xFF00_0000 == 0x1F00_0000 || w & 0xBF20_FC00 == 0x0E20_CC00 || w & 0xAF00_B400 == 0x0F00_1000
+    }
+
+    /// The emitted code of a block holding every FPU instruction the hand backend lowers, FMAC on
+    /// two register sets among them, contains no fused multiply-add, in every FPSCR mode the
+    /// instructions are inline in. FMAC must round twice (f64 product, f64 sum, then f32); a fused
+    /// f64 multiply-add gives the same bits as the twice-rounded sum on the runtime test's operands,
+    /// so this static check is what rules it out.
+    #[test]
+    fn emitted_fp_code_has_no_fused_multiply_add() {
+        // The scanner knows the forms: fmadd s0,s1,s2,s3; fmadd d; fmsub; fnmadd; fnmsub;
+        // fmla v0.4s; fmls v0.4s; fmla v0.4s by element; fmls by element; fmla s0 by element.
+        for w in [
+            0x1F02_0C20,
+            0x1F42_0C20,
+            0x1F02_8C20,
+            0x1F22_0C20,
+            0x1F22_8C20,
+            0x4E22_CC20,
+            0x4EA2_CC20,
+            0x4F82_1020,
+            0x4F82_5020,
+            0x5F82_1020,
+        ] {
+            assert!(is_fused(w), "{w:#010x}");
+        }
+        // ... and not the unfused ones FMAC uses: fadd s, fmul s, fmul d, fadd d, fcvt d,s, fcvt s,d.
+        for w in [0x1E22_2820, 0x1E22_0820, 0x1E61_0800, 0x1E62_2800, 0x1E22_C020, 0x1E62_4000] {
+            assert!(!is_fused(w), "{w:#010x}");
+        }
+        let raws: [u16; 26] = [
+            0xF120, // fadd fr2,fr1
+            0xF121, // fsub
+            0xF122, // fmul
+            0xF123, // fdiv
+            0xF21E, // fmac fr0,fr1,fr2
+            0xFEDE, // fmac fr0,fr13,fr14
+            0xF124, // fcmp/eq
+            0xF125, // fcmp/gt
+            0xF15D, // fabs fr1
+            0xF14D, // fneg fr1
+            0xF12D, // float fpul,fr1
+            0xF13D, // ftrc fr1,fpul
+            0xF18D, // fldi0 fr1
+            0xF19D, // fldi1 fr1
+            0xF11D, // flds fr1,fpul
+            0xF10D, // fsts fpul,fr1
+            0xF12C, // fmov fr2,fr1
+            0x415A, // lds r1,fpul
+            0x015A, // sts fpul,r1
+            0x016A, // sts fpscr,r1
+            0xF148, // fmov.s @r4,fr1
+            0xF14A, // fmov.s fr4,@r1
+            0xFBFD, // frchg
+            0xF3FD, // fschg
+            0xF3FD, // fschg
+            0xFBFD, // frchg
+        ];
+        for f in [0, fpscr::DN, fpscr::FR, fpscr::SZ, fpscr::DN | fpscr::FR | fpscr::SZ] {
+            let key = Key::of(sr::MD, f);
+            let mut steps: Vec<StepInfo> = raws
+                .iter()
+                .enumerate()
+                .map(|(i, &raw)| StepInfo { pc: 0x0001_0000 + 2 * i as u32, raw, delayed: false, slot: 0 })
+                .collect();
+            steps.push(StepInfo { pc: 0x0001_0000 + 2 * raws.len() as u32, raw: 0xAFFE, delayed: true, slot: 0x0009 });
+            let region = Region::single(0x0001_0000, key, steps.clone());
+            for (step, &k) in steps.iter().zip(&region.units[0].keys) {
+                assert!(hand_plan(*step, k).is_some(), "{:04x} is not inline with FPSCR {f:#x}", step.raw);
+            }
+            let code = compile(&region, None, false, false).expect("the block compiles");
+            let words: Vec<u32> = code.bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
+            let fused: Vec<String> = words.iter().filter(|&&w| is_fused(w)).map(|w| format!("{w:#010x}")).collect();
+            assert!(fused.is_empty(), "fused multiply-adds with FPSCR {f:#x}: {fused:?}");
+            // FMAC's f64 multiply (fmul d0, d0, d1) is there: the scan saw the FP code.
+            assert!(words.contains(&0x1E61_0800), "no FMAC in the code with FPSCR {f:#x}");
+        }
+    }
+}
