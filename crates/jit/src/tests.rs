@@ -4265,6 +4265,164 @@ fn hand_hoists_ram_checks_like_cranelift() {
     }
 }
 
+/// The code-page part of a hoisted store range, in write chunk 0, which holds compiled code: four
+/// stores off R15 on a page without code (the range check passes), on the page of the loop and the
+/// function it calls (the check misses and the step runs on the helper), and from a clean page into
+/// the function's page (only the last word's page holds code). The stores that reach the function
+/// turn its two `add #1,r5` into `add #5,r5`, which the next calls must run. Both backends, the hand
+/// one with and without the hoisting.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn hoisted_store_ranges_check_their_code_pages() {
+    use crate::hand::NO_HOIST;
+
+    let function = vec![
+        0x7501, // add #1,r5             0x11000
+        0x7501, // add #1,r5             0x11002
+        0x000B, // rts                   0x11004
+        NOP,
+    ];
+    let caller = vec![
+        0x480B, // jsr @r8               0x11100
+        NOP,    // slot                  0x11102
+        0x1F10, // mov.l r1,@(0,r15)     0x11104
+        0x1F21, // mov.l r2,@(4,r15)     0x11106
+        0x1F32, // mov.l r3,@(8,r15)     0x11108
+        0x1F43, // mov.l r4,@(12,r15)    0x1110A
+        0x4710, // dt r7                 0x1110C
+        0x8BF7, // bf 0x11100            0x1110E
+        0xAFFE, // bra self              0x11110
+        NOP,
+    ];
+    // (R15, R5 at the end): six calls, the last five patched when the stores reach the function.
+    for (r15, r5) in [(0x0001_8000, 12), (0x0001_1000, 2 + 5 * 10), (0x0001_0FF4, 2 + 5 * 10)] {
+        for (backend, no_hoist) in [(Backend::Cranelift, false), (Backend::Hand, false), (Backend::Hand, true)] {
+            NO_HOIST.with(|s| s.set(no_hoist));
+            let (cpu, _) = compare_on(
+                backend,
+                &[(0x1_1000, function.clone()), (0x1_1100, caller.clone())],
+                |cpu, _| {
+                    cpu.pc = 0x0001_1100;
+                    cpu.r[1] = 0x7505_7505; // add #5,r5 twice
+                    cpu.r[2] = 0x0009_000B; // rts; nop
+                    cpu.r[4] = 0x7505_7505;
+                    cpu.r[7] = 6;
+                    cpu.r[8] = 0x0001_1000;
+                    cpu.r[15] = r15;
+                },
+                200,
+            );
+            NO_HOIST.with(|s| s.set(false));
+            assert_eq!(cpu.r[5], r5, "{backend:?} with R15 = {r15:#x}");
+        }
+    }
+}
+
+/// A base register written between hoisted loads: `mov.l @r15+` moves the base within the checked
+/// range and `mov r6,r15` replaces it, so the loads after it need a check of their own (here at the
+/// end of RAM, where it misses).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn hoisted_loads_follow_writes_of_their_base_register() {
+    use crate::hand::NO_HOIST;
+
+    let code = vec![
+        0x51F0, // mov.l @(0,r15),r1     0x10000
+        0x65F6, // mov.l @r15+,r5        0x10002
+        0x52F1, // mov.l @(4,r15),r2     0x10004
+        0x6F63, // mov r6,r15            0x10006
+        0x53F1, // mov.l @(4,r15),r3     0x10008
+        0x54F0, // mov.l @(0,r15),r4     0x1000A
+        0x4710, // dt r7                 0x1000C
+        0x8BF7, // bf 0x10000            0x1000E
+        0xAFFE, // bra self              0x10010
+        NOP,
+    ];
+    for r6 in [0x0020_0200, 0x00FF_FFFC, 0x00FF_FFF8] {
+        for (backend, no_hoist) in [(Backend::Cranelift, false), (Backend::Hand, false), (Backend::Hand, true)] {
+            NO_HOIST.with(|s| s.set(no_hoist));
+            compare_on(
+                backend,
+                &[(0x0001_0000, code.clone())],
+                |cpu, bus| {
+                    cpu.r[6] = r6;
+                    cpu.r[7] = 8;
+                    cpu.r[15] = 0x0020_0100;
+                    for i in 0..4u32 {
+                        bus.write32(0x0020_0100 + 4 * i, 0x1111_1111 * (i + 1));
+                        bus.write32(0x0020_0200 + 4 * i, 0x0101_0101 * (i + 5));
+                    }
+                    bus.write32(0x00FF_FFF8, 0xAAAA_AAAA);
+                    bus.write32(0x00FF_FFFC, 0xBBBB_BBBB);
+                },
+                200,
+            );
+            NO_HOIST.with(|s| s.set(false));
+        }
+    }
+}
+
+/// Literal-pool constants that feed a load and a store address and a JSR target in a region, as
+/// constants the code knows at compile time. In the second run the called function stores a new
+/// target into the pool word: the store hits the code page, the region is dropped, and the next
+/// calls go to the new function.
+#[test]
+fn pool_constants_feed_addresses_and_jsr_targets_in_regions() {
+    let mut code = vec![
+        0xD105, // mov.l @(20,pc),r1     0x10000 -> 0x10018 (0x0020_0000)
+        0x6212, // mov.l @r1,r2          0x10002
+        0x1121, // mov.l r2,@(4,r1)      0x10004
+        0xD305, // mov.l @(20,pc),r3     0x10006 -> 0x1001C (0x0001_0040)
+        0x430B, // jsr @r3               0x10008
+        NOP,    // slot                  0x1000A
+        0x4710, // dt r7                 0x1000C
+        0x8BF7, // bf 0x10000            0x1000E
+        0xAFFE, // bra self              0x10010
+        NOP,    //                       0x10012
+        NOP,    //                       0x10014
+        NOP,    //                       0x10016
+        0x0000, // pool: 0x0020_0000     0x10018
+        0x0020, //                       0x1001A
+        0x0040, // pool: 0x0001_0040     0x1001C
+        0x0001, //                       0x1001E
+    ];
+    code.resize(0x20, NOP);
+    code.extend([
+        0x7501, // add #1,r5             0x10040
+        0x2A92, // mov.l r9,@r10         0x10042
+        0x000B, // rts                   0x10044
+        NOP,    //                       0x10046
+    ]);
+    code.resize(0x30, NOP);
+    code.extend([
+        0x7507, // add #7,r5             0x10060
+        0x000B, // rts                   0x10062
+        NOP,    //                       0x10064
+    ]);
+    // R10: a data word, or the pool word of the JSR target (which then becomes 0x0001_0060).
+    for r10 in [0x0020_0100, 0x0001_001C] {
+        let setup = |cpu: &mut Cpu, bus: &mut TestBus| {
+            cpu.r[7] = 30;
+            cpu.r[9] = 0x0001_0060;
+            cpu.r[10] = r10;
+            bus.write32(0x0020_0000, 0x1234_5678);
+        };
+        for backend in [Backend::Cranelift, Backend::Hand] {
+            let (cpu_i, bus_i, totals_i) = interpret_with(&[(0x1_0000, code.clone())], 600, setup);
+            let (mut cpu_j, bus_j) = start_state(&[(0x1_0000, code.clone())], &setup);
+            let mut host = TestHost { bus: bus_j, advances: Vec::new() };
+            let mut jit = Jit::with_backend(backend).expect("JIT");
+            jit.set_region_hot(TEST_REGION_HOT);
+            let totals_j = run_jit(&mut cpu_j, &mut host, &mut jit, 600);
+            assert_eq!(totals_i, totals_j, "{backend:?}, r10 {r10:#x}");
+            assert_eq!(format!("{cpu_i:?}"), format!("{cpu_j:?}"), "{backend:?}, r10 {r10:#x}");
+            assert!(bus_i.mem == host.bus.mem, "{backend:?}, r10 {r10:#x}: RAM differs");
+            assert!(jit.stats.regions_formed > 0, "{backend:?}, r10 {r10:#x}: no region");
+            assert_eq!(cpu_j.r[7], 0, "{backend:?}: the loop did not finish");
+        }
+    }
+}
+
 /// A helper step whose footprint is R1 alone (OCBI @R1) saves and reloads only R1 and the
 /// caller-saved pinned registers: the code is shorter than with every pinned register saved, and
 /// the run equals the interpreter's for random register contents, T and FR included.

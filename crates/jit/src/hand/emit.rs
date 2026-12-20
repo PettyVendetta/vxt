@@ -285,7 +285,9 @@ pub(crate) trait Emit {
     }
     /// SHAD (`arith`) or SHLD: `n` shifted left by `m & 31` when `m >= 0`, else right (arithmetic
     /// for SHAD) by `32 - (m & 31)` (a count of 32 gives all sign bits, or zero). `n` and `m` are
-    /// guest registers, possibly the same; may use `S(0)` and `S(1)`.
+    /// guest registers, possibly the same; may use `S(0)` and `S(1)`. arm64 overrides it with a
+    /// branch-free form; x86-64 keeps this one, since without BMI2 (not in the baseline) the count
+    /// must sit in cl and the branch-free form takes more instructions than it saves.
     fn shift_dynamic(&mut self, arith: bool, n: V, m: V) {
         let (done, negative) = (self.label(), self.label());
         let right = if arith { Alu::Sar } else { Alu::Shr };

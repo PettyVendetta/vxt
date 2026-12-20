@@ -280,9 +280,9 @@ impl Gen<'_> {
         match self.sites_of {
             Some((u, Some(next))) => {
                 self.sites_of = Some((u, Some(next + 1)));
-                if let Some(&site) = self.loop_sites[u].get(next)
-                    && self.kinds[site] == kind
-                {
+                let replayed = self.loop_sites[u].get(next).copied().filter(|&site| self.kinds[site] == kind);
+                debug_assert!(replayed.is_some(), "the steady copy of unit {u} differs from its loop at site {next}");
+                if let Some(site) = replayed {
                     return site;
                 }
                 // Not the original's site (never expected): a site of its own counts correctly.
@@ -429,7 +429,9 @@ impl Gen<'_> {
                     write: scan.has_write,
                     w_lo: scan.min_w_off,
                     w_hi: scan.max_w_end,
-                    two_pages: scan.has_write && i64::from(scan.max_w_end) - i64::from(scan.min_w_off) >= 4,
+                    // As `inline::check_ram_range`: `w_hi` is the last byte written, on another page
+                    // than the first byte's whenever the two differ.
+                    two_pages: scan.has_write && scan.max_w_end > scan.min_w_off,
                 };
                 self.e.check_range(V::G(Gr::R(reg as u8)), range, slot, miss);
                 self.addr.validate(reg, ValidatedBase::of(slot, scan));
