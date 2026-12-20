@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Module};
 
 use crate::Backend;
-use crate::code_cache::{Record, SavedEntry, WriterMsg};
+use crate::code_cache::{Record, SaveError, SavedEntry, Sink};
 use crate::codegen;
 use crate::hand::{self, arena::Arena};
 use crate::region::Region;
@@ -145,7 +145,7 @@ pub(crate) enum Source {
         /// The timing mode to generate code for (see `Jit::set_block_timing`).
         block_timing: bool,
         /// The code cache's sink, when the compiled code is to be saved.
-        save: Option<SyncSender<WriterMsg>>,
+        save: Option<Sink>,
     },
     /// Define the code saved in the cache, without compiling it.
     Saved(SavedEntry),
@@ -358,7 +358,7 @@ fn serve(jobs: &Receiver<Msg>, done: &Sender<Done>, stop: &AtomicBool, backend: 
 
 /// Make the code of one job in `t`: defined from the cache's saved code, or compiled from the
 /// region (and handed to the cache's writer when it is to be saved). Returns the result, whether the
-/// code was saved, and whether it was dropped because the writer's queue was full.
+/// code was saved, and whether it was dropped because the writer's backlog had no room for it.
 fn make(t: Target<'_>, name: &str, region: &Region, source: Source) -> (Result<Built, String>, bool, bool) {
     match source {
         Source::Saved(entry) => (define_saved_entry(t, name, &entry), false, false),
@@ -369,11 +369,11 @@ fn make(t: Target<'_>, name: &str, region: &Region, source: Source) -> (Result<B
             match build(t, name, region, hot, profile, block_timing, true) {
                 Ok((built, Some(code))) => {
                     let unit = &region.units[0];
-                    let rec = WriterMsg::Record(Record { pc: unit.pc, key: unit.key, steps: unit.steps.clone(), code });
-                    match tx.try_send(rec) {
+                    let rec = Record { pc: unit.pc, key: unit.key, steps: unit.steps.clone(), code };
+                    match tx.save(rec) {
                         Ok(()) => (Ok(built), true, false),
-                        Err(TrySendError::Full(_)) => (Ok(built), false, true),
-                        Err(TrySendError::Disconnected(_)) => (Ok(built), false, false),
+                        Err(SaveError::Full) => (Ok(built), false, true),
+                        Err(SaveError::Closed) => (Ok(built), false, false),
                     }
                 }
                 Ok((built, None)) => (Ok(built), false, false),

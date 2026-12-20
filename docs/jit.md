@@ -587,8 +587,10 @@ file once at start, after the JIT is set up for play (`engine::worker::attach_co
   open reads the file and writes nothing. The lock is held for the cache's life.
 * **Writer thread.** The writer appends the records it is sent, in batches, on a background thread
   (`sh4-jit-cache-writer`). A record that would take the file past 256 MiB is dropped, and the thread
-  keeps running, so a queued compaction still runs and the queue still drains. On open, a torn tail
-  (a short or corrupt last entry) is cut before the first append.
+  keeps running, so a queued compaction still runs and the queue still drains. The compile threads
+  never wait for the writer: a record that would take its backlog of unwritten records past 64 MiB
+  (`QUEUE_BYTES`, about twice a whole warm-up's records on x86-64) is dropped and counted in
+  `cache_dropped`. On open, a torn tail (a short or corrupt last entry) is cut before the first append.
 * **Compaction and the swap.** A file is worth compacting when it holds more than 1.5 times as many
   entries as distinct blocks, or when it is full (within 1 MiB of its cap, or the writer has dropped
   a record). The writer then writes one copy of each distinct block, the latest, the entries of the

@@ -19,10 +19,11 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -49,8 +50,13 @@ pub const CRANELIFT_VERSION: &str = "0.138.0";
 
 const MAGIC: &[u8; 8] = b"VXTJITC1";
 const HEADER_LEN: usize = 32;
-/// Records the writer may hold before a sender waits.
-const QUEUE: usize = 1024;
+/// Bytes of records (see [`backlog_bytes`]) sent to the writer and not yet written. A compile worker
+/// never waits for the writer: a record that would take the backlog past this is dropped (see
+/// [`Sink::save`]). With the hand-written backend a cold start's warm-up sends about 19 100 records,
+/// 23 MB of them on arm64 and 35 MB on x86-64 (Rosetta), faster than the writer appends them (the
+/// backlog peaked at 5 MB and 17 MB). The cap holds a whole warm-up even if the writer wrote
+/// nothing meanwhile, and bounds the memory a stalled writer can hold.
+const QUEUE_BYTES: usize = 64 << 20;
 /// Records the writer encodes into one `write_all`.
 const BATCH: usize = 256;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -227,6 +233,59 @@ pub struct Record {
     pub code: SavedCode,
 }
 
+/// Why [`Sink::save`] did not hand a record to the writer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveError {
+    /// The writer's backlog has no room for the record: it is dropped.
+    Full,
+    /// The writer has stopped.
+    Closed,
+}
+
+/// Where compiled blocks are sent to be saved: a handle on the writer thread's queue and on the
+/// count of bytes in it. Clones share both.
+#[derive(Clone)]
+pub(crate) struct Sink {
+    tx: Sender<WriterMsg>,
+    /// Bytes of the records sent and not yet written ([`backlog_bytes`]); the writer subtracts them.
+    backlog: Arc<AtomicUsize>,
+}
+
+impl Sink {
+    /// Hand `rec` to the writer without waiting: when it would take the writer's backlog past
+    /// [`QUEUE_BYTES`], the record is dropped ([`SaveError::Full`]).
+    pub(crate) fn save(&self, rec: Record) -> Result<(), SaveError> {
+        let bytes = backlog_bytes(&rec);
+        let room = self.backlog.try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            held.checked_add(bytes).filter(|&total| total <= QUEUE_BYTES)
+        });
+        if room.is_err() {
+            return Err(SaveError::Full);
+        }
+        self.tx.send(WriterMsg::Record(rec)).map_err(|_| {
+            self.backlog.fetch_sub(bytes, Ordering::AcqRel);
+            SaveError::Closed
+        })
+    }
+
+    /// Wait until the writer's backlog has room for `rec` (tests only).
+    #[cfg(test)]
+    fn wait_for_room(&self, rec: &Record) {
+        while self.backlog.load(Ordering::Acquire) + backlog_bytes(rec) > QUEUE_BYTES {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// The bytes a record holds while it waits for the writer: its code, steps and relocations, and the
+/// record itself.
+fn backlog_bytes(rec: &Record) -> usize {
+    size_of::<Record>()
+        + rec.code.bytes.len()
+        + rec.steps.len() * size_of::<StepInfo>()
+        + rec.code.relocs.len() * size_of::<SavedReloc>()
+}
+
 /// What the writer thread is sent: a record to append, or a request to compact the file, with the
 /// `(pc, key)` pairs whose entries the compacted file should hold first, and a test gate (see `CopyGate`).
 pub(crate) enum WriterMsg {
@@ -298,7 +357,7 @@ pub struct CodeCache {
 
 /// The writer thread and what keeps the file to itself.
 struct Writer {
-    tx: Option<SyncSender<WriterMsg>>,
+    tx: Option<Sink>,
     handle: Option<JoinHandle<()>>,
     _lock: Option<File>,
 }
@@ -379,23 +438,23 @@ impl CodeCache {
     /// Ask the writer to compact the file in the background. It writes `<path>.new` with one copy of each
     /// distinct `(pc, key, steps)` (the latest), the entries of `keep_first` first, and stops before
     /// [`MAX_FILE_BYTES`]. This session keeps its file and map; the next writable open swaps the new file
-    /// in. Never blocks: when the writer's queue is full the request is dropped. Does nothing on a
-    /// read-only cache.
+    /// in. Never blocks: the request waits in the writer's queue behind the records sent before it.
+    /// Does nothing on a read-only cache.
     pub fn compact_in_background(&self, keep_first: HashSet<(u32, Key)>) {
         let Some(tx) = self.writer.as_ref().and_then(|writer| writer.tx.as_ref()) else { return };
-        let _ = tx.try_send(WriterMsg::Compact(keep_first, None));
+        let _ = tx.tx.send(WriterMsg::Compact(keep_first, None));
     }
 
     /// Like [`CodeCache::compact_in_background`], with the copy held at `gate` (tests only).
     #[cfg(test)]
     fn compact_gated(&self, keep_first: HashSet<(u32, Key)>, gate: Arc<CopyGate>) {
         let Some(tx) = self.writer.as_ref().and_then(|writer| writer.tx.as_ref()) else { return };
-        let _ = tx.try_send(WriterMsg::Compact(keep_first, Some(gate)));
+        let _ = tx.tx.send(WriterMsg::Compact(keep_first, Some(gate)));
     }
 
-    /// The channel records are sent on, or `None` when the cache is read-only. Drop every clone
+    /// The sink records are sent through, or `None` when the cache is read-only. Drop every clone
     /// before the cache: dropping the cache waits for the writer, which waits for the clones.
-    pub(crate) fn sink(&self) -> Option<SyncSender<WriterMsg>> {
+    pub(crate) fn sink(&self) -> Option<Sink> {
         self.writer.as_ref()?.tx.clone()
     }
 }
@@ -470,7 +529,9 @@ fn open_with(path: &Path, key: CodeKey, backend: Backend, block_timing: bool, ca
     if !writable || file.seek(SeekFrom::Start(size)).is_err() {
         return cache;
     }
-    let (tx, rx) = sync_channel::<WriterMsg>(QUEUE);
+    let (tx, rx) = channel::<WriterMsg>();
+    let backlog = Arc::new(AtomicUsize::new(0));
+    let held = Arc::clone(&backlog);
     let new_path = with_suffix(path, ".new");
     let tmp_path = with_suffix(path, ".new.tmp");
     let at_cap = Arc::clone(&cache.at_cap);
@@ -478,10 +539,10 @@ fn open_with(path: &Path, key: CodeKey, backend: Backend, block_timing: bool, ca
         let mut file = file;
         background_qos();
         let target = Compaction { new_path: &new_path, tmp_path: &tmp_path, key, mac, stop: &stop_compaction };
-        write_loop(&mut file, &rx, size, cap, &at_cap, &target);
+        write_loop(&mut file, &rx, &held, size, cap, &at_cap, &target);
     });
     if let Ok(handle) = spawned {
-        cache.writer = Some(Writer { tx: Some(tx), handle: Some(handle), _lock: lock });
+        cache.writer = Some(Writer { tx: Some(Sink { tx, backlog }), handle: Some(handle), _lock: lock });
     }
     cache
 }
@@ -631,10 +692,12 @@ struct Compaction<'a> {
 /// The writer thread: appends the records it is sent, in batches of one `write_all` each, and compacts
 /// the file when it is sent a compaction request, until a write fails. A record that would take the file
 /// past `cap` is dropped and `at_cap` is set; the thread goes on handling messages, so a compaction still
-/// runs and the queue still drains. Messages are handled in the order sent.
+/// runs and the queue still drains. Messages are handled in the order sent. The bytes of each batch's
+/// records come off `backlog` once the batch is written (or dropped at the cap).
 fn write_loop(
     file: &mut File,
     rx: &Receiver<WriterMsg>,
+    backlog: &AtomicUsize,
     mut size: u64,
     cap: u64,
     at_cap: &AtomicBool,
@@ -663,7 +726,9 @@ fn write_loop(
                 batch.clear();
                 let mut next = Some(first);
                 let mut taken = 0;
+                let mut held = 0;
                 while let Some(rec) = next.take() {
+                    held += backlog_bytes(&rec);
                     if let Some(entry) = encode(&rec, &target.mac) {
                         let total = size + entry.len() as u64;
                         if total > cap {
@@ -686,7 +751,9 @@ fn write_loop(
                         Err(_) => break,
                     }
                 }
-                if file.write_all(&batch).is_err() {
+                let written = file.write_all(&batch);
+                backlog.fetch_sub(held, Ordering::AcqRel);
+                if written.is_err() {
                     return;
                 }
             }
@@ -1008,7 +1075,8 @@ mod tests {
         let cache = CodeCache::open(path, key, Backend::Cranelift, true, TEST_MAC);
         let tx = cache.sink().expect("writable");
         for rec in records {
-            tx.send(WriterMsg::Record(rec)).expect("writer alive");
+            tx.wait_for_room(&rec);
+            tx.save(rec).expect("writer alive");
         }
         drop(tx);
     }
@@ -1072,7 +1140,7 @@ mod tests {
         assert_eq!(cache.len(), 2);
         assert!(cache.is_writable());
         let tx = cache.sink().expect("writable");
-        tx.send(WriterMsg::Record(record(3))).expect("writer alive");
+        tx.save(record(3)).expect("writer alive");
         drop(tx);
         drop(cache);
         let cache = CodeCache::open(&dir.file(), key, Backend::Cranelift, true, TEST_MAC);
@@ -1138,7 +1206,7 @@ mod tests {
         let tx = cache.sink().expect("writable");
         for _ in 0..5 {
             // The writer may already have stopped at the cap, so a send can fail.
-            let _ = tx.send(WriterMsg::Record(record(0)));
+            let _ = tx.save(record(0));
         }
         drop(tx);
         drop(cache);
@@ -1155,7 +1223,7 @@ mod tests {
         let cache = CodeCache::open_with_cap(&dir.file(), key, Backend::Cranelift, true, cap, TEST_MAC);
         let tx = cache.sink().expect("writable");
         for _ in 0..10 {
-            tx.send(WriterMsg::Record(record(0))).expect("writer alive");
+            tx.save(record(0)).expect("writer alive");
         }
         drop(tx);
         let started = Instant::now();
@@ -1170,7 +1238,7 @@ mod tests {
         assert_eq!(cache.len(), 1, "the compacted copy holds one copy of record 0");
         assert!(!with_suffix(&dir.file(), ".new").exists(), "the copy was adopted");
         let tx = cache.sink().expect("writable");
-        tx.send(WriterMsg::Record(record(1))).expect("writer alive");
+        tx.save(record(1)).expect("writer alive");
         drop(tx);
         drop(cache);
         let cache = CodeCache::open_with_cap(&dir.file(), key, Backend::Cranelift, true, cap, TEST_MAC);
@@ -1212,6 +1280,40 @@ mod tests {
         assert!(cache.is_empty());
     }
 
+    /// The compile workers never wait for the writer, so its backlog is bounded by bytes: a warm-up
+    /// burst of many small records is kept whole while the writer is busy, and only a record that
+    /// would take the backlog past [`QUEUE_BYTES`] is dropped.
+    #[test]
+    fn the_writer_backlog_is_bounded_by_bytes_not_records() {
+        let dir = TempDir::new("backlog");
+        let key = CodeKey(7);
+        let cache = CodeCache::open(&dir.file(), key, Backend::Cranelift, true, TEST_MAC);
+        // Hold the writer inside a compaction, so nothing drains while the records are sent.
+        let gate = Arc::new(CopyGate::default());
+        cache.compact_gated(HashSet::new(), Arc::clone(&gate));
+        let started = Instant::now();
+        while !gate.entered.load(Ordering::Acquire) {
+            assert!(started.elapsed() < Duration::from_secs(10), "the writer never started the copy");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let sink = cache.sink().expect("writable");
+        // Far more records than a burst of compiles used to fit, in far fewer bytes than the cap.
+        let n = 3000;
+        for i in 0..n {
+            assert_eq!(sink.save(record(i)), Ok(()), "record {i} was dropped");
+        }
+        // A record with more code than the backlog has room for is dropped.
+        let mut big = record(n);
+        big.code.bytes = vec![0; QUEUE_BYTES];
+        assert_eq!(sink.save(big), Err(SaveError::Full));
+        gate.open.store(true, Ordering::Release);
+        drop(sink);
+        cache.close_after_queue();
+        let written: u64 = (0..n).map(|i| entry_len(i) as u64).sum();
+        let len = fs::metadata(dir.file()).expect("file").len();
+        assert_eq!(len, HEADER_LEN as u64 + written, "every record under the cap is written");
+    }
+
     #[test]
     fn dropping_finishes_queued_appends() {
         let dir = TempDir::new("queued");
@@ -1219,7 +1321,7 @@ mod tests {
         let cache = CodeCache::open(&dir.file(), key, Backend::Cranelift, true, TEST_MAC);
         let tx = cache.sink().expect("writable");
         for i in 0..200 {
-            tx.send(WriterMsg::Record(record(i))).expect("queued");
+            tx.save(record(i)).expect("queued");
         }
         drop(tx);
         drop(cache);

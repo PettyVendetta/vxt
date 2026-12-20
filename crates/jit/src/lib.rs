@@ -228,7 +228,7 @@ pub struct Stats {
     pub cache_rejects: u64,
     /// Compiled blocks handed to the code cache's writer.
     pub cache_saved: u64,
-    /// Compiled blocks not handed to the code cache's writer because its queue was full.
+    /// Compiled blocks not handed to the code cache's writer because its backlog had no room for them.
     pub cache_dropped: u64,
 }
 
