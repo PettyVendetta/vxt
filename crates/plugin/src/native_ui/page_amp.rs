@@ -13,7 +13,7 @@
     reason = "envelope and drag maths on bounded 0..=127 values and small screen coordinates"
 )]
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Vec2};
+use nih_plug_egui::egui::{self, Align2, Color32, Pos2, Rect, Sense, Vec2};
 use vxt_engine::synth_state::{
     EnvState, LFO_WAVES, LfoState, SynthCatalog, addr_env, addr_lfo, addr_zone, dt1_biased, dt1_nib2, dt1_u7,
 };
@@ -22,6 +22,29 @@ use super::kit::{self, RingSize, RingSpec};
 use super::theme::{self, font_mono};
 use super::typed;
 use super::{NativeAction, NativeUiState};
+
+/// Gap from a big numeral's caption to the numeral's centre, plus the numeral's size times this.
+const NUMERAL_GAP: f32 = 16.0;
+/// Size of the quiet readouts' numerals: the kit's `VALUE_XL`.
+const READOUT_SIZE: f32 = 24.0;
+/// Size of the big ADSR numerals on AMP (twice the old 56).
+pub(super) const ADSR_SIZE: f32 = 112.0;
+
+/// Caption in the kit's caption type, drawn at `pos`. Returns the drawn rect.
+pub(super) fn caption(painter: &egui::Painter, pos: Pos2, align: Align2, text: &str, color: Color32) -> Rect {
+    zerosize_ui::paint_tracked(painter, pos, align, text, zerosize_ui::Type::CAPTION, color)
+}
+
+/// The rect `style` text takes when drawn as `text` at `pos` with `align`, without drawing it.
+pub(super) fn text_box(painter: &egui::Painter, pos: Pos2, align: Align2, text: &str, style: zerosize_ui::Type) -> Rect {
+    let height = painter.fonts(|f| f.row_height(&zerosize_ui::text::resolve(f, style.font())));
+    align.anchor_size(pos, Vec2::new(zerosize_ui::tracked_width(painter, style, text), height))
+}
+
+/// A wave or type name in the kit's title type, shrunk and then cut to fit `max_w`.
+pub(super) fn name_fit(painter: &egui::Painter, text: &str, max_w: f32) -> (String, zerosize_ui::Type) {
+    zerosize_ui::text::fit(painter, zerosize_ui::Type::TITLE, text, max_w, 36.0)
+}
 
 /// Which envelope an edit targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,8 +309,8 @@ pub(super) fn big_value(
     size: f32,
 ) -> Option<i32> {
     let painter = ui.painter();
-    let _ = kit::spaced_label(painter, origin, Align2::LEFT_CENTER, label, 7.5, 1.2, theme::INK_SEC);
-    let numeral_y = origin.y + 12.0 + size * 0.55;
+    let _ = caption(painter, origin, Align2::LEFT_CENTER, label, theme::INK_SEC);
+    let numeral_y = origin.y + NUMERAL_GAP + size * 0.55;
     let hit = Rect::from_min_max(Pos2::new(origin.x, origin.y + 8.0), Pos2::new(origin.x + width, numeral_y + size * 0.5));
     let d = drag_value(ui, id, hit, value, range.0, range.1, default);
     let shown = d.value.unwrap_or(value);
@@ -324,12 +347,12 @@ pub(super) fn readout(
     signed: bool,
 ) -> Option<i32> {
     let painter = ui.painter();
-    let _ = kit::spaced_label(painter, origin, Align2::LEFT_CENTER, label, 7.5, 1.2, theme::INK_SEC);
-    let hit = Rect::from_min_size(Pos2::new(origin.x, origin.y + 7.0), Vec2::new(64.0, 24.0));
+    let _ = caption(painter, origin, Align2::LEFT_CENTER, label, theme::INK_SEC);
+    let hit = Rect::from_min_size(Pos2::new(origin.x, origin.y + 18.0), Vec2::new(96.0, 32.0));
     let d = drag_value(ui, id, hit, value, range.0, range.1, default);
     let shown = d.value.unwrap_or(value);
-    let numeral_at = Pos2::new(origin.x, origin.y + 19.0);
-    let at = kit::numeral_rect(ui.painter(), numeral_at, Align2::LEFT_CENTER, &shown_text(value, signed), 15.0);
+    let numeral_at = Pos2::new(origin.x, origin.y + 34.0);
+    let at = kit::numeral_rect(ui.painter(), numeral_at, Align2::LEFT_CENTER, &shown_text(value, signed), READOUT_SIZE);
     let picked = numeral_entry(ui, id, at, value, range, &|v| shown_text(v, signed), d.double_clicked);
     if typed::is_open(ui.ctx(), drag_key(ui, id)) {
         return picked;
@@ -343,7 +366,7 @@ pub(super) fn readout(
     };
     let text = shown_text(shown, signed);
     let painter = ui.painter();
-    painter.text(Pos2::new(origin.x, origin.y + 19.0), Align2::LEFT_CENTER, text, font_mono(painter, 15.0), color);
+    painter.text(numeral_at, Align2::LEFT_CENTER, text, font_mono(painter, READOUT_SIZE), color);
     picked.or(d.value)
 }
 
@@ -370,10 +393,11 @@ pub(super) fn lfo_snapshot(state: &NativeUiState, src: LfoSrc) -> LfoState {
 }
 
 
-/// Draw the AMP page inside `rect` (592 × 400 content area, below the page top padding).
+/// Draw the AMP page inside `rect` (1200 × 780 content area, below the page top padding).
 ///
-/// Rhythm, relative to the top: the switch row (0), the envelope well (32–160), its A D S R numerals
-/// (176), the LEVEL and PAN rings (256–336), a hairline at 348 and the TVA LFO row (360–386).
+/// Rhythm, relative to the top: the switch row (0–36), the envelope well (56–296), its A D S R numerals
+/// (328, 112 px), the LEVEL and PAN rings and the zone sends (488–624), a hairline at 646 and the TVA LFO
+/// row (664–716).
 pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: Option<&SynthCatalog>, actions: &mut Vec<NativeAction>) {
     let z = state.active_zone;
     let zi = usize::from(z);
@@ -384,16 +408,16 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let top = rect.top();
 
     // 1. Header: the TVA switch and the caption of the hero
-    let tog = Rect::from_min_size(Pos2::new(left, top), Vec2::new(88.0, 20.0));
+    let tog = Rect::from_min_size(Pos2::new(left, top), Vec2::new(160.0, 36.0));
     if kit::toggle(ui, "amp_tva", tog, if zs.tva_sw { "TVA ON" } else { "TVA OFF" }, zs.tva_sw) {
         let next = !zs.tva_sw;
         state.local.zones[zi].tva_sw = next;
         state.emit(actions, dt1_u7(addr_zone(z, 0x06), u8::from(next)));
     }
-    let _ = kit::spaced_label(ui.painter(), Pos2::new(left + 104.0, top + 10.0), Align2::LEFT_CENTER, "TVA ENVELOPE", 8.0, 1.6, theme::INK_SEC);
+    let _ = caption(ui.painter(), Pos2::new(left + 184.0, top + 18.0), Align2::LEFT_CENTER, "TVA ENVELOPE", theme::INK_SEC);
 
     // 2. Hero: the TVA envelope across the full width, draggable nodes
-    let well = Rect::from_min_max(Pos2::new(left, top + 32.0), Pos2::new(right, top + 160.0));
+    let well = Rect::from_min_max(Pos2::new(left, top + 56.0), Pos2::new(right, top + 296.0));
     env_well(ui, "amp_env", well, state, actions, EnvSrc::Tva);
 
     // 3. A D S R as big numerals under the graph
@@ -406,20 +430,20 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         ("RELEASE", EnvField::Release, i32::from(env.release), i32::from(loaded.tva_env.release)),
     ];
     for (i, (label, field, value, default)) in fields.into_iter().enumerate() {
-        let origin = Pos2::new(left + slot_w * i as f32, top + 176.0);
+        let origin = Pos2::new(left + slot_w * i as f32, top + 328.0);
         let id = format!("amp_env_{i}");
-        if let Some(v) = big_value(ui, &id, origin, slot_w - 16.0, label, value, (0, 127), default, 56.0) {
+        if let Some(v) = big_value(ui, &id, origin, slot_w - 24.0, label, value, (0, 127), default, ADSR_SIZE) {
             let bytes = write_env(state, EnvSrc::Tva, field, v);
             state.emit(actions, bytes);
         }
     }
 
     // 4. LEVEL and PAN as rings, the zone sends as small rings
-    let ring_top = top + 256.0;
+    let ring_top = top + 488.0;
     let ring_w = rect.width() / 5.0;
     // Large rings start at the row top; small ones are centred on the same axis.
     let slot = |i: usize, size: RingSize| {
-        let top = if size == RingSize::Large { ring_top } else { ring_top + 10.0 };
+        let top = if size == RingSize::Large { ring_top } else { ring_top + (RingSize::Large.diameter() - size.diameter()) / 2.0 };
         Rect::from_min_size(Pos2::new(left + ring_w * i as f32, top), Vec2::new(ring_w, size.slot_height()))
     };
 
@@ -447,28 +471,28 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     }
 
     // 5. TVA LFO as a quiet row at the bottom
-    let sep_y = top + 348.0;
+    let sep_y = top + 646.0;
     ui.painter().line_segment([Pos2::new(left, sep_y), Pos2::new(right, sep_y)], egui::Stroke::new(1.0_f32, theme::HAIRLINE));
-    let _ = kit::spaced_label(ui.painter(), Pos2::new(left, top + 360.0), Align2::LEFT_CENTER, "TVA LFO", 7.5, 1.2, theme::INK_SEC);
-    lfo_wave_row(ui, "amp_lfo_wave", Pos2::new(left, top + 378.0), zerosize_ui::Type::SEGMENT, state, actions, LfoSrc::Tva);
+    let _ = caption(ui.painter(), Pos2::new(left, top + 664.0), Align2::LEFT_CENTER, "TVA LFO", theme::INK_SEC);
+    lfo_wave_row(ui, "amp_lfo_wave", Pos2::new(left, top + 696.0), zerosize_ui::Type::SEGMENT, state, actions, LfoSrc::Tva);
 
     let lfo = lfo_snapshot(state, LfoSrc::Tva);
-    let rate_at = Pos2::new(left + 300.0, top + 360.0);
+    let rate_at = Pos2::new(left + 600.0, top + 664.0);
     if let Some(v) = readout(ui, "amp_lfo_rate", rate_at, "RATE", i32::from(lfo.rate), (0, 127), i32::from(loaded.tva_lfo.rate), false) {
         let bytes = write_lfo(state, LfoSrc::Tva, LfoField::Rate, v);
         state.emit(actions, bytes);
     }
-    let delay_at = Pos2::new(left + 372.0, top + 360.0);
+    let delay_at = Pos2::new(left + 712.0, top + 664.0);
     if let Some(v) = readout(ui, "amp_lfo_delay", delay_at, "DELAY", i32::from(lfo.delay), (0, 127), i32::from(loaded.tva_lfo.delay), false) {
         let bytes = write_lfo(state, LfoSrc::Tva, LfoField::Delay, v);
         state.emit(actions, bytes);
     }
-    let depth_at = Pos2::new(left + 444.0, top + 360.0);
+    let depth_at = Pos2::new(left + 824.0, top + 664.0);
     if let Some(v) = readout(ui, "amp_lfo_depth", depth_at, "LVL DEPTH", i32::from(zs.tva_lvl_lfo), (-63, 63), i32::from(loaded.tva_lvl_lfo), true) {
         let bytes = lvl_lfo_write(state, v);
         state.emit(actions, bytes);
     }
-    let sync = Rect::from_min_size(Pos2::new(right - 72.0, top + 368.0), Vec2::new(72.0, 20.0));
+    let sync = Rect::from_min_size(Pos2::new(right - 168.0, top + 664.0), Vec2::new(168.0, 36.0));
     if kit::toggle(ui, "amp_lfo_sync", sync, "KEY SYNC", lfo.key_sync) {
         let bytes = write_lfo(state, LfoSrc::Tva, LfoField::KeySync, i32::from(!lfo.key_sync));
         state.emit(actions, bytes);
@@ -583,9 +607,9 @@ mod tests {
     /// Top-left of the readout and of the wide numeral under test.
     const ORIGIN: Pos2 = Pos2::new(200.0, 200.0);
 
-    /// The readout's drag target: 64 × 24 under its caption.
+    /// The readout's drag target: its numeral's centre, 96 × 32 under its caption.
     fn readout_hit() -> Pos2 {
-        Pos2::new(ORIGIN.x + 32.0, ORIGIN.y + 19.0)
+        Pos2::new(ORIGIN.x + 48.0, ORIGIN.y + 34.0)
     }
 
     /// The envelope-number readout for LVL DEPTH (`-63..=63`, signed) showing `value`.
@@ -595,7 +619,7 @@ mod tests {
 
     /// The wide numeral of the drag tests, showing `value`.
     fn wide_numeral(ui: &mut egui::Ui, value: i32) -> Option<i32> {
-        big_value(ui, "drag_open", ORIGIN, 160.0, "LEVEL", value, (0, 127), 0, 56.0)
+        big_value(ui, "drag_open", ORIGIN, 160.0, "LEVEL", value, (0, 127), 0, ADSR_SIZE)
     }
 
     #[test]
@@ -623,8 +647,8 @@ mod tests {
     fn the_open_field_is_centred_on_the_numeral() {
         let mut s = Screen::new();
         let numeral_centre = |s: &mut Screen, draw: &dyn Fn(&mut egui::Ui) -> Rect| s.frame(vec![], Modifiers::NONE, |ui| draw(ui).center());
-        let readout_text = Pos2::new(ORIGIN.x, ORIGIN.y + 19.0);
-        let want = numeral_centre(&mut s, &|ui| kit::numeral_rect(ui.painter(), readout_text, Align2::LEFT_CENTER, "-12", 15.0));
+        let readout_text = Pos2::new(ORIGIN.x, ORIGIN.y + 34.0);
+        let want = numeral_centre(&mut s, &|ui| kit::numeral_rect(ui.painter(), readout_text, Align2::LEFT_CENTER, "-12", READOUT_SIZE));
         s.frame(vec![], Modifiers::NONE, |ui| depth_readout(ui, -12));
         s.frame(click(readout_hit(), Modifiers::NONE), Modifiers::NONE, |ui| depth_readout(ui, -12));
         s.frame(click(readout_hit(), Modifiers::NONE), Modifiers::NONE, |ui| depth_readout(ui, -12));
@@ -637,9 +661,9 @@ mod tests {
         let mut s = Screen::new();
         s.frame(vec![], Modifiers::NONE, |ui| wide_numeral(ui, 64)); // lays the numeral out
         let want = s.frame(vec![], Modifiers::NONE, |ui| {
-            kit::numeral_rect(ui.painter(), Pos2::new(ORIGIN.x, ORIGIN.y + 12.0 + 56.0 * 0.55), Align2::LEFT_CENTER, "64", 56.0).center()
+            kit::numeral_rect(ui.painter(), Pos2::new(ORIGIN.x, ORIGIN.y + NUMERAL_GAP + ADSR_SIZE * 0.55), Align2::LEFT_CENTER, "64", ADSR_SIZE).center()
         });
-        let centre = Pos2::new(ORIGIN.x + 80.0, ORIGIN.y + 39.0);
+        let centre = Pos2::new(ORIGIN.x + 80.0, ORIGIN.y + NUMERAL_GAP + ADSR_SIZE * 0.55);
         s.frame(click(centre, Modifiers::NONE), Modifiers::NONE, |ui| wide_numeral(ui, 64));
         s.frame(click(centre, Modifiers::NONE), Modifiers::NONE, |ui| wide_numeral(ui, 64));
         let field = typed::field_rect(&s.ctx).expect("the field is open");
@@ -652,7 +676,7 @@ mod tests {
     fn drag_inside_an_open_field_sends_nothing() {
         let mut s = Screen::new();
         s.frame(vec![], Modifiers::NONE, |ui| wide_numeral(ui, 64)); // lays the numeral out
-        let centre = Pos2::new(ORIGIN.x + 80.0, ORIGIN.y + 39.0);
+        let centre = Pos2::new(ORIGIN.x + 80.0, ORIGIN.y + NUMERAL_GAP + ADSR_SIZE * 0.55);
         s.frame(click(centre, Modifiers::NONE), Modifiers::NONE, |ui| wide_numeral(ui, 64));
         assert_eq!(s.frame(click(centre, Modifiers::NONE), Modifiers::NONE, |ui| wide_numeral(ui, 64)), None, "the double-click opens the field");
         let centre = typed::field_rect(&s.ctx).expect("the field is open").center();

@@ -20,7 +20,7 @@ use vxt_engine::synth_state::{COSM_TYPES, CosmState, SynthCatalog, TVF_MODES, ad
 
 use super::kit::{self, RingSize, RingSpec};
 use super::page_amp::{self, EnvSrc, LfoField, LfoSrc};
-use super::theme::{self, font_ui_bold};
+use super::theme;
 use super::{CosmSel, NativeAction, NativeUiState, typed};
 
 /// Filter-type layout: which parameters form the curve and whether the mode is a named segment.
@@ -263,11 +263,11 @@ fn response_curve(
     changed
 }
 
-/// Draw the FILTER page inside `rect` (592 × 400 content area, below the page top padding).
+/// Draw the FILTER page inside `rect` (1200 × 780 content area, below the page top padding).
 ///
-/// Rhythm, relative to the top, in 8 px steps with 20–24 px between groups: the selector row (0), the
-/// type name (56), the favourites (96), the hero (120–216), the small rings (240–296), then the COSM
-/// envelope and LFO band (316–384).
+/// Rhythm, relative to the top: the selector row (0–48) with the COSM switch, the type name (96), the
+/// favourites (136), the readouts (172), the hero (190–350), the small rings (368–480), then the COSM
+/// envelope and LFO band (520–660).
 #[allow(clippy::too_many_lines, reason = "one screen: header, curve or rings, envelope and LFO laid out in order")]
 pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: Option<&SynthCatalog>, actions: &mut Vec<NativeAction>) {
     let (row, _body) = super::selector_row(rect);
@@ -283,7 +283,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let top = rect.top();
 
     // Switch, top right of the selector row
-    let sw = Rect::from_min_size(Pos2::new(right - 88.0, row.top() + 2.0), Vec2::new(88.0, 20.0));
+    let sw = Rect::from_min_size(Pos2::new(right - 160.0, row.top() + 6.0), Vec2::new(160.0, 36.0));
     if kit::toggle(ui, "filter_sw", sw, if cosm.sw { "COSM ON" } else { "COSM OFF" }, cosm.sw) {
         let on = !cosm.sw;
         let bytes = write_cosm_sw(state, cosm2, on);
@@ -293,11 +293,11 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     // Type name big, with prev/next chevrons on the right edge
     let type_idx = usize::from(cosm.cosm_type).min(COSM_TYPES.len() - 1);
     let count = COSM_TYPES.len();
-    let name_y = top + 56.0;
+    let name_y = top + 96.0;
     let cname = COSM_TYPES[type_idx];
     let painter = ui.painter().clone();
-    let (shown, size) = kit::fit_name(&painter, cname, right - left - 72.0, 32.0, 18.0);
-    let name_at = kit::text_rect(&painter, Pos2::new(left, name_y), Align2::LEFT_CENTER, &shown, font_ui_bold(&painter, size));
+    let (shown, style) = page_amp::name_fit(&painter, cname, right - left - 200.0);
+    let name_at = page_amp::text_box(&painter, Pos2::new(left, name_y), Align2::LEFT_CENTER, &shown, style);
     // The type name types in by double-click, like the chorus and reverb names; Enter sets the type.
     let name_resp = ui.interact(name_at, ui.id().with(("filter_name", cosm2)), Sense::click());
     let type_label = |v: i32| COSM_TYPES.get(v as usize).copied().unwrap_or("").to_owned();
@@ -308,13 +308,13 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         state.emit(actions, bytes);
     }
     if !type_entry.editing {
-        painter.text(Pos2::new(left, name_y), Align2::LEFT_CENTER, &shown, font_ui_bold(&painter, size), theme::INK);
+        zerosize_ui::paint_tracked(&painter, Pos2::new(left, name_y), Align2::LEFT_CENTER, &shown, style, theme::INK);
     }
     for (id, dir, c_x, next) in [
-        ("filter_prev", -1i8, right - 40.0, if type_idx == 0 { count - 1 } else { type_idx - 1 }),
-        ("filter_next", 1i8, right - 14.0, (type_idx + 1) % count),
+        ("filter_prev", -1i8, right - 64.0, if type_idx == 0 { count - 1 } else { type_idx - 1 }),
+        ("filter_next", 1i8, right - 24.0, (type_idx + 1) % count),
     ] {
-        let hit = Rect::from_center_size(Pos2::new(c_x, name_y), Vec2::new(20.0, 28.0));
+        let hit = Rect::from_center_size(Pos2::new(c_x, name_y), Vec2::new(28.0, 40.0));
         let resp = ui.interact(hit, ui.id().with(id), Sense::click());
         let col = if resp.hovered() { theme::INK } else { theme::INK_SEC };
         kit::draw_chevron(ui.painter(), hit.center(), dir, col);
@@ -327,7 +327,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     // Favourite types as a segment under the name
     let fav_names: Vec<&str> = FAVOURITES.iter().map(|f| f.0).collect();
     let selected = FAVOURITES.iter().position(|f| f.1 == cosm.cosm_type).unwrap_or(usize::MAX);
-    if let Some(i) = kit::segment(ui, "filter_fav", Pos2::new(left, top + 96.0), &fav_names, selected, zerosize_ui::Type::SEGMENT) {
+    if let Some(i) = kit::segment(ui, "filter_fav", Pos2::new(left, top + 136.0), &fav_names, selected, zerosize_ui::Type::SEGMENT) {
         let bytes = write_cosm_type(state, cosm2, FAVOURITES[i].1);
         state.emit(actions, bytes);
     }
@@ -338,8 +338,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let map = filter_map(cosm.cosm_type);
     let mut hidden: Vec<usize> = Vec::new();
     if let Some(m) = &map {
-        let hero = Rect::from_min_max(Pos2::new(left, top + 120.0), Pos2::new(right, top + 216.0));
-        let plot = Rect::from_min_max(Pos2::new(left, top + 136.0), Pos2::new(right, top + 216.0));
+        let hero = Rect::from_min_max(Pos2::new(left, top + 190.0), Pos2::new(right, top + 350.0));
+        let plot = Rect::from_min_max(Pos2::new(left, top + 200.0), Pos2::new(right, top + 350.0));
         if let Some((cut, reso)) = response_curve(ui, hero, plot, &cosm, m) {
             for (pidx, v, cur) in [(m.cutoff, cut, cosm.params[m.cutoff]), (m.reso, reso, cosm.params[m.reso])] {
                 if i32::from(cur) != v {
@@ -351,14 +351,14 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         let cut = i32::from(cosm.params[m.cutoff]);
         let reso = i32::from(cosm.params[m.reso]);
         // `CUTOFF n    RESO n`: each number types in by double-click; Alt-click returns it to the loaded value.
-        let line_y = top + 124.0;
+        let line_y = top + 172.0;
         let painter = ui.painter().clone();
         let mut x = left;
-        for (label, pidx, value) in [("CUTOFF ", m.cutoff, cut), ("    RESO ", m.reso, reso)] {
-            let label_w = kit::spaced_label(&painter, Pos2::new(x, line_y), Align2::LEFT_CENTER, label, 7.5, 1.2, theme::INK_SEC) + 1.2;
-            x += label_w;
+        for (label, pidx, value) in [("CUTOFF", m.cutoff, cut), ("RESO", m.reso, reso)] {
+            let label_at = page_amp::caption(&painter, Pos2::new(x, line_y), Align2::LEFT_CENTER, label, theme::INK_SEC);
+            x = label_at.right() + 14.0;
             let shown = value.to_string();
-            let at = kit::spaced_rect(&painter, Pos2::new(x, line_y), Align2::LEFT_CENTER, &shown, 7.5, 1.2);
+            let at = page_amp::text_box(&painter, Pos2::new(x, line_y), Align2::LEFT_CENTER, &shown, zerosize_ui::Type::READOUT);
             let spec_default = specs.iter().find(|spec| spec.0 == pidx).map_or(0, |spec| spec.4);
             let default = cosm_default(&loaded, &cosm, pidx, spec_default);
             let num_resp = ui.interact(at, ui.id().with(("filter_num", cosm2, pidx)), Sense::click());
@@ -376,9 +376,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
                 state.emit(actions, bytes);
             }
             if !entry.editing {
-                let _ = kit::spaced_label(&painter, Pos2::new(x, line_y), Align2::LEFT_CENTER, &shown, 7.5, 1.2, theme::INK_SEC);
+                zerosize_ui::paint_tracked(&painter, Pos2::new(x, line_y), Align2::LEFT_CENTER, &shown, zerosize_ui::Type::READOUT, theme::INK_SEC);
             }
-            x += at.width() + 1.2;
+            x = at.right() + 48.0;
         }
         hidden.push(m.cutoff);
         hidden.push(m.reso);
@@ -386,7 +386,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
             let seg_w = kit::segment_width(ui.painter(), TVF_MODES, zerosize_ui::Type::SEGMENT);
             let mode_pidx = m.mode.unwrap_or(0);
             let mode = usize::from(cosm.params[mode_pidx].clamp(0, 5) as u8);
-            if let Some(i) = kit::segment(ui, "filter_mode", Pos2::new(right - seg_w, top + 124.0), TVF_MODES, mode, zerosize_ui::Type::SEGMENT) {
+            if let Some(i) = kit::segment(ui, "filter_mode", Pos2::new(right - seg_w, line_y), TVF_MODES, mode, zerosize_ui::Type::SEGMENT) {
                 let bytes = write_cosm_param(state, cosm2, mode_pidx, i as i32);
                 state.emit(actions, bytes);
             }
@@ -394,10 +394,10 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         }
     } else {
         // Two main parameters as large rings, centred in the hero
-        let ring_w = 96.0;
+        let ring_w = 200.0;
         let first = left + (rect.width() - 2.0 * ring_w) * 0.5;
         for (i, &(pidx, label, min, max, spec_default)) in specs.iter().take(2).enumerate() {
-            let slot = Rect::from_min_size(Pos2::new(first + ring_w * i as f32, top + 128.0), Vec2::new(ring_w, RingSize::Large.slot_height()));
+            let slot = Rect::from_min_size(Pos2::new(first + ring_w * i as f32, top + 196.0), Vec2::new(ring_w, RingSize::Large.slot_height()));
             let default = cosm_default(&loaded, &cosm, pidx, spec_default);
             let spec = RingSpec { label, value: i32::from(cosm.params[pidx]), min, max, default, signed: min < 0, entry_at: None };
             if let Some(v) = kit::value_ring(ui, &format!("filter_hero{i}"), slot, RingSize::Large, &spec) {
@@ -416,7 +416,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         .filter(|s| !hidden.contains(&s.0))
         .collect();
     let slot_w = rect.width() / 6.0;
-    let ring_top = top + 240.0;
+    let ring_top = top + 368.0;
     for (i, &(pidx, label, min, max, spec_default)) in others.iter().enumerate() {
         let slot = Rect::from_min_size(Pos2::new(left + slot_w * i as f32, ring_top), Vec2::new(slot_w, RingSize::Small.slot_height()));
         let default = cosm_default(&loaded, &cosm, pidx, spec_default);
@@ -428,19 +428,19 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     }
 
     // Bottom: COSM envelope graph on the left, LFO wave and rate on the right
-    let _ = kit::spaced_label(ui.painter(), Pos2::new(left, top + 316.0), Align2::LEFT_CENTER, "COSM ENVELOPE", 7.5, 1.2, theme::INK_SEC);
-    let env_well = Rect::from_min_max(Pos2::new(left, top + 332.0), Pos2::new(left + 280.0, top + 384.0));
+    let _ = page_amp::caption(ui.painter(), Pos2::new(left, top + 520.0), Align2::LEFT_CENTER, "COSM ENVELOPE", theme::INK_SEC);
+    let env_well = Rect::from_min_max(Pos2::new(left, top + 540.0), Pos2::new(left + 600.0, top + 660.0));
     page_amp::env_well(ui, if cosm2 { "filter_env2" } else { "filter_env1" }, env_well, state, actions, EnvSrc::Cosm { cosm2 });
 
-    let lfo_x = left + 312.0;
+    let lfo_x = left + 640.0;
     let lfo_src = LfoSrc::Cosm { cosm2 };
-    let _ = kit::spaced_label(ui.painter(), Pos2::new(lfo_x, top + 316.0), Align2::LEFT_CENTER, "COSM LFO", 7.5, 1.2, theme::INK_SEC);
-    page_amp::lfo_wave_row(ui, if cosm2 { "filter_lfo_w2" } else { "filter_lfo_w1" }, Pos2::new(lfo_x, top + 336.0), zerosize_ui::Type::SEGMENT, state, actions, lfo_src);
+    let _ = page_amp::caption(ui.painter(), Pos2::new(lfo_x, top + 520.0), Align2::LEFT_CENTER, "COSM LFO", theme::INK_SEC);
+    page_amp::lfo_wave_row(ui, if cosm2 { "filter_lfo_w2" } else { "filter_lfo_w1" }, Pos2::new(lfo_x, top + 552.0), zerosize_ui::Type::SEGMENT, state, actions, lfo_src);
     let lfo = page_amp::lfo_snapshot(state, lfo_src);
     if let Some(v) = page_amp::readout(
         ui,
         if cosm2 { "filter_lfo_rate2" } else { "filter_lfo_rate1" },
-        Pos2::new(lfo_x, top + 356.0),
+        Pos2::new(lfo_x, top + 592.0),
         "RATE",
         i32::from(lfo.rate),
         (0, 127),
