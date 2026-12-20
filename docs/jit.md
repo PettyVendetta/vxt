@@ -348,8 +348,8 @@ does. The hand-written backend (`crates/jit/src/hand`, assembled with `dynasm`) 
 arm64 and x86-64; Cranelift is the default only on other architectures, where the hand-written
 backend has no code generation. `SH4_JIT_BACKEND=cranelift` selects Cranelift and
 `SH4_JIT_BACKEND=hand` the hand-written backend, in every build (the engine, the plugin, `poc`,
-`jit_bench` and the tests), so the two can be compared in one binary. Any other value, or none,
-gives the default. The variable is read when the `Jit` is made (`Jit::new`, `Backend::from_env`).
+`jit_bench` and the tests), so the two can be compared in one binary. Case and surrounding
+whitespace are ignored; any other value, or none, gives the default. The variable is read when the `Jit` is made (`Jit::new`, `Backend::from_env`).
 When it names no backend and the hand-written backend cannot be set up (its arena gets no
 executable memory, for example in a host process that does not allow `MAP_JIT`), the `Jit` runs on
 Cranelift instead, and `Jit::backend` reports Cranelift, so the code cache is keyed for it. A

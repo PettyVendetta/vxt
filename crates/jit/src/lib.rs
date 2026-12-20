@@ -66,8 +66,9 @@ impl Backend {
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     const DEFAULT: Backend = Backend::Cranelift;
 
-    /// The backend a setting names: `"hand"` or `"cranelift"`; anything else (or none) gives the
-    /// default, the hand-written backend on arm64 and x86-64.
+    /// The backend a setting names: `"hand"` or `"cranelift"`, ignoring case and surrounding
+    /// whitespace; anything else (or none) gives the default, the hand-written backend on arm64 and
+    /// x86-64.
     #[must_use]
     pub fn parse(v: Option<&str>) -> Backend {
         Backend::named(v).unwrap_or(Backend::DEFAULT)
@@ -75,10 +76,13 @@ impl Backend {
 
     /// The backend a setting names (see [`Backend::parse`]), or `None` when it names none.
     fn named(v: Option<&str>) -> Option<Backend> {
-        match v? {
-            "hand" => Some(Backend::Hand),
-            "cranelift" => Some(Backend::Cranelift),
-            _ => None,
+        let v = v?.trim();
+        if v.eq_ignore_ascii_case("hand") {
+            Some(Backend::Hand)
+        } else if v.eq_ignore_ascii_case("cranelift") {
+            Some(Backend::Cranelift)
+        } else {
+            None
         }
     }
 
