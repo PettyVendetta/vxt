@@ -418,17 +418,19 @@ apply to one backend only select it themselves, never through a filter on the co
 
 ## Asynchronous compilation
 
-Code generation (about 0.9 ms per block) can run on a worker thread, so the emulation thread never
-generates code. `Jit::set_async(true)` starts it (`crates/jit/src/worker.rs`); the engine uses it
+Code generation (about 0.9 ms per block with Cranelift, about 10 µs with the hand-written backend)
+can run on a worker thread, so the emulation thread never generates code. `Jit::set_async(true)` starts it (`crates/jit/src/worker.rs`); the engine uses it
 by default (`Options::jit_async`, `host_sim --jit-sync` turns it off), `poc --jit-async` selects it
 and `poc --jit` keeps the synchronous path.
 
 * **Who does what.** The emulation thread discovers the block (`discover`, which reads guest
   memory), marks its pages as code pages, and sends a `Region` (plain data: steps and keys) to the
-  worker. The worker owns the only Cranelift module; it runs the same `codegen::compile_region` and
-  finalizer as the synchronous path (`worker::build`), and returns the function's address with its
-  counters and the region. Code is never called on the worker, and the module never leaves it, so
-  nothing in the module has to be `Send`.
+  worker. Each worker thread owns its own code generator: a Cranelift module, or an arena for the
+  hand-written backend. It compiles as the synchronous path does (`worker::build`:
+  `codegen::compile_region` and the finalizer, or `hand::compile_region` and the arena's
+  `publish`), and returns the code's address (for hand-written code, also each unit head's) with
+  its counters and the region. Code is never called on the worker, and the generator never leaves
+  it, so nothing in a Cranelift module has to be `Send`.
 * **While a request is pending**, lookups of its entry return `None`. The dispatcher then
   interprets the block's first step (`Machine::run_unit`'s fallback). Interpreted and compiled code
   give the same results, so the block runs in the interpreter until its code is installed.
@@ -442,13 +444,13 @@ and `poc --jit` keeps the synchronous path.
   queued, so a store into it is seen. The machine drains dirty pages before every lookup
   (`run_unit`), and `invalidate_pages` cancels the pending requests on those pages;
   `invalidate_all` (flash writes) cancels all of them; a flush (cache full) clears the requests and
-  resets the worker's module, and its results are dropped by id. So a result that could be stale is
+  resets the workers' generators, and their results are dropped by id. So a result that could be stale is
   never installed.
 * **Shutdown.** Dropping the `Jit` sets a cancel flag, drops the channel, and joins the thread after
   the job in progress; queued jobs are not compiled. A panic in code generation fails that request
   only (`catch_unwind`); the block stays interpreted.
-* **Threads.** `SH4_JIT_WORKERS` compile threads (default 2), each with its own module; requests
-  are dealt to them in turn. A reset (flush) starts a new module on every thread. The engine narrows
+* **Threads.** `SH4_JIT_WORKERS` compile threads (default 2), each with its own code generator;
+  requests are dealt to them in turn. A reset (flush) starts a new module or arena on every thread. The engine narrows
   to one thread once the warm-up queue has drained (`Jit::set_compile_threads`); the idle threads
   keep their code.
 * **Covered PCs.** While a request is pending, the PCs of its steps are *covered*: a lookup at one
