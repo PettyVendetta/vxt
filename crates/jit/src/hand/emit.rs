@@ -78,6 +78,7 @@ impl Alu {
     }
 
     /// Whether this is a shift or a rotate (the count is the second operand).
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn shifts(self) -> bool {
         matches!(self, Alu::Shl | Alu::Shr | Alu::Sar | Alu::Ror)
     }
@@ -307,6 +308,7 @@ pub(crate) trait Emit {
     /// emitter could only do by saving one around the operation.
     fn in_memory(&self, v: V) -> bool;
     /// `dst = *(ctx + off) as u32`.
+    #[cfg_attr(not(test), allow(dead_code, reason = "used by the emitter tests only"))]
     fn load_ctx(&mut self, dst: V, off: i32);
     /// `*(ctx + off) as u32 = src`.
     fn store_ctx(&mut self, off: i32, src: V);
@@ -414,10 +416,12 @@ pub(crate) trait Emit {
     /// 64-bit `*(base + off) = src`, with the operands of [`Emit::load_mem`].
     fn store_mem64(&mut self, base: V, off: i32, src: V);
     /// The run's cycle counter, as a compare operand.
+    #[cfg_attr(not(test), allow(dead_code, reason = "used by the emitter tests only"))]
     fn cycles(&self) -> V64 {
         V64::Cycles
     }
     /// The run's step counter, as a compare operand.
+    #[cfg_attr(not(test), allow(dead_code, reason = "used by the emitter tests only"))]
     fn steps(&self) -> V64 {
         V64::Steps
     }
@@ -465,6 +469,7 @@ pub(crate) trait Emit {
     fn store_ptr(&mut self, width: u8, val: V);
     /// `dst` = the guest value of `width` bytes at `addr` ([`Emit::access`], then
     /// [`Emit::load_ptr`]); jumps to `miss` with nothing changed when the access is not plain RAM.
+    #[cfg_attr(not(test), allow(dead_code, reason = "used by the emitter tests only"))]
     fn load(&mut self, width: u8, signed: bool, dst: V, addr: V, miss: Label) {
         self.access(width, false, addr, miss);
         self.load_ptr(width, signed, dst);
@@ -472,6 +477,7 @@ pub(crate) trait Emit {
     /// Store the low `width` bytes of `val` at the guest address `addr` ([`Emit::access`], then
     /// [`Emit::store_ptr`]); jumps to `miss` with nothing changed when the access is not plain RAM.
     /// `val` is not one of `S(0)` to `S(2)`, which the check uses.
+    #[cfg_attr(not(test), allow(dead_code, reason = "used by the emitter tests only"))]
     fn store(&mut self, width: u8, addr: V, val: V, miss: Label) {
         self.access(width, true, addr, miss);
         self.store_ptr(width, val);

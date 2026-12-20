@@ -85,6 +85,7 @@ impl Gr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Home {
     Host(u8),
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "every arm64 home is a host register"))]
     Cpu(i32),
 }
 
@@ -117,6 +118,7 @@ pub(crate) const STEPS: u8 = 23;
 pub(crate) const SCRATCH: [u8; 4] = [0, 1, 2, 3];
 /// FP scratch vector registers.
 #[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(test), allow(dead_code, reason = "the register map test checks it"))]
 pub(crate) const FP_SCRATCH: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 
 #[cfg(target_arch = "aarch64")]
@@ -161,6 +163,7 @@ pub(crate) const STEPS: u8 = 14;
 pub(crate) const SCRATCH: [u8; 3] = [0, 1, 2];
 /// FP scratch xmm registers.
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(test), allow(dead_code, reason = "the register map test checks it"))]
 pub(crate) const FP_SCRATCH: [u8; 4] = [0, 1, 2, 3];
 
 /// Home of a guest integer register.

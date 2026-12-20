@@ -238,6 +238,7 @@ pub(crate) struct HandState {
     /// The published stubs (in `stub_arena`).
     pub stubs: Stubs,
     /// Holds the stubs. Never flushed: the stubs live as long as the `Jit`.
+    #[allow(dead_code, reason = "never read: it keeps the stubs' memory mapped")]
     pub stub_arena: Arena,
     /// Fragments compiled on the emulation thread. Replaced on flush, after every entry that points
     /// into it is gone.
