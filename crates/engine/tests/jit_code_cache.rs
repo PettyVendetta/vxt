@@ -174,7 +174,10 @@ fn second_start_installs_from_the_cache() {
     let dir = scratch.path();
 
     let t = Instant::now();
-    let key = code_key(false).expect("code key");
+    // The backend the engine runs on: its JIT comes from `Jit::new` (`Machine::enable_jit`), which
+    // falls back to Cranelift when the hand-written backend cannot be set up.
+    let backend = sh4_jit::Jit::new().expect("JIT").backend();
+    let key = code_key(backend, false).expect("code key");
     eprintln!("code_key: {:.3} ms (key {:016x})", t.elapsed().as_secs_f64() * 1e3, key.0);
 
     // Start 1: the warm-up burst compiles and saves its blocks. Run (paced audio) until jit_pending has
@@ -248,8 +251,17 @@ fn second_start_installs_from_the_cache() {
         stats2.jit_cached,
         stats2.jit_compiled
     );
-    // Start 1 compiles its warm list (empty cache, writable): it reports Compiling before Ready. Start 2 is cached: no Compiling.
-    assert!(compiling1, "start 1 never reported Status::Compiling before Ready (a full compile on an empty cache)");
+    // Start 1 compiles its warm list from scratch (empty cache, writable): nothing came from the cache.
+    assert_eq!(stats1_final.jit_cached, 0, "start 1 installed blocks from an empty cache");
+    assert!(stats1_final.jit_compiled > 0, "start 1 compiled no blocks");
+    // Cranelift compiles slower than `precompile` queues, so most of the warm list is still in flight
+    // when the warm-up checks, and start 1 reports Compiling before Ready. The hand-written backend can
+    // finish nearly every compile while `precompile` is still queueing (`precompile_entry` receives the
+    // finished ones), so the check finds no backlog and there is no Compiling to report.
+    if backend == sh4_jit::Backend::Cranelift {
+        assert!(compiling1, "start 1 never reported Status::Compiling before Ready (a full compile on an empty cache)");
+    }
+    // Start 2 is cached: no Compiling, on either backend.
     assert!(!compiling2, "start 2 reported Status::Compiling before Ready on a warm cache");
     // Timing bars depend on machine load, so these are printed, not asserted. jit_pending also counts the
     // live machine's own compiles once audio runs, so the drain after Ready is not a clean measure of the burst.
@@ -279,9 +291,9 @@ fn machine(snap: &Path, hash: &str, cache: Option<&Path>) -> Machine {
     m.board.audio_capture.clear();
     if let Some(path) = cache {
         let block_timing = m.block_timing();
-        let key = code_key(block_timing).expect("code key");
         let jit = m.jit.as_deref_mut().expect("JIT");
-        jit.attach_code_cache(CodeCache::open(path, key, block_timing, MacKey([7; 32])));
+        let key = code_key(jit.backend(), block_timing).expect("code key");
+        jit.attach_code_cache(CodeCache::open(path, key, jit.backend(), block_timing, MacKey([7; 32])));
     }
     m
 }

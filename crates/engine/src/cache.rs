@@ -67,12 +67,12 @@ pub fn code_cache_path(cache_dir: &Path, hash: &str, card: CardMode, key: CodeKe
     cache_dir.join(format!("{}-{:016x}.code", code_cache_stem(hash, card), key.0))
 }
 
-/// The key of this build's JIT code file for a package hash, bound to this computer and the firmware
-/// (see [`CodeKey::bound_to`]). `None` when the computer has no machine binding (see
-/// [`crate::machine_id::machine_binding`]) or the code generator cannot be set up.
+/// The key of this build's JIT code file for the code of `backend` and a package hash, bound to this
+/// computer and the firmware (see [`CodeKey::bound_to`]). `None` when the computer has no machine
+/// binding (see [`crate::machine_id::machine_binding`]) or the code generator cannot be set up.
 #[must_use]
-pub fn code_cache_key(block_timing: bool, hash: &str, cache_dir: &Path) -> Option<CodeKey> {
-    let key = sh4_jit::code_cache::code_key(block_timing).ok()?;
+pub fn code_cache_key(backend: sh4_jit::Backend, block_timing: bool, hash: &str, cache_dir: &Path) -> Option<CodeKey> {
+    let key = sh4_jit::code_cache::code_key(backend, block_timing).ok()?;
     let machine = crate::machine_id::machine_binding(cache_dir)?;
     Some(key.bound_to(&[hash.as_bytes(), &machine]))
 }

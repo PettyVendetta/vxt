@@ -630,13 +630,13 @@ fn attach_code_cache(m: &mut Machine, config: &Config, hash: &str) {
         return;
     }
     let block_timing = jit.block_timing();
-    let Some(key) = cache::code_cache_key(block_timing, hash, &config.cache_dir) else { return };
+    let Some(key) = cache::code_cache_key(jit.backend(), block_timing, hash, &config.cache_dir) else { return };
     let Some(mac) = crate::machine_id::cache_key(crate::machine_id::KeyPurpose::CodeCache, hash, &config.cache_dir)
     else {
         return;
     };
     let path = cache::code_cache_path(&config.cache_dir, hash, config.card, key);
-    let code = sh4_jit::code_cache::CodeCache::open(&path, key, block_timing, sh4_jit::code_cache::MacKey(mac));
+    let code = sh4_jit::code_cache::CodeCache::open(&path, key, jit.backend(), block_timing, sh4_jit::code_cache::MacKey(mac));
     if code.is_writable() {
         cache::remove_stale_code_caches(&config.cache_dir, hash, config.card, &path);
     }
@@ -3813,8 +3813,9 @@ mod tests {
         m.enable_jit().unwrap();
         m.set_jit_async(true).unwrap();
         let path = std::env::temp_dir().join(format!("vxt-fork-cache-{}.code", std::process::id()));
-        let key = sh4_jit::code_cache::code_key(false).unwrap();
-        let code = sh4_jit::code_cache::CodeCache::open(&path, key, false, sh4_jit::code_cache::MacKey([7; 32]));
+        let backend = m.jit.as_deref().unwrap().backend();
+        let key = sh4_jit::code_cache::code_key(backend, false).unwrap();
+        let code = sh4_jit::code_cache::CodeCache::open(&path, key, backend, false, sh4_jit::code_cache::MacKey([7; 32]));
         m.jit.as_deref_mut().unwrap().attach_code_cache(code);
         let mut fork = m.fork().unwrap();
         assert!(fork.jit.is_none());

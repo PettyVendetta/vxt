@@ -312,6 +312,15 @@ pub struct BlockCtx {
     /// PC is a loop head the dispatcher must see, so chains and native loops into it leave the run.
     /// Hashed: a shared bit only costs an extra return to the dispatcher.
     pub stops: *const u8,
+    /// The first fragment of the run for the hand-written backend (the entry stub calls it), or
+    /// zero for Cranelift blocks.
+    pub entry: usize,
+    /// The address of [`jit_step`], which the hand-written backend's code calls through this field
+    /// so that it holds no absolute addresses.
+    pub helper: usize,
+    /// Chains the hand-written backend's code took inside this run, counted only by code compiled
+    /// with profile counters (see [`RunOutcome::entries`](crate::RunOutcome::entries)).
+    pub chains: u64,
 }
 
 /// Entries of [`BlockCtx::ram_map`]: one per 16 MiB of the 32-bit address space (`addr >> 24`).
@@ -640,7 +649,8 @@ pub unsafe extern "C" fn jit_step(ctx: *mut BlockCtx, pc: u32) -> u32 {
 /// compiled blocks reachable through `links` while `chain` allows.
 ///
 /// `ram_map` is the RAM map of the bus `host` runs on (see [`ram_map`]); the caller keeps it valid
-/// for the call.
+/// for the call. `entry` is the first fragment when `func` is the hand-written backend's entry stub,
+/// zero otherwise.
 #[allow(clippy::too_many_arguments, reason = "the run's function, state, host, budgets and the tables it reads")]
 pub fn execute<H: JitHost>(
     func: BlockFn,
@@ -654,6 +664,7 @@ pub fn execute<H: JitHost>(
     write_map: *const [u64; WRITE_MAP_LEN],
     stops: *const u8,
     hw_dn_scoped: bool,
+    entry: usize,
 ) -> RunOutcome {
     let cpu_ptr = std::ptr::from_mut(cpu);
     let code_bits = host.bus().code_page_bits().as_ptr();
@@ -672,6 +683,9 @@ pub fn execute<H: JitHost>(
         write_map,
         code_bits,
         stops,
+        entry,
+        helper: jit_step as *const () as usize,
+        chains: 0,
     };
     let dn = cpu.fpscr & sh4::cpu::fpscr::DN != 0;
     let _dn_guard = if hw_dn_scoped { None } else { Some(HwDnGuard::enter(dn)) };
@@ -697,8 +711,11 @@ pub fn execute<H: JitHost>(
         entries += 1;
         // SAFETY: `f` is the entry of a block compiled for this process by `codegen` with the
         // signature `BlockFn`, or a non-zero return of such a block, which the code generator only
-        // makes for blocks that are live in the link table. `ctx` and the environment it points at
-        // outlive the call, and the compiled code only calls `jit_step` with this context.
+        // makes for blocks that are live in the link table; or it is the hand-written backend's
+        // entry stub, which has the `BlockFn` signature and calls `ctx.entry`, which the caller
+        // guarantees is a live fragment of that backend (fragments chain only to live fragments).
+        // `ctx` and the environment it points at outlive the call, and the compiled code only
+        // calls `jit_step` (directly or through `ctx.helper`) with this context.
         let next = unsafe { f(&raw mut ctx) };
         if next == 0 {
             break;
@@ -713,6 +730,6 @@ pub fn execute<H: JitHost>(
         synced: env.clk.synced,
         last_pc: ctx.last_pc,
         exit: env.clk.kind,
-        entries,
+        entries: entries + ctx.chains,
     }
 }

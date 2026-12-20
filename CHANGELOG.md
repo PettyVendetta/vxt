@@ -2,6 +2,28 @@
 
 Each release's notes. The section of a version also goes into its GitHub release.
 
+## 0.2.5
+
+### New
+
+- Each V-Card keeps its own edited patches, edit buffer and selection across card switches and when the DAW project reopens.
+- The instrument takes a stereo sidechain input and mixes it with its main input, so the VC-2's vocoder can process your audio.
+- A second plugin, VXT Emulator FX, is an audio effect that takes MIDI and starts on the VC-2, so the vocoder can sit on an audio track.
+- Every HD editor has an ANALYZER page with a spectrum, 1/3-octave bands, level meters, a scope and stereo correlation.
+- In the HD skin, double-click a value to type it, and Alt-click it to return to the loaded patch's value.
+
+### Changed
+
+- Each plugin version keeps its own cache folder and deletes other versions' caches, so the first start after an update boots from scratch.
+- The plugin no longer checks for updates itself; the Zerosize Audio manager installs and updates it.
+- The JIT uses its own arm64 and x86-64 code generator in place of Cranelift and uses less CPU on Apple silicon and Windows; set SH4_JIT_BACKEND=cranelift to use Cranelift.
+
+### Fixed
+
+- Patch names read from the synth's memory no longer start with stray spaces.
+- The ESP DSP's compiled code gives the same output as its interpreter, bit for bit.
+- The JIT drops its compiled code on the next 4 KiB page when two nearby byte or word stores cross into it.
+
 ## 0.2.4
 
 ### Fixed

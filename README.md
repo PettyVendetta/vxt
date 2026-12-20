@@ -93,6 +93,7 @@ The internal disk has 18.7 MB free on a fresh instance, the same figure the synt
 - Latency is set under SETUP → BUFFER: about 23 ms on LOWEST (the default), 46 ms on LOW and 93 ms on NORMAL, plus the resampler. LOWEST rises with large host buffers (about 31 ms at 512 frames) so a late emulation thread has the same margin as at small buffers. A slow or busy machine may need LOW or NORMAL; after a dropout the plugin adds a little margin by itself.
 - In Logic Pro and GarageBand, reload the plugin after changing BUFFER. The Audio Unit can't tell Logic about the new latency while it runs, so Logic keeps compensating for the old one until then.
 - The emulator has to run faster than real time, so an older machine may struggle.
+- Forty instances playing at once take about 4 of the 14 cores of an Apple M4 Max, with no dropouts. [docs/performance.md](docs/performance.md) has the measurements and how to repeat them.
 - macOS on Apple silicon is where this gets played and tested day to day. The Windows and Linux builds come straight from CI and have had much less use, so bug reports are welcome.
 - The plugin makes no network requests. The Zerosize Audio manager handles updates.
 - The HD editor's MATRIX page shows and edits the patch's eight matrix controls, and RANDOM rolls them too. The XT rack has no C1/C2 knobs, Time Trip pad or D Beam, so the plugin adds five host parameters (C1, C2, Pad X, Pad Y, Beam) and sends them as CC20–CC24 on MIDI channel 1. A keyboard sending those CCs drives the same matrix sources (the host parameters don't follow it), and while the plugin runs it replaces the XT's own knob, pad and beam CC settings.
@@ -107,7 +108,7 @@ cargo test --lib
 cargo xtask bundle vxt-plugin --release    # target/bundled/VXT Emulator.{vst3,clap}, plus .component on macOS
 ```
 
-On Linux you also need the usual X11, OpenGL, ALSA and JACK headers; the release workflow (`.github/workflows/release.yml`) lists them. [crates/plugin/README.md](crates/plugin/README.md) covers the plugin's internals, and [docs/jit.md](docs/jit.md) the CPU JIT.
+On Linux you also need the usual X11, OpenGL, ALSA and JACK headers; the release workflow (`.github/workflows/release.yml`) lists them. [crates/plugin/README.md](crates/plugin/README.md) covers the plugin's internals, [docs/jit.md](docs/jit.md) the CPU JIT, and [docs/performance.md](docs/performance.md) how its CPU use is measured.
 
 Releases happen by themselves. Bump `version` in `crates/plugin/Cargo.toml` and push to `main`: CI builds all three systems, runs Apple's `auval` on the Audio Unit, tags `v<version>` and publishes the release. A push that doesn't change the version only runs the builds.
 
