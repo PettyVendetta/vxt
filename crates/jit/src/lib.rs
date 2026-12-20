@@ -412,9 +412,9 @@ struct RamMap {
 }
 
 impl Jit {
-    /// Maximum speculative multi-block region promotions allowed in flight concurrently in async mode,
-/// so a burst of hot blocks never floods the compile worker ahead of missing single blocks.
-const MAX_PENDING_REGIONS: usize = 4;
+    /// Maximum speculative multi-block region promotions allowed in flight concurrently in async
+    /// mode, so a burst of hot blocks never floods the compile worker ahead of missing single blocks.
+    const MAX_PENDING_REGIONS: usize = 4;
 
     /// A JIT with an empty cache, on the backend `SH4_JIT_BACKEND` selects (see
     /// [`Backend::from_env`]). When the variable names no backend and the default, the hand-written
