@@ -2068,7 +2068,8 @@ fn check_ram_range(
         let code_bits = b.ins().load(types::I64, trusted, ctx, off::CTX_CODE_BITS);
         let w_lo = if scan.min_w_off == 0 { origin } else { b.ins().iadd_imm_u(origin, i64::from(scan.min_w_off)) };
         let mut code = load_code_page_bit(b, code_bits, w_lo);
-        if scan.max_w_end - scan.min_w_off >= 4 {
+        // `max_w_end` is the last byte written: any two bytes can straddle a page boundary.
+        if scan.max_w_end > scan.min_w_off {
             let w_hi = if scan.max_w_end == 0 { origin } else { b.ins().iadd_imm_u(origin, i64::from(scan.max_w_end)) };
             let code_hi = load_code_page_bit(b, code_bits, w_hi);
             code = b.ins().bor(code, code_hi);
